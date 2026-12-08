@@ -16,7 +16,7 @@ a brute forcer and never loops through wordlists.
 > illegal in most jurisdictions. The tool asks for confirmation before running
 > unless you pass `-y`.
 
-## Installing (system-wide, like `nmap`)
+## Installing (system-wide)
 
 ```bash
 git clone https://github.com/AMG-ir/netaudit.git && cd netaudit
