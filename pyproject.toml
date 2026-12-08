@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "netaudit"
+version = "1.0.0"
+description = "Network scanner and weakness analyzer (detection/enumeration only, not an exploitation tool)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+
+# Only standard library is required to run NetAudit at all. reportlab is
+# needed solely for --pdf; everything else (--map, --check-shares, --udp,
+# etc.) works without any extra dependency.
+dependencies = []
+
+[project.optional-dependencies]
+pdf = ["reportlab"]
+
+# This is what makes `netaudit` a real command after installing: setuptools
+# generates a small wrapper script at <venv>/bin/netaudit that imports the
+# netaudit module and calls main() directly - main() already returns an int
+# exit code, so this works exactly the same as running the script yourself
+# with `python3 netaudit.py ...; echo $?`.
+[project.scripts]
+netaudit = "netaudit:main"
+
+[tool.setuptools]
+py-modules = ["netaudit"]

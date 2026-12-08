@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.egg-info/
+
+# NetAudit's own generated output - not something to commit
+netaudit-report.pdf
+netaudit-hosts.html
+report.json
+*.netaudit_history.json
