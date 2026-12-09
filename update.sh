@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Updates an existing NetAudit install to the latest version on GitHub.
+#
+# This is just a convenience wrapper around:
+#   git pull
+#   sudo ./install.sh
+# (install.sh is also the updater - see its own comments. This script exists
+# purely so updating is one command instead of two.)
+#
+# Usage, from inside your cloned netaudit directory:
+#   ./update.sh
+#
+# Only works if you installed via 'git clone' in the first place. If you
+# downloaded a zip or copied the files some other way, just grab the new
+# files yourself and re-run: sudo ./install.sh
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+if [ ! -d .git ]; then
+    echo "[!] This doesn't look like a git clone (no .git directory here)."
+    echo "    Pull the latest files yourself, then run: sudo ./install.sh"
+    exit 1
+fi
+
+if ! command -v git >/dev/null 2>&1; then
+    echo "[!] 'git' not found. Install it, or update manually and re-run: sudo ./install.sh"
+    exit 1
+fi
+
+echo "[*] Pulling latest changes ..."
+# Deliberately run as the invoking user, NOT root: git operations on a repo
+# you cloned yourself shouldn't need root, and running git as root here would
+# leave root-owned files in a directory you otherwise own.
+git pull --ff-only
+
+echo "[*] Reinstalling (this needs root - you may be asked for your password) ..."
+sudo "$SCRIPT_DIR/install.sh"
+
+echo "[+] Updated. Try: netaudit --help"

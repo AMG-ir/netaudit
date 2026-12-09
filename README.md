@@ -16,7 +16,7 @@ a brute forcer and never loops through wordlists.
 > illegal in most jurisdictions. The tool asks for confirmation before running
 > unless you pass `-y`.
 
-## Installing (system-wide)
+## Installing (system-wide, like `nmap`)
 
 ```bash
 git clone https://github.com/AMG-ir/netaudit.git && cd netaudit
@@ -34,6 +34,18 @@ netaudit 192.168.1.0/24 --all
 ```
 
 To remove it: `sudo ./uninstall.sh`.
+
+### Updating an existing install
+
+```bash
+cd netaudit        # the directory you originally cloned into
+./update.sh
+```
+
+That pulls the latest code and reinstalls in one step. (Under the hood it's
+just `git pull && sudo ./install.sh` - `install.sh` doubles as the updater,
+and it force-reinstalls so a code change is always picked up even between
+versions that didn't bump the version number.)
 
 ### Alternative: just run the script directly, no install
 
@@ -96,7 +108,7 @@ netaudit 192.168.1.0/24 --all
 | `-q/--quiet` | Suppress console output, for scripted/cron use |
 | `--max-hosts N` | Safety cap on how many addresses a scan can expand to (default 4096) |
 
-Run `netaudit --help` for the full list.
+Run `netaudit --help` for the full categorized list, with examples and exit codes.
 
 ## Exit codes
 
@@ -115,7 +127,8 @@ of always getting exit `0`:
 ```
 netaudit.py      the whole tool - scanning, analysis, reporting, CLI
 pyproject.toml   packaging metadata (console_scripts entry point: netaudit -> netaudit:main)
-install.sh       sudo installer: isolated venv under /opt/netaudit + /usr/local/bin symlink
+install.sh       sudo installer AND updater: isolated venv under /opt/netaudit + /usr/local/bin symlink
+update.sh        convenience wrapper: git pull + sudo ./install.sh in one command
 uninstall.sh     removes what install.sh set up
 README.md        this file
 ```
@@ -125,9 +138,11 @@ README.md        this file
 Everything lives in `netaudit.py`, organized into informal sections (grep for
 the `# ----` banner comments): scanning, UDP scanning, OS fingerprinting,
 MAC/vendor lookup, UPnP, service analysis, share discovery (SMB/NFS/FTP),
-history/diff, PDF/HTML report building, config loading, and `main()`/CLI.
-It is **not** split into separate modules — for a project this size that's a
-reasonable next step if it keeps growing, but hasn't been done here.
+history/diff, PDF/HTML report building, config loading, and `main()`/CLI. A
+custom argparse HelpFormatter groups flags into categories (target selection,
+scanning, detection checks, reporting, automation, convenience, safety) for
+`--help`. It is **not** split into separate modules — for a project this size
+that's a reasonable next step if it keeps growing, but hasn't been done here.
 
 Findings are plain dicts (`severity`, `port`, `title`, `fix`) collected per
 host and passed through a single `add()` closure in `analyze_host()`. Shares,

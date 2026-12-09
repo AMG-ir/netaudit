@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# NetAudit installer.
+# NetAudit installer AND updater - this same script does both.
 #
 # Installs NetAudit into its own isolated virtual environment (so it never
-# fights your system Python's packages), then symlinks the `netaudit` command
-# into /usr/local/bin so you can run it from anywhere - the same experience
-# as installing nmap with your package manager.
+# fights your system Python's packages, and uninstalling is just deleting a
+# folder), then symlinks the `netaudit` command into /usr/local/bin so you
+# can run it from anywhere - the same experience as installing nmap with
+# your package manager.
+#
+# To UPDATE an existing install: pull the latest code, then just re-run this
+# script - that's it, the same command does both jobs:
+#   cd netaudit && git pull && sudo ./install.sh
+# (or use ./update.sh, which does exactly that for you in one step)
 #
 # Usage:
 #   sudo ./install.sh
@@ -29,11 +35,22 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "[*] Creating a virtual environment at $INSTALL_DIR ..."
-python3 -m venv "$INSTALL_DIR"
+if [ -d "$INSTALL_DIR" ]; then
+    echo "[*] Existing install found at $INSTALL_DIR - updating in place ..."
+else
+    echo "[*] Creating a virtual environment at $INSTALL_DIR ..."
+    python3 -m venv "$INSTALL_DIR"
+fi
 
 echo "[*] Installing NetAudit (with PDF report support) ..."
 "$INSTALL_DIR/bin/pip" install --upgrade pip -q
+# --upgrade --force-reinstall matters for updates: pip's default behavior is
+# to skip reinstalling a local package if the installed version string hasn't
+# changed, even if the actual code has - which would silently make this
+# script a no-op on update if nobody remembered to bump the version in
+# pyproject.toml. Forcing it means re-running this script always picks up
+# whatever is in the working tree right now, version bump or not.
+"$INSTALL_DIR/bin/pip" install --upgrade --force-reinstall --no-deps -q "$SCRIPT_DIR"
 "$INSTALL_DIR/bin/pip" install -q "$SCRIPT_DIR"[pdf]
 
 echo "[*] Linking $BIN_LINK -> $INSTALL_DIR/bin/netaudit ..."
