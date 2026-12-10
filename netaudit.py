@@ -1064,12 +1064,22 @@ class IPv6NotSupportedError(ValueError):
     pass
 
 
-def parse_targets(target, max_hosts=4096):
+def resolve_target(target):
     """
-    Expand a single target (IP, hostname, or CIDR) into a list of IPs.
-    max_hosts guards against accidentally expanding something like a /8
-    (16M+ addresses) into a Python list and exhausting memory/time; pass
-    None to disable the guard entirely.
+    Resolve a single target spec (IP, hostname, or CIDR) WITHOUT enumerating
+    any individual addresses. Returns (kind, value):
+      kind == "network": value is an ipaddress.IPv4Network
+      kind == "host":    value is a single resolved IPv4 address string
+
+    This split (resolve -> count -> expand, see target_host_count() and
+    expand_target() below) exists so callers can check a size limit using
+    cheap arithmetic (ipaddress.num_addresses is O(1)) BEFORE paying the cost
+    of actually materializing every address into a list. Enumerating first
+    and checking the limit after - which is what a single combined
+    parse_targets(..., max_hosts=None) call per target used to do when
+    building a combined total across multiple targets - means a huge range
+    (e.g. one /0 slipped in among several small ones) still fully allocates
+    before anything rejects it.
 
     IPv4 only, deliberately: the scanner itself uses AF_INET sockets
     throughout, so silently accepting an IPv6 address/CIDR/AAAA-only
@@ -1084,7 +1094,7 @@ def parse_targets(target, max_hosts=4096):
             # AF_INET gives a clearer "no IPv4 address" error than gethostbyname's
             # generic gaierror would for an AAAA-only host.
             infos = socket.getaddrinfo(target, None, socket.AF_INET)
-            return [infos[0][4][0]]
+            return "host", infos[0][4][0]
         except socket.gaierror as e:
             raise IPv6NotSupportedError(
                 f"Could not resolve '{target}' to an IPv4 address ({e}). "
@@ -1098,14 +1108,55 @@ def parse_targets(target, max_hosts=4096):
             f"throughout), so this target is rejected here rather than silently "
             f"mishandled later."
         )
-    host_count = net.num_addresses if net.num_addresses <= 2 else net.num_addresses - 2
-    if max_hosts is not None and host_count > max_hosts:
-        raise TargetTooLargeError(
-            f"{target} expands to {host_count} addresses, which is over the safety limit "
-            f"of {max_hosts}. Use a smaller CIDR, or pass --max-hosts to raise the limit "
-            f"(e.g. --max-hosts {host_count})."
-        )
+    return "network", net
+
+
+def target_host_count(resolved):
+    """O(1) address count for a resolve_target() result - never enumerates."""
+    kind, value = resolved
+    if kind == "host":
+        return 1
+    net = value
+    return net.num_addresses if net.num_addresses <= 2 else net.num_addresses - 2
+
+
+def expand_target(resolved):
+    """
+    Materialize a resolve_target() result into a list of IP strings.
+    Only call this AFTER any size check against target_host_count() has
+    already passed - this is the expensive part for a large network.
+    """
+    kind, value = resolved
+    if kind == "host":
+        return [value]
+    net = value
     return [str(h) for h in net.hosts()] or [str(net.network_address)]
+
+
+def parse_targets(target, max_hosts=4096):
+    """
+    Resolve + size-check + expand a SINGLE target (IP, hostname, or CIDR)
+    into a list of IPs, in that order - the check always happens before the
+    expensive expansion. max_hosts guards against accidentally expanding
+    something like a /8 (16M+ addresses) into a Python list and exhausting
+    memory/time; pass None to disable the guard entirely.
+
+    For checking a COMBINED limit across multiple targets at once (e.g. the
+    CLI's --max-hosts), don't call this per target with max_hosts=None and
+    sum the results - that still expands each one in full before you can
+    react. Use resolve_target() + target_host_count() to sum sizes first,
+    then expand_target() only once the total is known to be within limits
+    (see main()'s target-handling code for the pattern).
+    """
+    resolved = resolve_target(target)
+    count = target_host_count(resolved)
+    if max_hosts is not None and count > max_hosts:
+        raise TargetTooLargeError(
+            f"{target} expands to {count} addresses, which is over the safety limit "
+            f"of {max_hosts}. Use a smaller CIDR, or pass --max-hosts to raise the limit "
+            f"(e.g. --max-hosts {count})."
+        )
+    return expand_target(resolved)
 
 
 def paint(sev, text):
@@ -1450,7 +1501,7 @@ def summarize_for_notification(report, changes):
         for f in h["findings"]:
             totals[f["severity"]] += 1
     lines = [f"NetAudit scan of {report['target']} - {report['started']}",
-             f"Hosts up: {len(report['hosts'])}/{report['scanned']}"]
+             f"Hoss up: {len(report['hosts'])}/{report['scanned']}"]
     lines += [f"{s}: {n}" for s, n in totals.items() if n]
     if changes:
         lines.append("\nChanges since last scan of this scope:")
@@ -1681,95 +1732,161 @@ def main():
     pre_args, _ = pre.parse_known_args()
     config_defaults = load_validated_config(pre_args.config) if pre_args.config else {}
 
-    ap = argparse.ArgumentParser(description="Network scanner + weakness analyzer")
-    ap.add_argument("targets", nargs="*", default=None,
+    class NetAuditHelpFormatter(argparse.RawDescriptionHelpFormatter):
+        """Colorizes section headings (when the terminal supports it) and widens
+        the help column a bit - purely cosmetic, changes nothing about parsing."""
+        def __init__(self, prog):
+            super().__init__(prog, max_help_position=32, width=100)
+
+        def start_section(self, heading):
+            if USE_COLOR and heading:
+                heading = f"\033[1;36m{heading}\033[0m"
+            super().start_section(heading)
+
+    EXAMPLES = """\
+examples:
+  Quick scan of your own LAN (auto-detected):
+      netaudit
+
+  Thorough audit - every compatible check, PDF + HTML report:
+      netaudit 192.168.1.0/24 --all
+
+  Scripted/cron use - quiet, JSON only, branch on exit code:
+      netaudit 192.168.1.0/24 -y -q -o report.json
+      echo $?   # 0 = clean, 2 = CRITICAL found, 3 = HIGH found
+
+  Suppress findings you've already reviewed and accepted:
+      netaudit 192.168.1.0/24 --ignore 4444,192.168.1.10:8080
+
+  Compare against the last scan of this exact range:
+      netaudit 192.168.1.0/24 --history
+
+  Hourly scan with a Telegram alert on findings:
+      netaudit 192.168.1.0/24 --all \\
+          --telegram-token <BOT_TOKEN> --telegram-chat-id <CHAT_ID> \\
+          --install-cron '0 * * * *'
+
+exit codes:
+  0  ran fine, nothing above INFO severity found
+  1  usage/runtime error (bad --ports value, unreadable config, etc.)
+  2  at least one CRITICAL finding
+  3  at least one HIGH finding (no CRITICAL)
+
+Full documentation: https://github.com/AMG-ir/netaudit
+"""
+
+    ap = argparse.ArgumentParser(
+        prog="netaudit",
+        description="NetAudit - scan a network, then analyze it and report weaknesses.\n"
+                     "Detection/enumeration only - this tool does not attempt to exploit anything.",
+        epilog=EXAMPLES,
+        formatter_class=NetAuditHelpFormatter,
+    )
+    ap.add_argument("targets", nargs="*", default=None, metavar="TARGET",
                      help="One or more IPs, hostnames or CIDRs (e.g. 192.168.1.0/24 10.0.0.0/24). "
                           "Omit to auto-detect your real local subnet from the OS.")
-    ap.add_argument("--prefix", type=int, default=None,
+
+    g_target = ap.add_argument_group("target selection")
+    g_target.add_argument("--prefix", type=int, default=None, metavar="N",
                      help="force this subnet prefix instead of the OS-reported one "
                           "(only used if exact detection fails or you want to override it)")
-    ap.add_argument("--max-hosts", type=int, default=4096,
-                     help="refuse to expand a CIDR into more than this many addresses "
+    g_target.add_argument("--max-hosts", type=int, default=4096, metavar="N",
+                     help="refuse to expand targets into more than this many addresses combined "
                           "(safety limit against accidental huge scans, e.g. a /8). "
                           "Default: 4096. Use 0 to disable the limit entirely.")
-    ap.add_argument("-p", "--ports", default="common",
-                     help="'common', 'all' (full 1-65535), '1-1024' or '22,80,443'")
-    ap.add_argument("-t", "--threads", type=int, default=200)
-    ap.add_argument("--timeout", type=float, default=0.8)
-    ap.add_argument("--skip-discovery", action="store_true", help="treat all targets as alive")
-    ap.add_argument("--check-default-creds", action="store_true",
+
+    g_scan = ap.add_argument_group("port & protocol scanning")
+    g_scan.add_argument("-p", "--ports", default="common", metavar="SPEC",
+                     help="'common' (~130 ports, default), 'all' (full 1-65535), "
+                          "'1-1024' or '22,80,443'")
+    g_scan.add_argument("-t", "--threads", type=int, default=200, metavar="N",
+                     help="concurrent scan threads (default: 200)")
+    g_scan.add_argument("--timeout", type=float, default=0.8, metavar="SEC",
+                     help="per-port connect timeout in seconds (default: 0.8)")
+    g_scan.add_argument("--skip-discovery", action="store_true",
+                     help="treat all targets as alive, skip the host-discovery phase")
+    g_scan.add_argument("--udp", action="store_true",
+                     help="also scan common UDP services (DNS, NTP, SNMP, NetBIOS, SSDP, mDNS, etc). "
+                          "Slower and less reliable than TCP by nature of the protocol.")
+    g_scan.add_argument("--udp-ports", default=",".join(str(p) for p in UDP_NAMES), metavar="LIST",
+                     help="comma-separated UDP ports to probe with --udp (default: common UDP services)")
+
+    g_check = ap.add_argument_group("detection checks")
+    g_check.add_argument("--check-default-creds", action="store_true",
                      help="try a handful of common default credentials ONCE each against "
                           "HTTP Basic Auth / FTP. Not a brute forcer. Use only on your own gear.")
-    ap.add_argument("--check-shares", action="store_true",
+    g_check.add_argument("--check-shares", action="store_true",
                      help="discover SMB/NFS/FTP shares reachable without credentials and list "
                           "their top-level file names and addresses. Requires 'smbclient' and "
                           "'showmount' (nfs-common) to be installed for SMB/NFS.")
-    ap.add_argument("--auto-install-tools", action="store_true",
+    g_check.add_argument("--check-upnp", action="store_true",
+                     help="probe each host for UPnP/SSDP (port 1900/UDP) responses")
+    g_check.add_argument("--fingerprint-os", action="store_true",
+                     help="rough OS guess from ping TTL (Linux/Windows/network-gear). "
+                          "Needs the system 'ping' command.")
+    g_check.add_argument("--mac-lookup", action="store_true",
+                     help="look up each host's MAC address and vendor from the local ARP/neighbor "
+                          "table (only works for hosts on the same local link, not across routers)")
+    g_check.add_argument("--ignore", default="", metavar="SPEC",
+                     help="suppress findings you've already reviewed and accepted, so they "
+                          "don't clutter every future run. Comma-separated entries, each "
+                          "either a bare port ('4444' - ignore on ANY host) or "
+                          "'ip:port' ('192.168.1.10:4444' - ignore only on that host). "
+                          "One-shot CLI filter, not a persisted baseline - "
+                          "pair it with --config to make it stick across runs.")
+
+    g_report = ap.add_argument_group("reporting & output")
+    g_report.add_argument("-o", "--output", metavar="FILE", help="save JSON report to this file")
+    g_report.add_argument("--pdf", action="store_true",
+                     help="also render a polished, human-friendly PDF report (needs 'reportlab'; "
+                          "pairs well with --auto-install-tools to install it automatically)")
+    g_report.add_argument("--pdf-output", default="netaudit-report.pdf", metavar="FILE",
+                     help="path for the PDF report (default: netaudit-report.pdf)")
+    g_report.add_argument("--map", action="store_true",
+                     help="also render an HTML host overview (a color-coded grid of hosts, "
+                          "NOT a network topology map - it doesn't show links between devices)")
+    g_report.add_argument("--map-output", default="netaudit-hosts.html", metavar="FILE",
+                     help="path for the HTML host overview (default: netaudit-hosts.html)")
+    g_report.add_argument("--history", action="store_true",
+                     help="compare this scan's open ports against the last run of the SAME "
+                          "target scope (new/closed ports, new/returning/missing hosts)")
+    g_report.add_argument("--history-file", default=HISTORY_FILE_DEFAULT, metavar="FILE",
+                     help=f"where scan history is stored (default: {HISTORY_FILE_DEFAULT})")
+    g_report.add_argument("-q", "--quiet", action="store_true",
+                     help="suppress all progress/status/report console output - for scripted/cron "
+                          "use where you only want the exit code and/or files from -o/--pdf/--map. "
+                          "Does NOT suppress the permission prompt unless -y is also given")
+
+    g_auto = ap.add_argument_group("automation & integration")
+    g_auto.add_argument("--telegram-token", metavar="TOKEN",
+                     help="Telegram bot token to send a scan summary to")
+    g_auto.add_argument("--telegram-chat-id", metavar="ID",
+                     help="Telegram chat ID to send the summary to")
+    g_auto.add_argument("--install-cron", metavar="SCHEDULE",
+                     help="install a crontab entry to re-run this exact scan on a schedule, e.g. "
+                          "--install-cron '0 * * * *' for hourly. Requires 'crontab'.")
+    g_auto.add_argument("--config", metavar="FILE",
+                     help="JSON file of default CLI options (keys match flag names without "
+                          "leading dashes, e.g. {\"ports\": \"all\", \"check_shares\": true}). "
+                          "Real CLI flags always override it. Note: -y/--yes, targets and "
+                          "--install-cron can NEVER be set this way, only on the real command line")
+    g_auto.add_argument("--auto-install-tools", action="store_true",
                      help="if 'smbclient', 'showmount' or 'reportlab' are missing, install them "
                           "automatically (system package manager for binaries, pip for reportlab). "
-                          "Needs root/sudo for system packages; you'll be prompted if required.")
-    ap.add_argument("--udp", action="store_true",
-                     help="also scan common UDP services (DNS, NTP, SNMP, NetBIOS, SSDP, mDNS, etc). "
-                          "Slower and less reliable than TCP by nature of the protocol.")
-    ap.add_argument("--udp-ports", default=",".join(str(p) for p in UDP_NAMES),
-                     help=f"comma-separated UDP ports to probe with --udp (default: common UDP services)")
-    ap.add_argument("--all", action="store_true",
+                          "Needs root/sudo for system packages; you'll be prompted if required")
+
+    g_conv = ap.add_argument_group("convenience")
+    g_conv.add_argument("--all", action="store_true",
                      help="turn on every compatible check at once: full port range (unless "
                           "you also pass your own -p), --check-default-creds, --check-shares, "
                           "--udp, --check-upnp, --fingerprint-os, --mac-lookup, --pdf, --map, "
-                          "--history. This is thorough, not fast - it WILL take noticeably "
-                          "longer than the defaults, especially with --ports all. Does NOT "
-                          "imply --auto-install-tools, --install-cron, or Telegram (those need "
-                          "either sudo/pip side effects or secrets only you can provide) - add "
-                          "them yourself alongside --all if you want them too.")
-    ap.add_argument("--ignore", default="",
-                     help="suppress findings you've already reviewed and accepted, so they "
-                          "don't clutter every future run. Comma-separated entries, each "
-                          "either a bare port ('4444' - ignore that port on ANY host) or "
-                          "'ip:port' ('192.168.1.10:4444' - ignore only on that host). "
-                          "This is a one-shot CLI filter, not a persisted baseline file - "
-                          "pair it with --config to make it stick across runs.")
-    ap.add_argument("--check-upnp", action="store_true",
-                     help="probe each host for UPnP/SSDP (port 1900/UDP) responses")
-    ap.add_argument("--fingerprint-os", action="store_true",
-                     help="rough OS guess from ping TTL (Linux/Windows/network-gear). "
-                          "Needs the system 'ping' command.")
-    ap.add_argument("--mac-lookup", action="store_true",
-                     help="look up each host's MAC address and vendor from the local ARP/neighbor "
-                          "table (only works for hosts on the same local link, not across routers)")
-    ap.add_argument("-o", "--output", help="save JSON report to this file")
-    ap.add_argument("--pdf", action="store_true",
-                     help="also render a polished, human-friendly PDF report (needs 'reportlab'; "
-                          "pairs well with --auto-install-tools to install it automatically).")
-    ap.add_argument("--pdf-output", default="netaudit-report.pdf",
-                     help="path for the PDF report (default: netaudit-report.pdf)")
-    ap.add_argument("--map", action="store_true",
-                     help="also render an HTML host overview (a color-coded grid of hosts, "
-                          "NOT a network topology map - it doesn't show links between devices)")
-    ap.add_argument("--map-output", default="netaudit-hosts.html",
-                     help="path for the HTML host overview (default: netaudit-hosts.html)")
-    ap.add_argument("--history", action="store_true",
-                     help="compare this scan's open ports against the last run and show what "
-                          "changed (new/closed ports, new hosts). Saves state after the scan.")
-    ap.add_argument("--history-file", default=HISTORY_FILE_DEFAULT,
-                     help=f"where scan history is stored (default: {HISTORY_FILE_DEFAULT})")
-    ap.add_argument("--telegram-token", help="Telegram bot token to send a scan summary to")
-    ap.add_argument("--telegram-chat-id", help="Telegram chat ID to send the summary to")
-    ap.add_argument("--install-cron", metavar="SCHEDULE",
-                     help="install a crontab entry to re-run this exact scan on a schedule, e.g. "
-                          "--install-cron '0 * * * *' for hourly. Requires 'crontab' to be available.")
-    ap.add_argument("--config", help="path to a JSON file of default CLI options "
-                                      "(keys match these flag names without leading dashes, "
-                                      "e.g. {\"ports\": \"all\", \"check_shares\": true}). "
-                                      "Actual CLI flags always override the config file. "
-                                      "Note: -y/--yes, targets and --install-cron can NEVER "
-                                      "be set via config, only on the real command line.")
-    ap.add_argument("-y", "--yes", action="store_true", help="skip the permission prompt")
-    ap.add_argument("-q", "--quiet", action="store_true",
-                     help="suppress all progress/status/report console output - useful for "
-                          "scripted or cron use where you only want the exit code and/or "
-                          "whatever file(s) you asked for via -o/--pdf/--map/--history. "
-                          "Does NOT suppress the permission prompt unless -y is also given.")
+                          "--history. Thorough, not fast - noticeably slower than the defaults. "
+                          "Does NOT imply --auto-install-tools, --install-cron, or Telegram "
+                          "(those need sudo/pip side effects or secrets only you can provide) - "
+                          "add them yourself alongside --all if you want them too")
+
+    g_safety = ap.add_argument_group("safety")
+    g_safety.add_argument("-y", "--yes", action="store_true", help="skip the permission prompt")
 
     if config_defaults:
         ap.set_defaults(**config_defaults)  # CLI flags on sys.argv still override these
@@ -1871,23 +1988,30 @@ def main():
             sys.exit("Aborted.")
 
     max_hosts = None if args.max_hosts == 0 else args.max_hosts
-    all_targets = []
+    # Two-phase: resolve + size-check every target BEFORE expanding any of them.
+    # resolve_target()/target_host_count() are O(1) per target (ipaddress.num_addresses
+    # doesn't enumerate) - this is what lets the combined-size check reject a huge
+    # range (e.g. one /0 among several small CIDRs) without ever materializing a
+    # giant list first. Only expand_target() - called after the check passes -
+    # actually builds the per-address list, and only once we know the total is safe.
+    resolved_targets = []
     try:
-        # Each target is expanded WITHOUT its own per-target cap first (max_hosts=None
-        # here), then the combined total across ALL targets is checked once below.
-        # Checking each target separately would let someone bypass --max-hosts by
-        # splitting one big range into several smaller-looking ones on the command
-        # line (each individually under the limit, but summing to far more).
         for t in args.targets:
-            all_targets.extend(parse_targets(t, None))
+            resolved_targets.append((t, resolve_target(t)))
     except IPv6NotSupportedError as e:
         sys.exit(f"[!] {e}")
-    if max_hosts is not None and len(all_targets) > max_hosts:
+
+    total_count = sum(target_host_count(r) for _, r in resolved_targets)
+    if max_hosts is not None and total_count > max_hosts:
         sys.exit(
-            f"[!] The combined targets expand to {len(all_targets)} addresses across "
+            f"[!] The combined targets expand to {total_count} addresses across "
             f"{len(args.targets)} target(s), which is over the safety limit of {max_hosts}. "
-            f"Use smaller ranges, or pass --max-hosts {len(all_targets)} to raise the limit."
+            f"Use smaller ranges, or pass --max-hosts {total_count} to raise the limit."
         )
+
+    all_targets = []
+    for _, r in resolved_targets:
+        all_targets.extend(expand_target(r))
     try:
         ports = parse_ports(args.ports)
     except PortSpecError as e:
