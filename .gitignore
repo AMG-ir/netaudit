@@ -9,3 +9,13 @@ netaudit-report.pdf
 netaudit-hosts.html
 report.json
 *.netaudit_history.json
+web_history.json
+.netaudit_web_auth.json
+web_history.sqlite3
+web_history.sqlite3-wal
+web_history.sqlite3-shm
+ids.sqlite3
+ids.sqlite3-wal
+ids.sqlite3-shm
+netaudit-report.csv
+netaudit.sarif
