@@ -151,9 +151,6 @@ MAC/vendor, and OS guesses are attached to the per-host dict alongside
 
 ## Known limitations
 
-- **IPv4 only.** IPv6 targets/hostnames are explicitly rejected with a clear
-  error rather than silently mishandled — the scanner uses `AF_INET` sockets
-  throughout, so partial IPv6 support would be worse than none.
 - **Multi-interface auto-detection is Linux-only** (via `ip addr`). On
   macOS/Windows, auto-detection falls back to a single best-guess IP/subnet,
   which can occasionally be wrong if multiple interfaces (e.g. a VPN) are up
@@ -167,16 +164,48 @@ MAC/vendor, and OS guesses are attached to the per-host dict alongside
 - **The embedded OUI vendor table and version/CVE lists are small and
   static** — not a live feed, not exhaustive. Treat "known-weak version"
   findings as a prompt to check further, not a confirmed CVE match.
-- **No automated test suite yet.** Functions were tested manually and
-  interactively during development (see commit history / conversation), but
-  there's no `pytest` suite checking `parse_targets`, `parse_ports`,
-  `diff_against_history`, etc. against regressions. This is the most
-  valuable next contribution if you're picking this project up.
 - **`--check-shares` and `--pdf` depend on external tools** (`smbclient`,
   `showmount`/nfs-common, `reportlab`) that aren't always installed;
   `--auto-install-tools` can install them but needs sudo/pip and will modify
   your system environment (see the flag's `--help` text for the venv caveat
   around `reportlab`).
+
+## IDS/IPS operation
+
+`ids_engine.py` supports `detect`, `recommend`, `temporary-block`, and
+`enforce` modes. `ids_agent.py` connects normalized capture events to the
+engine and SQLite alert storage. `packet_capture.py` requires Scapy plus the
+platform capture provider. `ids_signatures.py` contains bounded, metadata-first
+indicators for HTTP, DNS, SMB, SSH, and RDP.
+
+The Web Monitor provides an IDS/IPS page for alert and rule review. Rule edits
+are authenticated and protected by the Web session's CSRF token. Use Detect or
+Dry-Run while establishing an allowlist; only then consider temporary blocking.
+`firewall_adapters.FirewallEnforcer` auto-expires a block after its TTL and
+refuses to block loopback or this host's own detected IP, but that is the only
+built-in protection - it does **not** know your gateway, DNS server, or any
+other address you rely on, so add those to your own allowlist before enabling
+`enforce` mode on a live network.
+
+## Web dashboard
+
+```bash
+python3 web_monitor.py --host 127.0.0.1 --port 8765
+```
+
+The first command asks for the password twice without displaying it. If no
+auth file exists yet, the server instead bootstraps a random temporary
+password on first startup and prints it to the console once - use that to log
+in, and you will be required to change it before doing anything else (this is
+enforced server-side, not just a reminder). The password is stored as
+a salted PBKDF2-HMAC-SHA256 digest, sessions are server-side tokens with CSRF
+protection on writes, and a login-attempt rate limit is enforced per source IP.
+
+- A missing auth file is initialized with a random temporary password (shown
+  once in the console at first startup) and a mandatory password-change flag
+  that the server actually enforces - a session can't reach any other route
+  until the password is changed. Do not expose the dashboard to a network
+  before replacing it.
 
 ## Safety notes
 
