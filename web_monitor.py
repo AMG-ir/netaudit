@@ -1,0 +1,974 @@
+#!/usr/bin/env python3
+"""Local web dashboard for NetAudit."""
+
+import argparse
+import getpass
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+import uuid
+import queue
+import urllib.parse
+import urllib.request
+import ssl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+from concurrent.futures import ThreadPoolExecutor
+
+import netaudit
+import security_audit
+import endpoint_audit
+import advanced_audit
+import ids_storage
+import ids_engine
+import agent_service
+import cve_database
+
+
+ROOT = Path(__file__).resolve().parent
+WEB_ROOT = ROOT / "web"
+STATE_LOCK = threading.Lock()
+SESSION_LOCK = threading.Lock()
+HISTORY_FILE = ROOT / "web_history.json"
+HISTORY_DB = ROOT / "web_history.sqlite3"
+IDS_DB = ROOT / "ids.sqlite3"
+AUTH_FILE = ROOT / ".netaudit_web_auth.json"
+# No fixed default password: a known universal default ("1234" in the
+# previous version) is itself a vulnerability the moment this dashboard is
+# reachable from more than localhost. ensure_default_web_password() below
+# generates a random one per installation instead and prints it once.
+SESSION_COOKIE = "netaudit_session"
+SESSION_TTL = 8 * 60 * 60
+SESSIONS = {}
+LOGIN_ATTEMPTS = {}
+MAX_BODY_BYTES = 1_048_576
+LOGIN_WINDOW = 15 * 60
+LOGIN_LIMIT = 5
+CANCEL_EVENT = threading.Event()
+HISTORY = []
+STATE = {
+    "status": "idle",
+    "job_id": None,
+    "phase": "",
+    "progress": 0,
+    "message": "آمادهٔ شروع اسکن",
+    "report": None,
+    "error": None,
+    "log": [],
+    "risk_score": 0,
+    "queue_position": 0,
+}
+JOB_QUEUE = queue.Queue()
+JOBS = {}
+ACTIVE_JOB_ID = None
+JOB_LOCK = threading.Lock()
+IDS_ENGINE = ids_engine.IDSEngine(mode="detect")
+
+
+class ScanCancelled(Exception):
+    pass
+
+
+def password_digest(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 240000).hex()
+
+
+def load_auth_record():
+    try:
+        record = json.loads(AUTH_FILE.read_text(encoding="utf-8"))
+        if isinstance(record, dict) and record.get("salt") and record.get("digest"):
+            return record
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def write_auth_record(password, must_change=False):
+    salt = secrets.token_bytes(16)
+    AUTH_FILE.write_text(json.dumps({
+        "algorithm": "PBKDF2-HMAC-SHA256",
+        "iterations": 240000,
+        "salt": salt.hex(),
+        "digest": password_digest(password, salt),
+        "must_change": bool(must_change),
+    }, indent=2), encoding="utf-8")
+    try:
+        AUTH_FILE.chmod(0o600)
+    except OSError:
+        pass
+
+
+def ensure_default_web_password():
+    """
+    On first run (no auth file yet), generate a random temporary password,
+    store its hash with must_change=True, and return the PLAINTEXT password
+    so the caller (main()) can show it to the operator exactly once - nothing
+    after this function ever has access to it again, only its hash.
+    Returns None if an auth file already existed (nothing to bootstrap).
+    """
+    if load_auth_record():
+        return None
+    temporary_password = secrets.token_urlsafe(9)  # ~12 chars, URL-safe
+    write_auth_record(temporary_password, must_change=True)
+    return temporary_password
+
+
+def set_web_password():
+    first = getpass.getpass("New NetAudit web password: ")
+    second = getpass.getpass("Repeat password: ")
+    if len(first) < 8:
+        raise SystemExit("Password must be at least 8 characters long.")
+    if first != second:
+        raise SystemExit("Passwords do not match.")
+    write_auth_record(first, must_change=False)
+    print(f"Web password saved to {AUTH_FILE}")
+
+
+def verify_web_password(password):
+    record = load_auth_record()
+    if not record:
+        return False
+    try:
+        salt = bytes.fromhex(record["salt"])
+        digest = password_digest(password, salt)
+        return hmac.compare_digest(digest, record["digest"])
+    except (TypeError, ValueError, KeyError):
+        return False
+
+
+def auth_requires_change():
+    record = load_auth_record()
+    return bool(record and record.get("must_change"))
+
+
+def session_csrf_token(token):
+    with SESSION_LOCK:
+        session = SESSIONS.get(token)
+        return session.get("csrf") if isinstance(session, dict) else None
+
+
+def session_role(token):
+    with SESSION_LOCK:
+        session = SESSIONS.get(token)
+        return session.get("role", "admin") if isinstance(session, dict) else "admin"
+
+
+def change_web_password(current, new_password):
+    if not verify_web_password(current):
+        raise ValueError("Current password is incorrect")
+    if len(new_password) < 8:
+        raise ValueError("New password must be at least 8 characters long")
+    write_auth_record(new_password, must_change=False)
+
+
+def open_history_db():
+    connection = sqlite3.connect(HISTORY_DB, timeout=5)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS scan_history (
+            id TEXT PRIMARY KEY,
+            created TEXT NOT NULL,
+            target TEXT NOT NULL,
+            scanned INTEGER NOT NULL,
+            hosts INTEGER NOT NULL,
+            findings INTEGER NOT NULL,
+            options_json TEXT NOT NULL,
+            report_json TEXT NOT NULL
+        )
+    """)
+    connection.commit()
+    return connection
+
+
+def session_from_request(handler):
+    cookie_header = handler.headers.get("Cookie", "")
+    cookies = {}
+    for item in cookie_header.split(";"):
+        if "=" in item:
+            key, value = item.strip().split("=", 1)
+            cookies[key] = value
+    token = cookies.get(SESSION_COOKIE)
+    if not token:
+        return None
+    with SESSION_LOCK:
+        session = SESSIONS.get(token)
+        created = session.get("created") if isinstance(session, dict) else session
+        if created is None or time.time() - created > SESSION_TTL:
+            SESSIONS.pop(token, None)
+            return None
+    return token
+
+
+def login_allowed(ip):
+    now = time.time()
+    with SESSION_LOCK:
+        attempts = [stamp for stamp in LOGIN_ATTEMPTS.get(ip, []) if now - stamp < LOGIN_WINDOW]
+        LOGIN_ATTEMPTS[ip] = attempts
+        return len(attempts) < LOGIN_LIMIT
+
+
+def record_login_attempt(ip, success=False):
+    with SESSION_LOCK:
+        if success:
+            LOGIN_ATTEMPTS.pop(ip, None)
+        else:
+            LOGIN_ATTEMPTS.setdefault(ip, []).append(time.time())
+
+
+def load_web_history():
+    global HISTORY
+    connection = open_history_db()
+    try:
+        count = connection.execute("SELECT COUNT(*) FROM scan_history").fetchone()[0]
+        if count == 0 and HISTORY_FILE.exists():
+            try:
+                legacy = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+                if isinstance(legacy, list):
+                    HISTORY = legacy[:20]
+                    connection.close()
+                    save_web_history()
+                    return
+            except (OSError, ValueError):
+                pass
+        rows = connection.execute(
+            "SELECT id, created, target, scanned, hosts, findings, options_json, report_json "
+            "FROM scan_history ORDER BY created DESC LIMIT 20"
+        ).fetchall()
+        HISTORY = [{"id": row[0], "created": row[1], "target": row[2],
+                    "scanned": row[3], "hosts": row[4], "findings": row[5],
+                    "options": json.loads(row[6]), "report": json.loads(row[7])}
+                   for row in rows]
+    finally:
+        connection.close()
+
+
+def save_web_history():
+    connection = open_history_db()
+    try:
+        connection.execute("DELETE FROM scan_history")
+        connection.executemany(
+            "INSERT INTO scan_history "
+            "(id, created, target, scanned, hosts, findings, options_json, report_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [(entry["id"], entry["created"], entry["target"], entry["scanned"],
+              entry["hosts"], entry["findings"], json.dumps(entry["options"], ensure_ascii=False),
+              json.dumps(entry["report"], ensure_ascii=False)) for entry in HISTORY[:20]],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def record_history(report, options):
+    entry = {
+        "id": uuid.uuid4().hex,
+        "created": report["started"],
+        "target": report["target"],
+        "scanned": report["scanned"],
+        "hosts": len(report["hosts"]),
+        "findings": sum(len(host["findings"]) for host in report["hosts"]),
+        "options": {"profile": options.get("profile", "standard"),
+                    "min_severity": options.get("min_severity", "INFO")},
+        "report": report,
+    }
+    with STATE_LOCK:
+        HISTORY.insert(0, entry)
+        save_web_history()
+    return entry
+
+
+def profile_defaults(profile):
+    defaults = {
+        "quick": {"ports": "common", "timeout": 0.5, "retries": 0, "threads": 200,
+                  "discovery": "tcp"},
+        "standard": {"ports": "common", "timeout": 0.8, "retries": 1, "threads": 200},
+        "deep": {"ports": "all", "timeout": 1.0, "retries": 2, "threads": 300,
+                   "udp": True, "check_shares": True, "check_upnp": True,
+                   "fingerprint_os": True, "mac_lookup": True, "discovery": "thorough"},
+    }
+    return dict(defaults.get(profile, defaults["standard"]))
+
+
+def update_state(**values):
+    job_id = values.get("job_id")
+    with STATE_LOCK:
+        message = values.get("message")
+        if message and message != STATE.get("message"):
+            log_entries = list(STATE.get("log", []))
+            log_entries.append(message)
+            STATE["log"] = log_entries[-80:]
+        STATE.update(values)
+    if job_id:
+        with JOB_LOCK:
+            job = JOBS.get(job_id)
+            if job:
+                for key, value in values.items():
+                    if key not in ("report",):
+                        job[key] = value
+
+
+def parse_targets(raw_targets):
+    targets = [item for item in re.split(r"[\s,]+", raw_targets.strip()) if item]
+    if not targets:
+        raise ValueError("حداقل یک IP، hostname یا CIDR وارد کنید")
+    return targets
+
+
+def filter_report(report, minimum_severity):
+    threshold = netaudit.SEV_ORDER.index(minimum_severity)
+    for host in report["hosts"]:
+        host["findings"] = [
+            finding for finding in host["findings"]
+            if netaudit.SEV_ORDER.index(finding["severity"]) <= threshold
+        ]
+
+
+def enrich_risk(report):
+    weights = {"CRITICAL": 10.0, "HIGH": 7.0, "MEDIUM": 4.0, "LOW": 2.0, "INFO": 0.0}
+    confidence_factor = {"HIGH": 1.0, "MEDIUM": 0.7, "LOW": 0.4}
+    total = 0.0
+    for host in report.get("hosts", []):
+        host_score = 0.0
+        for finding in host.get("findings", []):
+            host_score += weights.get(finding.get("severity"), 0.0) * confidence_factor.get(
+                finding.get("confidence", "MEDIUM"), 0.7
+            )
+        host["risk_score"] = round(min(100.0, host_score), 1)
+        total += host_score
+    report["risk_score"] = round(min(100.0, total), 1)
+    report["risk_level"] = ("CRITICAL" if total >= 10 else "HIGH" if total >= 7 else
+                             "MEDIUM" if total >= 4 else "LOW" if total > 0 else "NONE")
+    return report
+
+
+def send_monitor_alert(report, changes):
+    """Send optional alerts configured through environment variables."""
+    summary = {
+        "target": report.get("target", ""),
+        "risk_score": report.get("risk_score", 0),
+        "risk_level": report.get("risk_level", "NONE"),
+        "hosts": len(report.get("hosts", [])),
+        "findings": sum(len(host.get("findings", [])) for host in report.get("hosts", [])),
+        "changes": changes or [],
+    }
+    webhook = os.environ.get("NETAUDIT_WEBHOOK_URL", "")
+    if webhook and urllib.parse.urlparse(webhook).scheme in ("http", "https"):
+        try:
+            request = urllib.request.Request(
+                webhook,
+                data=json.dumps(summary, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "NetAudit-Monitor/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=5):
+                pass
+        except Exception:
+            update_state(message="Webhook alert failed")
+    token = os.environ.get("NETAUDIT_TELEGRAM_TOKEN", "")
+    chat_id = os.environ.get("NETAUDIT_TELEGRAM_CHAT_ID", "")
+    if token and chat_id:
+        text = (f"NetAudit alert: {summary['risk_level']} risk ({summary['risk_score']})\n"
+                f"Target: {summary['target']}\nHosts: {summary['hosts']}\n"
+                f"Findings: {summary['findings']}\nChanges: {len(summary['changes'])}")
+        try:
+            netaudit.send_telegram(token, chat_id, text)
+        except Exception:
+            update_state(message="Telegram alert failed")
+
+
+def run_scan(options, job_id, cancel_event=None):
+    cancel_event = cancel_event or CANCEL_EVENT
+    netaudit.QUIET = True
+    netaudit.USE_COLOR = False
+    profile = profile_defaults(options.get("profile", "standard"))
+    profile.update({key: value for key, value in options.items() if value is not None})
+    profile.setdefault("targets", "")
+    targets = parse_targets(profile["targets"])
+    timeout = float(profile.get("timeout", 0.8))
+    retries = int(profile.get("retries", 1))
+    threads = int(profile.get("threads", 200))
+    max_hosts = int(profile.get("max_hosts", 4096))
+    max_hosts = None if max_hosts == 0 else max_hosts
+    resolved_targets = [(target, netaudit.resolve_target(target)) for target in targets]
+    total_count = sum(netaudit.target_host_count(resolved) for _, resolved in resolved_targets)
+    if max_hosts is not None and total_count > max_hosts:
+        raise ValueError(f"تعداد هدف‌ها ({total_count}) از سقف {max_hosts} بیشتر است")
+    all_targets = []
+    for _, resolved in resolved_targets:
+        all_targets.extend(netaudit.expand_target(resolved))
+
+    ports = netaudit.parse_ports(profile.get("ports", "common"))
+    ignore_global, ignore_host = netaudit.parse_ignore_spec(profile.get("ignore", ""))
+    udp_ports = []
+    if profile.get("udp"):
+        udp_ports = sorted({int(item.strip()) for item in profile.get("udp_ports", "").split(",") if item.strip()})
+    update_state(phase="discovery", progress=5, message=f"در حال کشف {len(all_targets)} هدف", job_id=job_id)
+    if profile.get("skip_discovery"):
+        alive = all_targets
+        discovery_evidence = {ip: ["forced:skip-discovery"] for ip in alive}
+    else:
+        with ThreadPoolExecutor(max_workers=netaudit._worker_count(threads, len(all_targets))) as executor:
+            discovery_results = list(executor.map(
+                lambda ip: netaudit.discover_host(ip, timeout, retries, profile.get("discovery", "hybrid")), all_targets
+            ))
+        alive = [ip for ip, result in zip(all_targets, discovery_results) if result[0]]
+        discovery_evidence = {ip: result[1] for ip, result in zip(all_targets, discovery_results) if result[0]}
+
+    hosts = []
+    for index, ip in enumerate(alive, start=1):
+        if cancel_event.is_set():
+            raise ScanCancelled("اسکن توسط کاربر لغو شد")
+        progress = 10 + int((index - 1) / max(1, len(alive)) * 70)
+        update_state(phase="scanning", progress=progress,
+                     message=f"در حال اسکن {ip} ({index}/{len(alive)})", job_id=job_id)
+        open_ports = netaudit.scan_ports(ip, ports, timeout, threads, retries)
+        udp_results = (netaudit.scan_udp_results(ip, udp_ports, timeout, threads, retries)
+                       if udp_ports else {})
+        udp_details = {port: result["evidence"] for port, result in udp_results.items()
+                       if result["state"] == "open"}
+        udp_open = sorted(udp_details)
+        services, findings, shares = netaudit.analyze_host(
+            ip, open_ports, timeout,
+            bool(profile.get("check_default_creds")),
+            bool(profile.get("check_shares")),
+            bool(profile.get("auto_install_tools")),
+            bool(profile.get("check_upnp")),
+        )
+        for port in udp_open:
+            if port not in netaudit.UDP_NAMES:
+                continue
+            protocol_probe = port in netaudit.UDP_PROBE_PORTS and netaudit.UDP_PROBE_PORTS[port] != b"\x00"
+            confidence = "HIGH" if protocol_probe else "LOW"
+            findings.append({
+                "severity": "INFO",
+                "port": port,
+                "title": f"UDP {netaudit.UDP_NAMES[port]} responds",
+                "fix": "Confirm this service should be reachable; restrict it if not",
+                "confidence": confidence,
+                "evidence": udp_details.get(port, "UDP response received"),
+            })
+        if ignore_global or ignore_host:
+            findings = netaudit.apply_ignore_filter(findings, ip, ignore_global, ignore_host)
+        host_entry = {"ip": ip, "services": services, "findings": findings,
+                      "shares": shares, "udp_ports": udp_open, "udp_results": udp_results,
+                      "discovery": discovery_evidence.get(ip, [])}
+        if profile.get("mac_lookup"):
+            mac = netaudit.get_mac_for_ip(ip)
+            if mac:
+                host_entry["mac"] = mac
+                host_entry["vendor"] = netaudit.mac_vendor(mac)
+        if profile.get("fingerprint_os"):
+            os_guess = netaudit.os_fingerprint_ttl(ip, timeout)
+            if os_guess:
+                host_entry["os_guess"] = os_guess
+        hosts.append(host_entry)
+
+    report = {
+        "job_id": job_id,
+        "started": netaudit.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "target": ", ".join(targets),
+        "scanned": len(all_targets),
+        "hosts": hosts,
+    }
+    changes = []
+    if profile.get("history"):
+        history_file = profile.get("history_file", netaudit.HISTORY_FILE_DEFAULT)
+        scope = netaudit.history_scope_key(targets)
+        history = netaudit.load_history(history_file)
+        changes = netaudit.diff_against_history(report, history, scope)
+        netaudit.update_history(history, report, scope)
+        netaudit.save_history(history_file, history)
+    if profile.get("audit"):
+        security_audit.validate_scope(targets, max_hosts)
+        security_audit.audit_report(report, changes)
+    filter_report(report, profile.get("min_severity", "INFO"))
+    enrich_risk(report)
+    report["changes"] = changes
+    update_state(phase="complete", progress=100, message="اسکن با موفقیت تمام شد", job_id=job_id)
+    return report
+
+
+def job_view(job):
+    return {key: value for key, value in job.items()
+            if key not in ("cancel_event", "options", "report")}
+
+
+def job_worker():
+    global ACTIVE_JOB_ID
+    while True:
+        job_id, options, cancel_event = JOB_QUEUE.get()
+        with JOB_LOCK:
+            job = JOBS.get(job_id)
+            if not job or job["status"] == "cancelled":
+                JOB_QUEUE.task_done()
+                continue
+            job["status"] = "running"
+        ACTIVE_JOB_ID = job_id
+        update_state(status="running", job_id=job_id, phase="starting", progress=0,
+                     message="اسکن در حال آماده‌سازی است", report=None, error=None, log=[])
+        try:
+            report = run_scan(options, job_id, cancel_event)
+            entry = record_history(report, options)
+            send_monitor_alert(report, report.get("changes", []))
+            with JOB_LOCK:
+                job = JOBS.get(job_id)
+                if job:
+                    job.update({"status": "complete", "report": report,
+                                "history_id": entry["id"], "completed": time.time()})
+            update_state(status="complete", report=report, history_id=entry["id"],
+                         risk_score=report.get("risk_score", 0), job_id=job_id)
+        except ScanCancelled as error:
+            with JOB_LOCK:
+                job = JOBS.get(job_id)
+                if job:
+                    job.update({"status": "cancelled", "error": None, "completed": time.time()})
+            update_state(status="cancelled", phase="cancelled", message=str(error),
+                         error=None, report=None, job_id=job_id)
+        except Exception as error:
+            with JOB_LOCK:
+                job = JOBS.get(job_id)
+                if job:
+                    job.update({"status": "error", "error": str(error), "completed": time.time()})
+            update_state(status="error", phase="error", message="اسکن با خطا متوقف شد",
+                         error=str(error), report=None, job_id=job_id)
+        finally:
+            ACTIVE_JOB_ID = None
+            JOB_QUEUE.task_done()
+
+
+def start_scan(options):
+    validate_scan_options(options)
+    job_id = uuid.uuid4().hex
+    record = {
+        "id": job_id, "status": "queued", "created": time.time(),
+        "phase": "queued", "progress": 0, "message": "در صف اسکن قرار گرفت",
+        "error": None, "history_id": None, "report": None,
+        "options": dict(options), "cancel_event": threading.Event(),
+    }
+    with JOB_LOCK:
+        JOBS[job_id] = record
+        queue_position = sum(1 for item in JOBS.values() if item["status"] == "queued")
+        record["queue_position"] = queue_position
+    JOB_QUEUE.put((job_id, options, record["cancel_event"]))
+    with STATE_LOCK:
+        if STATE["status"] not in ("running",):
+            STATE.update({"status": "queued", "job_id": job_id, "phase": "queued",
+                          "progress": 0, "message": "در صف اسکن قرار گرفت",
+                          "report": None, "error": None, "log": [],
+                          "queue_position": queue_position})
+    return job_id
+
+
+def validate_scan_options(options):
+    if not isinstance(options, dict):
+        raise ValueError("Scan options must be a JSON object")
+    targets = options.get("targets", "")
+    if not isinstance(targets, str) or not targets.strip() or len(targets) > 4096:
+        raise ValueError("Targets must be a non-empty string up to 4096 characters")
+    if options.get("profile", "standard") not in ("quick", "standard", "deep"):
+        raise ValueError("Invalid scan profile")
+    if options.get("discovery", "hybrid") not in ("tcp", "hybrid", "thorough"):
+        raise ValueError("Invalid discovery mode")
+    for key, low, high in (("timeout", 0.05, 30.0), ("retries", 0, 3),
+                           ("threads", 1, netaudit.MAX_SCAN_THREADS),
+                           ("max_hosts", 0, 100000)):
+        if key in options:
+            try:
+                value = float(options[key]) if key == "timeout" else int(options[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"Invalid value for {key}")
+            if not low <= value <= high:
+                raise ValueError(f"{key} must be between {low} and {high}")
+    for key, limit in (("ports", 10000), ("udp_ports", 2000), ("ignore", 4096)):
+        value = options.get(key, "")
+        if not isinstance(value, str) or len(value) > limit:
+            raise ValueError(f"{key} is too long or invalid")
+    for key in ("udp", "check_shares", "check_upnp", "fingerprint_os", "mac_lookup",
+                "check_default_creds", "history", "skip_discovery", "audit"):
+        if key in options and not isinstance(options[key], bool):
+            raise ValueError(f"{key} must be boolean")
+
+
+class MonitorHandler(BaseHTTPRequestHandler):
+    server_version = "NetAuditWeb/1.0"
+
+    def log_message(self, format_string, *args):
+        return
+
+    def send_json(self, payload, status=200, headers=None):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_security_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'")
+        self.send_header("Cache-Control", "no-store")
+
+    def authenticated(self):
+        return session_from_request(self) is not None
+
+    def require_auth(self, write=False, role="viewer", allow_pending_change=False):
+        if self.authenticated():
+            token = session_from_request(self)
+            # A session with a must-change password can ONLY reach the routes
+            # that pass allow_pending_change=True (currently just
+            # /api/change-password). Previously must_change_password was
+            # returned in API responses but never actually enforced here, so
+            # a session could do anything - including leaving the bootstrap
+            # temporary password in place indefinitely - without ever being
+            # forced to change it.
+            if auth_requires_change() and not allow_pending_change:
+                self.send_json({"error": "Password change required before continuing",
+                                "must_change_password": True}, 403)
+                return False
+            if write and self.headers.get("X-CSRF-Token") != session_csrf_token(token):
+                self.send_json({"error": "CSRF token required"}, 403)
+                return False
+            if role == "admin" and session_role(token) != "admin":
+                self.send_json({"error": "Administrator role required"}, 403)
+                return False
+            return True
+        self.send_json({"error": "Authentication required", "authenticated": False}, 401)
+        return False
+
+    def read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValueError("Invalid Content-Length")
+        if length < 0 or length > MAX_BODY_BYTES:
+            raise ValueError("Request body is too large")
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            content = (WEB_ROOT / "index.html").read_bytes()
+            self.send_response(200)
+            self.send_security_headers()
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+            return
+        if parsed.path == "/api/me":
+            self.send_json({"authenticated": self.authenticated(),
+                            "must_change_password": auth_requires_change()})
+            return
+        if not self.require_auth():
+            return
+        if parsed.path == "/api/status":
+            with STATE_LOCK:
+                status = {key: value for key, value in STATE.items() if key != "report"}
+            with JOB_LOCK:
+                status["queue_size"] = sum(1 for job in JOBS.values() if job["status"] == "queued")
+            self.send_json(status)
+            return
+        if parsed.path == "/api/jobs":
+            with JOB_LOCK:
+                jobs = [job_view(job) for job in sorted(
+                    JOBS.values(), key=lambda item: item["created"], reverse=True
+                )[:50]]
+            self.send_json({"jobs": jobs})
+            return
+        if parsed.path == "/api/history":
+            with STATE_LOCK:
+                history = [{key: value for key, value in entry.items() if key != "report"}
+                           for entry in HISTORY]
+            self.send_json({"history": history})
+            return
+        if parsed.path == "/api/history/report":
+            history_id = parse_qs(parsed.query).get("id", [""])[0]
+            with STATE_LOCK:
+                entry = next((item for item in HISTORY if item["id"] == history_id), None)
+            if not entry:
+                self.send_json({"error": "گزارش تاریخی پیدا نشد"}, 404)
+            else:
+                self.send_json({"report": entry["report"]})
+            return
+        if parsed.path == "/api/ids/alerts":
+            db = ids_storage.open_store(IDS_DB)
+            try:
+                self.send_json({"alerts": ids_storage.list_alerts(db)})
+            finally:
+                db.close()
+            return
+        if parsed.path == "/api/ids/rules":
+            db = ids_storage.open_store(IDS_DB)
+            try:
+                self.send_json({"rules": ids_storage.list_rules(db)})
+            finally:
+                db.close()
+            return
+        if parsed.path == "/api/ids/summary":
+            db = ids_storage.open_store(IDS_DB)
+            try:
+                alerts = ids_storage.list_alerts(db, 1000)
+            finally:
+                db.close()
+            severity = {}
+            for alert in alerts:
+                severity[alert["severity"]] = severity.get(alert["severity"], 0) + 1
+            self.send_json({"alerts": len(alerts), "severity": severity,
+                            "engine": IDS_ENGINE.export_state()})
+            return
+        if parsed.path == "/api/report":
+            with STATE_LOCK:
+                report = STATE["report"]
+            self.send_json({"report": report})
+            return
+        if parsed.path == "/api/export":
+            with STATE_LOCK:
+                report = STATE["report"]
+            if not report:
+                self.send_json({"error": "هنوز گزارشی آماده نیست"}, 404)
+                return
+            export_format = parse_qs(parsed.query).get("format", ["json"])[0]
+            if export_format == "json":
+                body = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
+                content_type, filename = "application/json", "netaudit-report.json"
+            elif export_format == "csv":
+                import io
+                buffer = io.StringIO()
+                fields = ["host", "port", "service", "severity", "confidence", "title", "evidence", "fix"]
+                writer = __import__("csv").DictWriter(buffer, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(netaudit.iter_report_findings(report))
+                body, content_type, filename = buffer.getvalue().encode("utf-8-sig"), "text/csv", "netaudit-report.csv"
+            elif export_format == "sarif":
+                import tempfile
+                with tempfile.NamedTemporaryFile(suffix=".sarif", delete=False) as temporary:
+                    temporary_path = temporary.name
+                try:
+                    netaudit.build_sarif_report(report, temporary_path)
+                    body = Path(temporary_path).read_bytes()
+                finally:
+                    Path(temporary_path).unlink(missing_ok=True)
+                content_type, filename = "application/sarif+json", "netaudit.sarif"
+            elif export_format in ("pdf", "map"):
+                import tempfile
+                suffix = ".pdf" if export_format == "pdf" else ".html"
+                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temporary:
+                    temporary_path = temporary.name
+                try:
+                    if export_format == "pdf":
+                        if not netaudit._ensure_reportlab(False):
+                            self.send_json({"error": "برای PDF باید reportlab نصب باشد"}, 503)
+                            return
+                        netaudit.build_pdf_report(report, temporary_path)
+                        content_type, filename = "application/pdf", "netaudit-report.pdf"
+                    else:
+                        netaudit.build_html_map(report, temporary_path)
+                        content_type, filename = "text/html; charset=utf-8", "netaudit-hosts.html"
+                    body = Path(temporary_path).read_bytes()
+                finally:
+                    Path(temporary_path).unlink(missing_ok=True)
+            else:
+                self.send_json({"error": "فرمت خروجی پشتیبانی نمی‌شود"}, 400)
+                return
+            self.send_response(200)
+            self.send_security_headers()
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_error(404)
+
+    def do_POST(self):
+        if self.path == "/api/login":
+            try:
+                client_ip = self.client_address[0]
+                if not login_allowed(client_ip):
+                    self.send_json({"error": "Too many login attempts"}, 429,
+                                   headers={"Retry-After": str(LOGIN_WINDOW)})
+                    return
+                payload = self.read_json()
+                password = str(payload.get("password", ""))
+                if not verify_web_password(password):
+                    record_login_attempt(client_ip)
+                    self.send_json({"error": "Invalid password"}, 401)
+                    return
+                record_login_attempt(client_ip, success=True)
+                token = uuid.uuid4().hex + uuid.uuid4().hex
+                with SESSION_LOCK:
+                    SESSIONS[token] = {"created": time.time(), "csrf": secrets.token_urlsafe(24), "role": "admin"}
+                self.send_json({"ok": True, "must_change_password": auth_requires_change(),
+                                "csrf_token": session_csrf_token(token), "role": "admin"}, headers={
+                    "Set-Cookie": f"{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL}; Path=/"
+                })
+            except Exception:
+                self.send_json({"error": "Invalid request"}, 400)
+            return
+        if self.path == "/api/change-password":
+            if not self.require_auth(write=True, role="admin", allow_pending_change=True):
+                return
+            try:
+                payload = self.read_json()
+                current = str(payload.get("current_password", ""))
+                new_password = str(payload.get("new_password", ""))
+                change_web_password(current, new_password)
+                self.send_json({"ok": True, "must_change_password": False})
+            except Exception as error:
+                self.send_json({"error": str(error)}, 400)
+            return
+        if self.path == "/api/logout":
+            token = session_from_request(self)
+            if token:
+                with SESSION_LOCK:
+                    SESSIONS.pop(token, None)
+            self.send_json({"ok": True}, headers={
+                "Set-Cookie": f"{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/"
+            })
+            return
+        if not self.require_auth(write=True):
+            return
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/cancel":
+            requested_id = parse_qs(parsed.query).get("id", [""])[0]
+            target_id = requested_id or ACTIVE_JOB_ID
+            with JOB_LOCK:
+                job = JOBS.get(target_id)
+                if not job or job["status"] not in ("queued", "running"):
+                    self.send_json({"error": "اسکن فعالی برای لغو وجود ندارد"}, 409)
+                    return
+                job["cancel_event"].set()
+                if job["status"] == "queued":
+                    job["status"] = "cancelled"
+                    job["phase"] = "cancelled"
+                    job["message"] = "اسکن قبل از اجرا لغو شد"
+            if target_id == ACTIVE_JOB_ID:
+                update_state(message="درخواست لغو اسکن ثبت شد", job_id=target_id)
+            self.send_json({"ok": True, "job_id": target_id})
+            return
+        if parsed.path == "/api/endpoint-audit":
+            try:
+                payload = self.read_json()
+                paths = payload.get("integrity_paths", []) if isinstance(payload, dict) else []
+                if not isinstance(paths, list) or len(paths) > 10 or any(
+                        not isinstance(item, str) or len(item) > 512 for item in paths):
+                    raise ValueError("integrity_paths must contain at most 10 short paths")
+                endpoint = endpoint_audit.audit_local_endpoint()
+                files = advanced_audit.snapshot_files(paths) if paths else []
+                result = advanced_audit.build_agent_report(endpoint, files=files)
+                self.send_json({"result": result})
+            except Exception as error:
+                self.send_json({"error": str(error)}, 400)
+            return
+        if parsed.path == "/api/ids/rules":
+            try:
+                rule = self.read_json()
+                if not isinstance(rule, dict) or not rule.get("rule_id"):
+                    raise ValueError("rule_id is required")
+                db = ids_storage.open_store(IDS_DB)
+                try:
+                    ids_storage.upsert_rule(db, rule)
+                finally:
+                    db.close()
+                self.send_json({"ok": True})
+            except Exception as error:
+                self.send_json({"error": str(error)}, 400)
+            return
+        if parsed.path == "/api/agent/snapshot":
+            try:
+                payload = self.read_json()
+                baseline = str(payload.get("baseline", str(ROOT / "netaudit-agent-baseline.json")))
+                paths = payload.get("paths", [])
+                if not isinstance(paths, list) or len(paths) > 10:
+                    raise ValueError("paths must contain at most 10 entries")
+                result = agent_service.run_once(baseline, [str(item) for item in paths])
+                self.send_json({"result": result})
+            except Exception as error:
+                self.send_json({"error": str(error)}, 400)
+            return
+        if parsed.path == "/api/cve/update":
+            try:
+                payload = self.read_json()
+                package = str(payload.get("package", "")).strip()
+                ecosystem = str(payload.get("ecosystem", "PyPI"))
+                database = str(payload.get("database", str(ROOT / "cve-cache.json")))
+                result = cve_database.update_osv(database, package, ecosystem)
+                self.send_json({"updated_at": result.get("updated_at"), "source": result.get("source"),
+                                "advisories": len(result.get("advisories", []))})
+            except Exception as error:
+                self.send_json({"error": str(error)}, 400)
+            return
+        if self.path != "/api/scan":
+            self.send_json({"error": "مسیر پیدا نشد"}, 404)
+            return
+        try:
+            options = self.read_json()
+            validate_scan_options(options)
+            job_id = start_scan(options)
+            self.send_json({"job_id": job_id}, 202)
+        except RuntimeError as error:
+            self.send_json({"error": str(error)}, 409)
+        except Exception as error:
+            self.send_json({"error": str(error)}, 400)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="NetAudit authenticated local web monitor",
+        epilog="Run --set-password once before starting. The dashboard provides Network Scan, White-Hat Audit, Endpoint/Advanced Audit, IDS/IPS alerts and rules, live progress, history, filters, and JSON/CSV/SARIF/PDF/HTML exports. HTTPS is available with --certfile and --keyfile."
+    )
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="bind address; keep 127.0.0.1 for local-only access, or use 0.0.0.0 on a trusted LAN")
+    parser.add_argument("--port", type=int, default=8765,
+                        help="web port (default: 8765)")
+    parser.add_argument("--set-password", action="store_true",
+                        help="set or replace the local web password, then exit")
+    parser.add_argument("--certfile", help="TLS certificate PEM file (enables HTTPS with --keyfile)")
+    parser.add_argument("--keyfile", help="TLS private key PEM file (required with --certfile)")
+    args = parser.parse_args()
+    if args.set_password:
+        set_web_password()
+        return
+    if bool(args.certfile) != bool(args.keyfile):
+        raise SystemExit("--certfile and --keyfile must be supplied together")
+    bootstrapped_password = ensure_default_web_password()
+    if bootstrapped_password:
+        print("=" * 60)
+        print("First run: a temporary web password has been generated.")
+        print(f"  Temporary password: {bootstrapped_password}")
+        print("You will be required to change it on first login. It is shown")
+        print("only this once - if lost, re-run with --set-password instead.")
+        print("=" * 60)
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print("WARNING: dashboard is bound beyond localhost; use HTTPS/reverse proxy on untrusted networks.")
+    threading.Thread(target=job_worker, daemon=True).start()
+    server = ThreadingHTTPServer((args.host, args.port), MonitorHandler)
+    if args.certfile:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(args.certfile, args.keyfile)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    print(f"NetAudit dashboard: http://{args.host}:{args.port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    load_web_history()
+    main()
