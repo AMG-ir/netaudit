@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,24 +7,72 @@ name = "netaudit"
 version = "1.0.0"
 description = "Network scanner and weakness analyzer (detection/enumeration only, not an exploitation tool)"
 readme = "README.md"
-requires-python = ">=3.8"
-license = { text = "MIT" }
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Matin Ghorbani" }]
+keywords = ["network", "security", "audit", "scanner", "ids", "vulnerability"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Networking :: Monitoring",
+    "Topic :: Security",
+]
 
-# Only standard library is required to run NetAudit at all. reportlab is
-# needed solely for --pdf; everything else (--map, --check-shares, --udp,
-# etc.) works without any extra dependency.
+# The scanner, the web dashboard, the endpoint agent and the IDS engine only
+# need the standard library. Everything below is optional and only needed for
+# one specific feature, so a plain `pip install .` stays dependency-free.
 dependencies = []
 
 [project.optional-dependencies]
+# --pdf report generation
 pdf = ["reportlab"]
+# live packet capture for the IDS (packet_capture.py)
+ids = ["scapy"]
+# everything above
+all = ["reportlab", "scapy"]
 
-# This is what makes `netaudit` a real command after installing: setuptools
-# generates a small wrapper script at <venv>/bin/netaudit that imports the
-# netaudit module and calls main() directly - main() already returns an int
-# exit code, so this works exactly the same as running the script yourself
-# with `python3 netaudit.py ...; echo $?`.
+[project.urls]
+Homepage = "https://github.com/AMG-ir/netaudit"
+Issues = "https://github.com/AMG-ir/netaudit/issues"
+
+# Each entry makes a real command after installing. setuptools generates a
+# small wrapper script at <venv>/bin/<name> that imports the module and calls
+# the function, using its return value as the process exit code.
 [project.scripts]
-netaudit = "netaudit:main"
+netaudit = "netaudit:main"              # network scanner / CLI
+netaudit-web = "netaudit_web:main"      # authenticated web dashboard
+netaudit-agent = "agent_service:main"   # read-only endpoint snapshot agent
 
+# NetAudit is a flat set of modules (not a package), so every module that is
+# imported anywhere must be listed here, otherwise `pip install` silently
+# leaves it out and the installed command dies with ModuleNotFoundError.
 [tool.setuptools]
-py-modules = ["netaudit"]
+py-modules = [
+    "netaudit",
+    "netaudit_web",
+    "web_monitor",
+    "security_audit",
+    "firewall_adapters",
+    "advanced_audit",
+    "agent_service",
+    "cve_database",
+    "endpoint_audit",
+    "local_network_audit",
+    "signature_audit",
+    "ids_engine",
+    "ids_agent",
+    "ids_storage",
+    "ids_signatures",
+    "packet_capture",
+]
+# The dashboard frontend. web_monitor.py looks for "web/index.html" next to
+# itself, so shipping `web` as a package puts it at <site-packages>/web/,
+# which is exactly where web_monitor expects it.
+packages = ["web"]
+
+[tool.setuptools.package-data]
+web = ["*.html"]
