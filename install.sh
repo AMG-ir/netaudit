@@ -31,7 +31,12 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
-    echo "[!] python3 not found. Install Python 3.8+ first, then re-run this script."
+    echo "[!] python3 not found. Install Python 3.9+ first, then re-run this script."
+    exit 1
+fi
+
+if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
+    echo "[!] Python 3.9 or newer is required (found: $(python3 --version 2>&1))."
     exit 1
 fi
 
