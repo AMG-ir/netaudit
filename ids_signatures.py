@@ -1,0 +1,24 @@
+"""Payload-light protocol indicators for IDS correlation."""
+
+from __future__ import annotations
+
+import re
+
+
+def inspect_metadata(event):
+    """Inspect bounded metadata/text supplied by a capture adapter."""
+    text = str(event.get("metadata", ""))[:4096]
+    port = int(event.get("dst_port", 0))
+    alerts = []
+    if port in (22, 2222) and re.search(r"SSH-1\.\d", text, re.I):
+        alerts.append({"rule_id": "SSH-LEGACY-PROTOCOL", "severity": "HIGH", "title": "Legacy SSH protocol", "confidence": "HIGH"})
+    if port in (80, 8080, 8000, 443) and re.search(r"(?:union\s+select|\.\./|<script|cmd=|powershell)", text, re.I):
+        alerts.append({"rule_id": "HTTP-SUSPICIOUS-PATTERN", "severity": "HIGH", "title": "Suspicious HTTP request pattern", "confidence": "MEDIUM"})
+    if port == 53 and len(text) > 180:
+        alerts.append({"rule_id": "DNS-LONG-QUERY", "severity": "MEDIUM", "title": "Potential DNS tunneling indicator", "confidence": "LOW"})
+    if port in (445, 139) and re.search(r"(?:null\s+session|anonymous|smb1)", text, re.I):
+        alerts.append({"rule_id": "SMB-WEAK-NEGOTIATION", "severity": "MEDIUM", "title": "Weak SMB negotiation indicator", "confidence": "LOW"})
+    if port in (3389, 3390) and re.search(r"(?:legacy|weak|ntlm)", text, re.I):
+        alerts.append({"rule_id": "RDP-WEAK-AUTH", "severity": "MEDIUM", "title": "Weak RDP authentication indicator", "confidence": "LOW"})
+    return alerts
+
