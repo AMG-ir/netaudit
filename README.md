@@ -74,21 +74,142 @@ netaudit 192.168.1.0/24 --ports all --check-shares \
 
 # Or turn on everything compatible at once (slower, thorough)
 netaudit 192.168.1.0/24 --all
+
+ # Deep CI-friendly scan with machine-readable reports
+ netaudit 192.168.1.0/24 --profile deep --csv --sarif --min-severity HIGH
+
+# Safe white-hat network audit with change indicators
+netaudit 192.168.1.0/24 --audit --history --all
+
+# Read-only local endpoint inventory
+netaudit --endpoint-audit -o endpoint-report.json
+
+# Read-only advanced local audit with file-integrity hashes
+netaudit --advanced-audit --integrity-path ./app --integrity-path ./config \
+    -o advanced-report.json
+
+# Start the read-only endpoint baseline agent once
+python3 agent_service.py --once --baseline agent-baseline.json
+
+# Run periodic endpoint snapshots every five minutes
+python3 agent_service.py --baseline agent-baseline.json --interval 300
+```
+
+`--audit`, `--endpoint-audit`, and `--advanced-audit` are detection-only modes.
+They do not exploit services, brute-force credentials, execute discovered files,
+modify services, or create persistence. A network scan can report indicators;
+it cannot prove that a host is free of a memory-only or endpoint backdoor.
+
+## Web monitor
+
+Run the local dashboard with:
+
+```bash
+python3 web_monitor.py --set-password
+python3 web_monitor.py --host 127.0.0.1 --port 8765
+```
+
+The first command asks for the password twice without displaying it. If no
+auth file exists yet, the server instead bootstraps a random temporary
+password on first startup and prints it to the console once - use that to log
+in, and you will be required to change it before doing anything else (this is
+enforced server-side, not just a reminder). The password is stored as
+a salted PBKDF2-HMAC-SHA256 digest
+in the local, ignored `.netaudit_web_auth.json` file. Then open
+`http://127.0.0.1:8765` and sign in. Sessions use an HttpOnly cookie and expire
+after eight hours. To make it reachable on a
+trusted LAN, bind explicitly with `--host 0.0.0.0`; use HTTPS through a
+reverse proxy before exposing it beyond a trusted network.
+
+The dashboard supports live progress and activity logs, scan cancellation,
+host/service drill-down, finding filters, persistent local SQLite scan history, and
+downloads in JSON, CSV, SARIF, PDF, and HTML Map formats.
+Its tool menu separates Network Scan, White-Hat Audit, read-only Endpoint Audit,
+Advanced Audit/File Integrity, and Reports. Endpoint/Advanced Audit runs through
+the authenticated `/api/endpoint-audit` route and never modifies the local host;
+the network scan accepts `audit: true` to attach safe audit indicators.
+
+The IDS/IPS menu exposes persisted alerts and reviewed rules through the
+authenticated `/api/ids/alerts` and `/api/ids/rules` endpoints. The default IDS
+mode is detection-only. Firewall enforcement is never enabled implicitly.
+The interface can be switched between Persian and English from the language
+selector, with the choice saved in the browser.
+
+The monitor runs scans through a queue, so multiple submitted jobs are kept
+and processed safely one at a time. Each completed report includes a weighted
+risk score/level, per-host risk, discovery evidence, UDP state, and history
+changes. Optional alerts can be enabled before starting the server with
+`NETAUDIT_WEBHOOK_URL` for a JSON webhook, or with
+`NETAUDIT_TELEGRAM_TOKEN` plus `NETAUDIT_TELEGRAM_CHAT_ID` for Telegram.
+
+Dashboard security and operation notes:
+
+- Every scan, report, history, export, and cancellation API requires login.
+- The login session is stored in an `HttpOnly` cookie and expires after eight hours.
+- The password is never stored in the repository. `python3 web_monitor.py
+  --set-password` can configure it from the terminal, and the authenticated
+  dashboard can replace the temporary first-run password.
+- A missing auth file is initialized with a random temporary password (shown
+  once in the console at first startup) and a mandatory password-change flag
+  that the server actually enforces - a session can't reach any other route
+  until the password is changed. Do not expose the dashboard to a network
+  before replacing it.
+- Failed logins are rate-limited per client address, and oversized/malformed
+  scan requests are rejected before a job starts.
+- API and dashboard responses include defensive security headers such as
+  `X-Content-Type-Options`, `X-Frame-Options`, CSP, and `Cache-Control`.
+- Scan history is stored in `web_history.sqlite3` with a one-time migration
+  path from the older `web_history.json` format; generated files are ignored by Git.
+- Use `127.0.0.1` for local access. If using `0.0.0.0`, keep the service on a
+  trusted network and put HTTPS/reverse-proxy protection in front of it for
+  any wider exposure.
+
+For the web server's command-line help:
+
+```bash
+python3 web_monitor.py --help
 ```
 
 ## What it does
 
-1. **Discovery** — finds which hosts in the target range are up (TCP probes,
-   no root required).
-2. **Port scan** — TCP connect scan (`--ports common|all|1-1024|22,80,443`),
-   optional UDP scan for common services (`--udp`).
-3. **Analysis** — banners, TLS/cert checks (any port, not just 443), HTTP
+1. **Discovery** — layered host discovery using TCP probes, optional ICMP,
+   and local ARP neighbor evidence; explicit IPv4 and IPv6 targets are supported.
+2. **Port scan** — family-neutral TCP connect scan (`--ports common|all|1-1024|22,80,443`),
+   plus IPv4/IPv6-aware UDP scanning for common services (`--udp`). UDP
+   results include open/closed/filtered state, confidence, correlation checks,
+   and protocol evidence because silence cannot distinguish a filtered port
+   from a service that ignores the probe.
+3. **Analysis** — protocol-aware service fingerprinting with evidence, method,
+   product/version extraction where available, banners, TLS/cert checks (any port, not just 443), HTTP
    security headers, anonymous FTP, open Redis, SMB/NFS share enumeration,
    known-weak software versions, suspicious/backdoor-associated ports,
    IoT/camera/printer/ICS ports, UPnP/SSDP exposure, MAC vendor lookup, rough
-   OS fingerprint (TTL heuristic).
+   OS fingerprint (TTL heuristic). Selected services such as Redis and
+   Memcached receive a harmless protocol-specific confirmation probe, and
+   matching signatures raise confidence above port-number guesses.
 4. **Report** — console output grouped by severity, optional JSON, PDF
    (`--pdf`), and an HTML host overview (`--map`).
+5. **Safe white-hat audit** — `--audit` adds evidence-based indicators for
+   backdoor-associated ports, exposed management services, newly observed
+   services, and skipped-discovery coverage gaps.
+6. **Read-only endpoint audit** — `--endpoint-audit` inventories local
+   listeners, processes, services, scheduled tasks and platform persistence
+   records on Windows or Linux.
+7. **Advanced audit primitives** — `--advanced-audit` can hash explicitly
+   selected files/directories, compare file baselines, match service versions
+   against a caller-supplied local advisory JSON file, and analyze supplied
+   DNS/ARP/DHCP observations. The advisory source is never downloaded
+   implicitly.
+8. **IDS/IPS core** — normalized events can be correlated for port sweeps,
+   connection bursts, periodic beaconing, authentication bursts, suspicious
+   ports, and DNS tunneling indicators. Alerts include risk score, confidence,
+   evidence, action, and a review status. Duplicate alerts are suppressed.
+9. **Optional packet capture** — `packet_capture.py` can use Scapy with
+   Npcap/libpcap when explicitly started. Capture is not silently enabled at
+   application startup.
+10. **Firewall adapters** — Windows Firewall and Linux nftables command plans
+    are available through a dry-run-first adapter. Temporary blocking requires
+    explicit enforcement and administrator/root permission.
 
 ## Notable flags
 
@@ -96,17 +217,62 @@ netaudit 192.168.1.0/24 --all
 |---|---|
 | `-p/--ports` | `common` (~130 ports), `all` (1–65535), or a custom list/range |
 | `--udp` | Also probe common UDP services |
+| `--discovery MODE` | `tcp`, `hybrid` (TCP+ICMP), or `thorough` (TCP+ICMP+ARP) host discovery |
+| `--color MODE` | Terminal colors: `auto`, `always`, or `never` |
+| `--retries N` | Retry timed-out TCP/UDP probes (0–3, default: 1) |
 | `--check-shares` | Enumerate SMB/NFS/FTP shares reachable without credentials |
 | `--check-default-creds` | Try a few default creds once each (HTTP Basic Auth, FTP) |
 | `--mac-lookup` / `--fingerprint-os` | MAC+vendor / rough OS guess (local link only) |
 | `--history` | Diff this scan against the last run of the *same* target scope |
 | `--ignore PORT,IP:PORT,...` | Suppress findings you've already reviewed |
 | `--pdf` / `--map` | Human-friendly PDF report / HTML host overview |
+| `--csv` | Flat findings report for spreadsheets and pipelines |
+| `--sarif` | SARIF 2.1.0 report for GitHub Code Scanning and CI |
+| `--min-severity LEVEL` | Include only findings at or above a severity |
+| `--profile quick|standard|deep` | Preset scan depth and protocol checks |
 | `--telegram-token` / `--telegram-chat-id` | Send a scan summary to Telegram |
 | `--install-cron 'SCHEDULE'` | Install a crontab entry to re-run this exact scan |
 | `--config file.json` | Load defaults from JSON (strict allowlist — see below) |
 | `-q/--quiet` | Suppress console output, for scripted/cron use |
 | `--max-hosts N` | Safety cap on how many addresses a scan can expand to (default 4096) |
+| `--audit` | Add safe white-hat network indicators and anomaly evidence |
+| `--endpoint-audit` | Collect read-only local listeners, processes, services and persistence evidence |
+| `--advanced-audit` | Run the local read-only agent report with optional integrity/advisory checks |
+| `--integrity-path PATH` | Hash a file or directory for `--advanced-audit`; repeatable |
+| `--advisories JSON` | Use a local, caller-supplied product/version advisory list |
+
+### Endpoint Agent
+
+The agent is a read-only collector. It stores a bounded JSON baseline and
+compares listeners, processes, services, scheduled tasks, persistence records,
+and selected file hashes between snapshots.
+
+```bash
+python3 agent_service.py --once --baseline agent-baseline.json
+python3 agent_service.py --baseline agent-baseline.json --interval 300 \
+    --path /etc --path /opt/myapp
+```
+
+Linux systemd and Windows Scheduled Task installation templates are in
+`deploy/`. Installation is explicit; the repository never silently installs a
+persistent service.
+
+### IDS/IPS operation
+
+`ids_engine.py` supports `detect`, `recommend`, `temporary-block`, and
+`enforce` modes. `ids_agent.py` connects normalized capture events to the
+engine and SQLite alert storage. `packet_capture.py` requires Scapy plus the
+platform capture provider. `ids_signatures.py` contains bounded, metadata-first
+indicators for HTTP, DNS, SMB, SSH, and RDP.
+
+The Web Monitor provides an IDS/IPS page for alert and rule review. Rule edits
+are authenticated and protected by the Web session's CSRF token. Use Detect or
+Dry-Run while establishing an allowlist; only then consider temporary blocking.
+`firewall_adapters.FirewallEnforcer` auto-expires a block after its TTL and
+refuses to block loopback or this host's own detected IP, but that is the only
+built-in protection - it does **not** know your gateway, DNS server, or any
+other address you rely on, so add those to your own allowlist before enabling
+`enforce` mode on a live network.
 
 Run `netaudit --help` for the full categorized list, with examples and exit codes.
 
@@ -125,7 +291,22 @@ of always getting exit `0`:
 ## Project layout
 
 ```
-netaudit.py      the whole tool - scanning, analysis, reporting, CLI
+netaudit.py      network scanning, analysis, reporting, CLI
+security_audit.py safe network audit indicators and bounded scope checks
+endpoint_audit.py read-only Windows/Linux endpoint inventory
+advanced_audit.py file integrity, baseline, advisory and DNS/ARP/DHCP analysis
+agent_service.py persistent read-only endpoint baseline agent
+ids_engine.py correlation, scoring, suppression and safe action engine
+ids_agent.py capture-to-engine-to-SQLite integration
+ids_storage.py SQLite alerts and reviewed rules
+packet_capture.py optional Scapy/Npcap/libpcap event adapter
+ids_signatures.py bounded protocol indicators
+firewall_adapters.py dry-run-first Windows/nftables adapter
+cve_database.py explicit OSV advisory cache with provenance
+signature_audit.py read-only Windows Authenticode checks
+local_network_audit.py local DNS/ARP/DHCP evidence collector
+web_monitor.py   local web dashboard and scan API
+web/             dashboard frontend
 pyproject.toml   packaging metadata (console_scripts entry point: netaudit -> netaudit:main)
 install.sh       sudo installer AND updater: isolated venv under /opt/netaudit + /usr/local/bin symlink
 update.sh        convenience wrapper: git pull + sudo ./install.sh in one command
@@ -135,14 +316,11 @@ README.md        this file
 
 ## Architecture
 
-Everything lives in `netaudit.py`, organized into informal sections (grep for
-the `# ----` banner comments): scanning, UDP scanning, OS fingerprinting,
-MAC/vendor lookup, UPnP, service analysis, share discovery (SMB/NFS/FTP),
-history/diff, PDF/HTML report building, config loading, and `main()`/CLI. A
-custom argparse HelpFormatter groups flags into categories (target selection,
+The network scanner remains in `netaudit.py`; the growing audit functionality
+is split into `security_audit.py`, `endpoint_audit.py`, and `advanced_audit.py`.
+A custom argparse HelpFormatter groups flags into categories (target selection,
 scanning, detection checks, reporting, automation, convenience, safety) for
-`--help`. It is **not** split into separate modules — for a project this size
-that's a reasonable next step if it keeps growing, but hasn't been done here.
+`--help`.
 
 Findings are plain dicts (`severity`, `port`, `title`, `fix`) collected per
 host and passed through a single `add()` closure in `analyze_host()`. Shares,
@@ -151,6 +329,9 @@ MAC/vendor, and OS guesses are attached to the per-host dict alongside
 
 ## Known limitations
 
+- **IPv6 coverage is supported for target expansion and TCP/UDP probing**, but
+  some operating-system evidence such as ARP/MAC lookup remains platform and
+  local-link dependent.
 - **Multi-interface auto-detection is Linux-only** (via `ip addr`). On
   macOS/Windows, auto-detection falls back to a single best-guess IP/subnet,
   which can occasionally be wrong if multiple interfaces (e.g. a VPN) are up
@@ -164,48 +345,20 @@ MAC/vendor, and OS guesses are attached to the per-host dict alongside
 - **The embedded OUI vendor table and version/CVE lists are small and
   static** — not a live feed, not exhaustive. Treat "known-weak version"
   findings as a prompt to check further, not a confirmed CVE match.
+- **Automated regression coverage exists in `tests/test_netaudit.py`.** It
+  covers parsing, discovery, TCP/UDP behavior, service detection, reports,
+  history, Web Monitor validation, safe audit indicators, endpoint parsing,
+  file baselines, advisory matching, and DNS/ARP anomaly analysis. External
+  tools and real third-party services still need environment-specific tests.
+- **The advanced agent is currently a read-only collector and analysis core.**
+  Persistent scheduling, live packet capture, signed-binary reputation, and a
+  continuously refreshed CVE feed require explicit deployment choices and are
+  not silently enabled.
 - **`--check-shares` and `--pdf` depend on external tools** (`smbclient`,
   `showmount`/nfs-common, `reportlab`) that aren't always installed;
   `--auto-install-tools` can install them but needs sudo/pip and will modify
   your system environment (see the flag's `--help` text for the venv caveat
   around `reportlab`).
-
-## IDS/IPS operation
-
-`ids_engine.py` supports `detect`, `recommend`, `temporary-block`, and
-`enforce` modes. `ids_agent.py` connects normalized capture events to the
-engine and SQLite alert storage. `packet_capture.py` requires Scapy plus the
-platform capture provider. `ids_signatures.py` contains bounded, metadata-first
-indicators for HTTP, DNS, SMB, SSH, and RDP.
-
-The Web Monitor provides an IDS/IPS page for alert and rule review. Rule edits
-are authenticated and protected by the Web session's CSRF token. Use Detect or
-Dry-Run while establishing an allowlist; only then consider temporary blocking.
-`firewall_adapters.FirewallEnforcer` auto-expires a block after its TTL and
-refuses to block loopback or this host's own detected IP, but that is the only
-built-in protection - it does **not** know your gateway, DNS server, or any
-other address you rely on, so add those to your own allowlist before enabling
-`enforce` mode on a live network.
-
-## Web dashboard
-
-```bash
-python3 web_monitor.py --host 127.0.0.1 --port 8765
-```
-
-The first command asks for the password twice without displaying it. If no
-auth file exists yet, the server instead bootstraps a random temporary
-password on first startup and prints it to the console once - use that to log
-in, and you will be required to change it before doing anything else (this is
-enforced server-side, not just a reminder). The password is stored as
-a salted PBKDF2-HMAC-SHA256 digest, sessions are server-side tokens with CSRF
-protection on writes, and a login-attempt rate limit is enforced per source IP.
-
-- A missing auth file is initialized with a random temporary password (shown
-  once in the console at first startup) and a mandatory password-change flag
-  that the server actually enforces - a session can't reach any other route
-  until the password is changed. Do not expose the dashboard to a network
-  before replacing it.
 
 ## Safety notes
 
