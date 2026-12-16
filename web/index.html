@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NetAudit Monitor</title>
+  <style>
+    :root { color-scheme:dark; --bg:#070b14; --panel:#101827; --panel-soft:#151f31; --line:#26354d; --text:#eef6ff; --muted:#8ea2bd; --accent:#31d5f5; --green:#42e0a2; --red:#fb7185; --yellow:#f9c74f; --shadow:0 10px 26px #0005; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; color:var(--text); font-family:Inter,Segoe UI,Tahoma,sans-serif; background:linear-gradient(135deg,#0b1725 0%,var(--bg) 42%,#11152a 100%); }
+    main { display:none; position:relative; max-width:1480px; margin:auto; padding:34px 26px 52px; }
+    header { display:flex; justify-content:space-between; gap:18px; align-items:center; margin-bottom:24px; padding:22px 24px; background:linear-gradient(115deg,#102337,#111827); border:1px solid #2b4562; border-radius:20px; box-shadow:var(--shadow); }
+    header > div:first-child { flex:1; }
+    h1 { margin:0; font-size:clamp(25px,3vw,36px); letter-spacing:-.7px; color:var(--accent); text-shadow:0 0 24px #31d5f544; }
+    h2 { margin:0 0 16px; font-size:17px; letter-spacing:.1px; }
+    .subtle { color:var(--muted); font-size:13px; margin-top:5px; }
+    #language { width:auto; min-width:105px; border-color:#3a6687; background:#0c1a2b; }
+    .grid { display:grid; grid-template-columns:370px minmax(0,1fr); gap:22px; align-items:start; }
+    .panel { background:linear-gradient(145deg,#111c2d,#0e1726); border:1px solid var(--line); border-radius:18px; padding:22px; box-shadow:var(--shadow); }
+    .panel:first-child { position:sticky; top:20px; }
+    label { display:block; color:var(--muted); font-size:12px; font-weight:600; margin:14px 0 7px; }
+    input,select,textarea { width:100%; background:#091321; border:1px solid #2b3c55; border-radius:10px; padding:11px 12px; color:var(--text); outline:none; transition:border-color .2s,box-shadow .2s,background .2s; font:inherit; }
+    input:focus,select:focus { border-color:var(--accent); background:#0c1a2b; box-shadow:0 0 0 3px #31d5f51c; }
+    .row { display:grid; grid-template-columns:1fr 1fr; gap:11px; }
+    .checks { display:grid; grid-template-columns:1fr 1fr; gap:9px; margin-top:15px; padding:12px; background:#0a1321aa; border:1px solid #21324a; border-radius:12px; }
+    .check { display:flex; gap:7px; align-items:center; color:var(--text); font-size:12px; margin:0; }
+    .check input { width:15px; height:15px; accent-color:var(--accent); }
+    button,.download { border:0; border-radius:10px; padding:12px 15px; cursor:pointer; font-weight:700; text-decoration:none; display:inline-block; transition:transform .18s,filter .18s,background .18s; }
+    button:hover,.download:hover { transform:translateY(-1px); filter:brightness(1.12); }
+    button { width:100%; margin-top:18px; background:linear-gradient(110deg,#26c8ed,#56e5bb); color:#052437; box-shadow:0 10px 24px #31d5f52b; }
+    button.secondary { background:#26364d; color:var(--text); margin-top:9px; box-shadow:none; }
+    button:disabled { opacity:.45; cursor:wait; transform:none; }
+    .downloads { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
+    .tabs { display:flex; flex-wrap:wrap; gap:9px; margin-bottom:18px; }
+    .tab { width:auto; margin:0; background:#172a41; color:var(--muted); border:1px solid #2b4562; box-shadow:none; }
+    .tab.active { background:linear-gradient(110deg,#26c8ed,#56e5bb); color:#052437; }
+    .tool-section { display:none; }
+    .tool-section.active { display:block; }
+    .tool-output { max-height:330px; overflow:auto; white-space:pre-wrap; font:12px Consolas,monospace; color:#b8d2e8; background:#07101c; border:1px solid #1b2d45; border-radius:10px; padding:13px; margin-top:14px; }
+    .download { background:#1b2b41; color:var(--text); font-size:12px; }
+    .status { display:flex; align-items:center; gap:12px; margin-bottom:14px; padding:13px 15px; background:#0a1422; border:1px solid #21324a; border-radius:12px; }
+    .dot { flex:0 0 12px; width:12px; height:12px; border-radius:50%; background:var(--muted); }
+    .dot.running { background:var(--yellow); box-shadow:0 0 14px var(--yellow); animation:pulse 1.3s infinite; }
+    .dot.complete { background:var(--green); box-shadow:0 0 12px #42e0a266; }
+    .dot.error { background:var(--red); box-shadow:0 0 12px #fb718566; }
+    .progress { height:9px; background:#08111e; border:1px solid #20314a; border-radius:99px; overflow:hidden; margin:12px 0 20px; }
+    .progress span { display:block; height:100%; border-radius:99px; background:linear-gradient(90deg,var(--accent),var(--green)); width:0; transition:width .3s; box-shadow:0 0 15px #31d5f555; }
+    .cards { display:grid; grid-template-columns:repeat(4,1fr); gap:11px; margin-bottom:22px; }
+    .card { min-height:86px; background:linear-gradient(145deg,#152238,#0c1625); border:1px solid #2a405b; border-radius:13px; padding:14px; color:var(--muted); font-size:12px; }
+    .card b { display:block; color:var(--text); font-size:28px; line-height:1; margin-top:10px; }
+    .finding { border-right:4px solid var(--muted); padding:14px 15px; background:#0a1422; border:1px solid #1e3048; border-right-width:4px; border-radius:10px; margin:9px 0; box-shadow:0 5px 16px #0002; }
+    .finding.CRITICAL { border-color:#ef4444; } .finding.HIGH { border-color:#f97316; } .finding.MEDIUM { border-color:var(--yellow); } .finding.LOW { border-color:var(--accent); }
+    .finding-title { font-weight:700; } .finding-meta { color:var(--muted); font-size:12px; line-height:1.75; margin-top:5px; }
+    table { width:100%; border-collapse:separate; border-spacing:0; overflow:hidden; font-size:13px; background:#0a1422; border:1px solid var(--line); border-radius:10px; } th,td { text-align:right; padding:11px; border-bottom:1px solid #1d2c41; } th { color:var(--muted); background:#142238; font-size:12px; } tr:last-child td { border-bottom:0; }
+    .filters { display:grid; grid-template-columns:160px 1fr; gap:9px; margin:12px 0; }
+    .host { background:#0a1422; border:1px solid #243952; border-radius:11px; padding:12px 14px; margin:9px 0; transition:border-color .2s,background .2s; } .host:hover { border-color:var(--accent); background:#0d1929; }
+    .host summary { cursor:pointer; font-weight:700; color:var(--accent); }
+    .log { max-height:170px; overflow:auto; color:#9fb4ca; font:12px Consolas,monospace; background:#07101c; border:1px solid #1b2d45; padding:13px; border-radius:10px; white-space:pre-wrap; }
+    .history { display:grid; gap:8px; } .history button { margin:0; text-align:right; background:#16263b; color:var(--text); font-weight:400; border:1px solid #29415d; } .history button:hover { background:#203650; }
+    .empty { color:var(--muted); text-align:center; padding:34px 20px; background:#0a142299; border:1px dashed #2b405b; border-radius:10px; }
+    .auth-screen { min-height:100vh; display:grid; place-items:center; padding:20px; background:linear-gradient(135deg,#0b1725 0%,var(--bg) 55%,#11152a 100%); }
+    .auth-card { width:min(390px,100%); padding:28px; background:#111c2d; border:1px solid var(--line); border-radius:18px; box-shadow:var(--shadow); }
+    .auth-card h1 { font-size:26px; margin-bottom:8px; }
+    .auth-card input { margin-top:16px; }
+    .auth-card button { margin-top:14px; }
+    .auth-language { display:flex; justify-content:flex-end; margin-bottom:12px; }
+    .password-panel { margin-bottom:18px; padding:16px; background:#3a2618; border:1px solid #8a5a2b; border-radius:14px; }
+    .auth-error { min-height:20px; color:var(--red); font-size:12px; margin-top:10px; }
+    @keyframes pulse { 50% { opacity:.45; transform:scale(.82); } }
+    @media (max-width:980px) { header { flex-wrap:wrap; } .grid { grid-template-columns:1fr; } .panel:first-child { position:static; } }
+    @media (max-width:600px) { main { padding:15px 11px 35px; } header { padding:17px; border-radius:15px; } .cards { grid-template-columns:repeat(2,1fr); } .filters { grid-template-columns:1fr; } .panel { padding:16px; border-radius:14px; } }
+  </style>
+</head>
+<body>
+<section id="authScreen" class="auth-screen">
+  <form class="auth-card" onsubmit="login(event)">
+    <div class="auth-language"><select id="authLanguage" onchange="applyLanguage(this.value)" aria-label="Language"><option value="en">English</option><option value="fa">فارسی</option></select></div>
+    <h1>NetAudit Monitor</h1>
+    <div id="authSubtitle" class="subtle">Sign in to the local network monitoring dashboard</div>
+    <input id="password" type="password" autocomplete="current-password" placeholder="Password" required>
+    <button id="loginButton" type="submit">Sign in</button>
+    <div id="authError" class="auth-error"></div>
+  </form>
+</section>
+<main>
+  <header>
+    <div><h1>NetAudit Monitor</h1><div id="brandSubtitle" class="subtle">Local network security scanning dashboard</div></div>
+    <select id="language" onchange="applyLanguage(this.value)" aria-label="Language"><option value="en">English</option><option value="fa">فارسی</option></select>
+    <div id="scopeSubtitle" class="subtle">Default: this computer only</div>
+  </header>
+  <section id="passwordPanel" class="password-panel" hidden>
+    <b id="passwordTitle">Change your initial password</b>
+    <div class="subtle" id="passwordHint">The initial password must be replaced before normal use.</div>
+    <div class="row"><input id="currentPassword" type="password" placeholder="Current password"><input id="newPassword" type="password" placeholder="New password (8+ characters)"></div>
+    <button onclick="changePassword()">Change password</button>
+    <div id="passwordMessage" class="auth-error"></div>
+  </section>
+  <nav class="tabs" aria-label="Tool menu">
+    <button class="tab active" data-section="networkSection" onclick="selectTool('networkSection',this)">Network Scan</button>
+    <button class="tab" data-section="endpointSection" onclick="selectTool('endpointSection',this)">Endpoint Audit</button>
+    <button class="tab" data-section="advancedSection" onclick="selectTool('advancedSection',this)">Advanced Audit</button>
+    <button class="tab" data-section="reportsSection" onclick="selectTool('reportsSection',this)">Reports</button>
+    <button class="tab" data-section="idsSection" onclick="selectTool('idsSection',this)">IDS / IPS</button>
+    <button class="tab" data-section="agentSection" onclick="selectTool('agentSection',this)">Agent / CVE</button>
+  </nav>
+  <div class="grid">
+    <section id="networkSection" class="panel tool-section active">
+      <h2 id="settingsTitle">Scan settings</h2>
+      <label for="targets">Targets</label>
+      <input id="targets" value="192.168.1.0/24" placeholder="IP, hostname or CIDR">
+      <label for="profile">Profile</label>
+      <select id="profile" onchange="applyProfileToForm()"><option value="quick">Quick</option><option value="standard" selected>Standard</option><option value="deep">Deep</option></select>
+      <div class="row">
+        <div><label for="ports">Ports</label><input id="ports" value="common"></div>
+        <div><label for="severity">Minimum severity</label><select id="severity"><option>CRITICAL</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option><option selected>INFO</option></select></div>
+      </div>
+      <div class="row">
+        <div><label for="timeout">Timeout</label><input id="timeout" type="number" step="0.1" value="0.8"></div>
+        <div><label for="retries">Retry</label><input id="retries" type="number" min="0" max="3" value="1"></div>
+      </div>
+      <label for="maxHosts">Host limit</label>
+      <input id="maxHosts" type="number" min="0" value="4096">
+      <div class="checks">
+        <label class="check"><input id="udp" type="checkbox"> UDP</label>
+        <label class="check"><input id="shares" type="checkbox"> Share discovery</label>
+        <label class="check"><input id="upnp" type="checkbox"> UPnP</label>
+        <label class="check"><input id="os" type="checkbox"> OS fingerprint</label>
+        <label class="check"><input id="mac" type="checkbox"> MAC lookup</label>
+        <label class="check"><input id="creds" type="checkbox"> Default creds</label>
+        <label class="check"><input id="history" type="checkbox" checked> History</label>
+        <label class="check"><input id="skip" type="checkbox"> Skip discovery</label>
+        <label class="check"><input id="audit" type="checkbox"> White-hat audit</label>
+      </div>
+      <button id="start" onclick="startScan()">Start scan</button>
+      <button id="cancel" class="secondary" onclick="cancelScan()" disabled>Cancel scan</button>
+      <div class="downloads" id="downloads" hidden>
+        <a class="download" href="/api/export?format=json">JSON</a>
+        <a class="download" href="/api/export?format=csv">CSV</a>
+        <a class="download" href="/api/export?format=sarif">SARIF</a>
+        <a class="download" href="/api/export?format=pdf">PDF</a>
+        <a class="download" href="/api/export?format=map">HTML Map</a>
+      </div>
+    </section>
+    <section id="endpointSection" class="panel tool-section">
+      <h2 id="endpointTitle">Endpoint Audit</h2>
+      <div id="endpointDescription" class="subtle">Read-only listeners, processes, services and persistence on this computer</div>
+      <button onclick="runEndpointAudit(false)">Run Endpoint Audit</button>
+      <div id="endpointOutput" class="tool-output">No report has been run yet.</div>
+    </section>
+    <section id="advancedSection" class="panel tool-section">
+      <h2 id="advancedTitle">Advanced Audit</h2>
+      <div id="advancedDescription" class="subtle">Hash files and analyze the local agent; enter one path per line.</div>
+      <label for="integrityPaths">File Integrity paths</label>
+      <textarea id="integrityPaths" rows="5" placeholder="C:\\App\\config&#10;C:\\App\\server.exe"></textarea>
+      <button onclick="runEndpointAudit(true)">Run Advanced Audit</button>
+      <div id="advancedOutput" class="tool-output">No report has been run yet.</div>
+    </section>
+    <section id="reportsSection" class="panel tool-section">
+      <h2 id="reportsTitle">Reports and history</h2>
+      <div id="reportsDescription" class="subtle">Latest job reports and history are available from the main panel.</div>
+      <div class="downloads" style="display:flex">
+        <a class="download" href="/api/export?format=json">JSON</a>
+        <a class="download" href="/api/export?format=csv">CSV</a>
+        <a class="download" href="/api/export?format=sarif">SARIF</a>
+        <a class="download" href="/api/export?format=pdf">PDF</a>
+        <a class="download" href="/api/export?format=map">HTML Map</a>
+      </div>
+    </section>
+    <section id="idsSection" class="panel tool-section">
+      <h2 id="idsTitle">IDS / IPS</h2>
+      <div id="idsDescription" class="subtle">Alerts and rules; default mode is Detect-only and real blocking is disabled.</div>
+      <div class="row"><input id="idsRuleId" placeholder="Rule ID"><input id="idsThreshold" type="number" min="3" value="20" placeholder="Threshold"></div>
+      <button id="saveRuleButton" onclick="saveIDSRule()">Save rule</button>
+      <button id="refreshAlertsButton" class="secondary" onclick="loadIDS()">Refresh alerts</button>
+      <div id="idsOutput" class="tool-output">No IDS alerts yet.</div>
+    </section>
+    <section id="agentSection" class="panel tool-section">
+      <h2 id="agentTitle">Agent / CVE</h2>
+      <div id="agentDescription" class="subtle">Run snapshots, compare baselines and explicitly update OSV.</div>
+      <label for="agentBaseline">Baseline file</label>
+      <input id="agentBaseline" value="netaudit-agent-baseline.json">
+      <label for="agentPaths">Integrity paths (one per line)</label>
+      <textarea id="agentPaths" rows="4" placeholder="C:\\App\\config"></textarea>
+      <button onclick="runAgentSnapshot()">Run Agent Snapshot</button>
+      <hr style="border-color:#26354d;margin:18px 0">
+      <div class="row"><input id="cvePackage" placeholder="Package, e.g. requests"><input id="cveEcosystem" value="PyPI" placeholder="Ecosystem"></div>
+      <button onclick="updateCVE()">Update OSV Database</button>
+      <div id="agentOutput" class="tool-output">No operation has been run yet.</div>
+    </section>
+    <section class="panel">
+      <div class="status"><span id="dot" class="dot"></span><div><b id="status">Ready</b><div id="message" class="subtle">Ready to start a scan</div></div></div>
+      <div class="progress"><span id="bar"></span></div>
+      <div class="cards"><div class="card">Hosts up<b id="hosts">0</b></div><div class="card">Open ports<b id="portsCount">0</b></div><div class="card">Findings<b id="findings">0</b></div><div class="card">High severity<b id="high">0</b></div><div class="card">Risk score<b id="risk">0</b></div><div class="card">Scan queue<b id="queue">0</b></div></div>
+      <h2 id="hostsTitle">Hosts and services</h2>
+      <div id="hostsView" class="empty">No report yet.</div>
+      <h2 id="findingsTitle" style="margin-top:22px">Security findings</h2>
+      <div class="filters"><select id="findingSeverity" onchange="renderFindings()"><option value="ALL">All severities</option><option>CRITICAL</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option><option>INFO</option></select><input id="findingSearch" oninput="renderFindings()" placeholder="Search title, host or evidence"></div>
+      <div id="findingsView" class="empty">No findings to display.</div>
+      <h2 id="activityTitle" style="margin-top:22px">Live activity</h2>
+      <div id="activity" class="log">No activity yet.</div>
+      <h2 id="historyTitle" style="margin-top:22px">Scan history</h2>
+      <div id="historyView" class="history empty">No scan history.</div>
+    </section>
+  </div>
+</main>
+<script>
+let timer = null;
+let currentReport = null;
+let language = localStorage.getItem('netaudit-language') || 'en';
+let csrfToken = '';
+const $ = id => document.getElementById(id);
+async function apiFetch(url, options) {
+  options = options || {};
+  if ((options.method || 'GET').toUpperCase() !== 'GET' && csrfToken) {
+    options.headers = {...(options.headers || {}), 'X-CSRF-Token': csrfToken};
+  }
+  const response = await fetch(url, options);
+  if (response.status === 401) { showLogin(); throw new Error('Authentication required'); }
+  return response;
+}
+function showLogin() { $('authScreen').style.display='grid'; document.querySelector('main').style.display='none'; }
+function showDashboard() { $('authScreen').style.display='none'; document.querySelector('main').style.display='block'; }
+async function login(event) {
+  event.preventDefault(); $('authError').textContent='';
+  const response = await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('password').value})});
+  const data = await response.json();
+  if (!response.ok) { $('authError').textContent=language === 'en' ? 'Invalid password' : 'رمز عبور نادرست است'; return; }
+  csrfToken = data.csrf_token || ''; $('password').value=''; showDashboard(); applyLanguage(language); if (data.must_change_password) $('passwordPanel').hidden=false; refresh(); loadHistory();
+}
+const translations = {
+  fa: { settings:'تنظیمات اسکن', hosts:'Hostها و سرویس‌ها', findings:'یافته‌های امنیتی', activity:'فعالیت زنده', history:'تاریخچهٔ اسکن', start:'شروع اسکن', cancel:'لغو اسکن', ready:'آماده', queued:'در صف', readyMessage:'آمادهٔ شروع اسکن', allSeverities:'همهٔ شدت‌ها', noReport:'هنوز گزارشی وجود ندارد.', noFindings:'یافته‌ای برای نمایش نیست.', noHistory:'تاریخچه‌ای وجود ندارد.', search:'جست‌وجو در عنوان، Host یا evidence', hostCount:'Hostهای روشن', portCount:'پورت‌های باز', findingCount:'یافته‌ها', highCount:'شدت بالا', riskScore:'امتیاز ریسک', queue:'صف اسکن', noHosts:'Host روشن پیدا نشد.', noFilteredFindings:'یافته‌ای با این فیلتر وجود ندارد.', vendor:'Vendor', os:'OS', services:'سرویس‌ها', fix:'Fix', confidence:'Confidence', evidence:'Evidence', complete:'کامل شد', running:'در حال اسکن', error:'خطا', cancelled:'لغو شد', historical:'گزارش تاریخی', historicalMessage:'نمایش گزارش ذخیره‌شده', networkTab:'اسکن شبکه', endpointTab:'Endpoint Audit', advancedTab:'Advanced Audit', reportsTab:'گزارش‌ها', endpointRun:'اجرای Endpoint Audit', advancedRun:'اجرای Advanced Audit'},
+  en: { settings:'Scan settings', hosts:'Hosts and services', findings:'Security findings', activity:'Live activity', history:'Scan history', start:'Start scan', cancel:'Cancel scan', ready:'Ready', queued:'Queued', readyMessage:'Ready to start a scan', allSeverities:'All severities', noReport:'No report yet.', noFindings:'No findings to display.', noHistory:'No scan history.', search:'Search title, host, or evidence', hostCount:'Hosts up', portCount:'Open ports', findingCount:'Findings', highCount:'High severity', riskScore:'Risk score', queue:'Scan queue', noHosts:'No live hosts found.', noFilteredFindings:'No findings match this filter.', vendor:'Vendor', os:'OS', services:'Services', fix:'Fix', confidence:'Confidence', evidence:'Evidence', complete:'Complete', running:'Scanning', error:'Error', cancelled:'Cancelled', historical:'Historical report', historicalMessage:'Showing a saved report', networkTab:'Network Scan', endpointTab:'Endpoint Audit', advancedTab:'Advanced Audit', reportsTab:'Reports', endpointRun:'Run Endpoint Audit', advancedRun:'Run Advanced Audit'}
+};
+function t(key) { return translations[language][key] || key; }
+async function changePassword() {
+  $('passwordMessage').textContent='';
+  try {
+    const response = await apiFetch('/api/change-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({current_password:$('currentPassword').value,new_password:$('newPassword').value})});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Password change failed');
+    $('passwordPanel').hidden=true; $('currentPassword').value=''; $('newPassword').value='';
+  } catch (error) { $('passwordMessage').textContent=error.message; }
+}
+function selectTool(sectionId, button) {
+  document.querySelectorAll('.tool-section').forEach(section => section.classList.toggle('active', section.id === sectionId));
+  document.querySelectorAll('.tab').forEach(tab => tab.classList.toggle('active', tab === button));
+}
+async function runEndpointAudit(advanced) {
+  const output = advanced ? $('advancedOutput') : $('endpointOutput');
+  output.textContent = language === 'en' ? 'Collecting read-only endpoint evidence…' : 'در حال جمع‌آوری شواهد فقط‌خواندنی…';
+  const paths = advanced ? $('integrityPaths').value.split(/\r?\n/).map(item => item.trim()).filter(Boolean) : [];
+  try {
+    const response = await apiFetch('/api/endpoint-audit', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({integrity_paths:paths})});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Audit failed');
+    output.textContent = JSON.stringify(data.result, null, 2);
+  } catch (error) { output.textContent = error.message; }
+}
+async function loadIDS() {
+  try {
+    const alerts = await (await apiFetch('/api/ids/alerts')).json();
+    const rules = await (await apiFetch('/api/ids/rules')).json();
+    $('idsOutput').textContent = JSON.stringify({alerts: alerts.alerts || [], rules: rules.rules || []}, null, 2);
+  } catch (error) { $('idsOutput').textContent = error.message; }
+}
+async function saveIDSRule() {
+  try {
+    const response = await apiFetch('/api/ids/rules',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rule_id:$('idsRuleId').value,threshold:Number($('idsThreshold').value),enabled:true,action:'alert'})});
+    const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Rule save failed');
+    await loadIDS();
+  } catch (error) { $('idsOutput').textContent = error.message; }
+}
+async function runAgentSnapshot() {
+  try {
+    const response = await apiFetch('/api/agent/snapshot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({baseline:$('agentBaseline').value,paths:$('agentPaths').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean)})});
+    const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Agent snapshot failed');
+    $('agentOutput').textContent = JSON.stringify(data.result, null, 2);
+  } catch (error) { $('agentOutput').textContent = error.message; }
+}
+async function updateCVE() {
+  try {
+    const response = await apiFetch('/api/cve/update',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({package:$('cvePackage').value,ecosystem:$('cveEcosystem').value})});
+    const data = await response.json(); if (!response.ok) throw new Error(data.error || 'CVE update failed');
+    $('agentOutput').textContent = JSON.stringify(data, null, 2);
+  } catch (error) { $('agentOutput').textContent = error.message; }
+}
+function applyLanguage(selected) {
+  language = selected || 'en'; localStorage.setItem('netaudit-language', language); document.documentElement.lang = language; document.documentElement.dir = language === 'fa' ? 'rtl' : 'ltr'; $('language').value = language; $('authLanguage').value = language;
+  $('authSubtitle').textContent = language === 'en' ? 'Sign in to the local network monitoring dashboard' : 'ورود به داشبورد پایش شبکه'; $('password').placeholder = language === 'en' ? 'Password' : 'رمز عبور'; $('loginButton').textContent = language === 'en' ? 'Sign in' : 'ورود'; $('passwordTitle').textContent = language === 'en' ? 'Change your initial password' : 'رمز اولیه را تغییر دهید'; $('passwordHint').textContent = language === 'en' ? 'The initial password must be replaced before normal use.' : 'رمز اولیه باید قبل از استفاده عادی تغییر کند.'; $('currentPassword').placeholder = language === 'en' ? 'Current password' : 'رمز فعلی'; $('newPassword').placeholder = language === 'en' ? 'New password (8+ characters)' : 'رمز جدید (حداقل ۸ کاراکتر)';
+  const headerSubtitles = document.querySelectorAll('header .subtle'); if (headerSubtitles[0]) headerSubtitles[0].textContent = language === 'en' ? 'Local network security scanning dashboard' : 'داشبورد محلی اسکن و تحلیل امنیت شبکه'; if (headerSubtitles[1]) headerSubtitles[1].textContent = language === 'en' ? 'Default: this computer only' : 'پیش‌فرض: فقط روی همین کامپیوتر';
+  const labels = document.querySelectorAll('label'); ['targets','profile','ports','severity','timeout','retries','maxHosts'].forEach((id, index) => { if (labels[index]) labels[index].textContent = ({targets:language==='en'?'Targets':'هدف‌ها',profile:language==='en'?'Profile':'پروفایل',ports:language==='en'?'Ports':'پورت‌ها',severity:language==='en'?'Minimum severity':'حداقل شدت',timeout:'Timeout',retries:'Retries',maxHosts:language==='en'?'Host limit':'سقف Hostها'})[id]; });
+  const checkLabels = document.querySelectorAll('.check'); const checkText = language === 'en' ? ['UDP','Share discovery','UPnP','OS fingerprint','MAC lookup','Default credentials','History','Skip discovery','White-hat audit'] : ['UDP','Share discovery','UPnP','OS fingerprint','MAC lookup','Default creds','History','Skip discovery','White-hat audit']; checkLabels.forEach((element,index)=>{ const input=element.querySelector('input'); element.textContent=''; element.appendChild(input); element.append(` ${checkText[index]}`); });
+  document.querySelectorAll('.tab')[0].textContent=t('networkTab'); document.querySelectorAll('.tab')[1].textContent=t('endpointTab'); document.querySelectorAll('.tab')[2].textContent=t('advancedTab'); document.querySelectorAll('.tab')[3].textContent=t('reportsTab'); document.querySelectorAll('.tab')[4].textContent='IDS / IPS'; document.querySelectorAll('.tab')[5].textContent='Agent / CVE'; document.querySelector('#endpointSection button').textContent=t('endpointRun'); document.querySelector('#advancedSection button').textContent=t('advancedRun');
+  $('settingsTitle').textContent=t('settings'); $('hostsTitle').textContent=t('hosts'); $('findingsTitle').textContent=t('findings'); $('activityTitle').textContent=t('activity'); $('historyTitle').textContent=t('history'); $('start').textContent=t('start'); $('cancel').textContent=t('cancel'); $('findingSeverity').options[0].textContent=t('allSeverities'); $('findingSearch').placeholder=t('search'); document.querySelectorAll('.card')[0].childNodes[0].nodeValue=t('hostCount'); document.querySelectorAll('.card')[1].childNodes[0].nodeValue=t('portCount'); document.querySelectorAll('.card')[2].childNodes[0].nodeValue=t('findingCount'); document.querySelectorAll('.card')[3].childNodes[0].nodeValue=t('highCount'); document.querySelectorAll('.card')[4].childNodes[0].nodeValue=t('riskScore'); document.querySelectorAll('.card')[5].childNodes[0].nodeValue=t('queue');
+  const fa = language === 'fa'; $('endpointDescription').textContent = fa ? 'بررسی فقط‌خواندنی Listener، Process، Service و Persistence روی همین سیستم' : 'Read-only listeners, processes, services and persistence on this computer'; $('advancedDescription').textContent = fa ? 'Hash فایل‌ها و تحلیل Agent محلی؛ مسیرها را خط‌به‌خط وارد کنید.' : 'Hash files and analyze the local agent; enter one path per line.'; $('reportsTitle').textContent = fa ? 'گزارش‌ها و تاریخچه' : 'Reports and history'; $('reportsDescription').textContent = fa ? 'گزارش‌های آخرین Job و تاریخچه از پنل اصلی قابل دانلود و مشاهده هستند.' : 'Latest job reports and history are available from the main panel.'; $('idsDescription').textContent = fa ? 'هشدارها و Ruleها؛ حالت پیش‌فرض فقط Detect است و Block واقعی فعال نیست.' : 'Alerts and rules; default mode is Detect-only and real blocking is disabled.'; $('agentDescription').textContent = fa ? 'اجرای Snapshot، مقایسه Baseline و به‌روزرسانی صریح OSV' : 'Run snapshots, compare baselines and explicitly update OSV.'; $('saveRuleButton').textContent = fa ? 'ذخیره Rule' : 'Save rule'; $('refreshAlertsButton').textContent = fa ? 'به‌روزرسانی هشدارها' : 'Refresh alerts';
+  if (!currentReport) { $('hostsView').textContent=t('noReport'); $('findingsView').textContent=t('noFindings'); $('historyView').textContent=t('noHistory'); } else { render(currentReport); }
+  loadStatusText(); loadHistory();
+}
+function loadStatusText(status) { const state = status || 'idle'; $('status').textContent=state==='running'?t('running'):state==='queued'?t('queued'):state==='complete'?t('complete'):state==='error'?t('error'):state==='cancelled'?t('cancelled'):t('ready'); if (!status) $('message').textContent=t('readyMessage'); }
+function options() {
+  return { targets:$('targets').value, profile:$('profile').value, ports:$('ports').value,
+    timeout:Number($('timeout').value), retries:Number($('retries').value),
+    min_severity:$('severity').value, udp:$('udp').checked, check_shares:$('shares').checked,
+    check_upnp:$('upnp').checked, fingerprint_os:$('os').checked, mac_lookup:$('mac').checked,
+    check_default_creds:$('creds').checked, history:$('history').checked,
+    skip_discovery:$('skip').checked, audit:$('audit').checked, threads:$('profile').value === 'deep' ? 300 : 200, max_hosts:Number($('maxHosts').value),
+    udp_ports:'53,123,137,161,1900,5353' };
+}
+function applyProfileToForm() {
+  const deep = $('profile').value === 'deep';
+  const quick = $('profile').value === 'quick';
+  $('ports').value = deep ? 'all' : 'common';
+  $('timeout').value = deep ? '1.0' : quick ? '0.5' : '0.8';
+  $('retries').value = deep ? '2' : quick ? '0' : '1';
+  if (deep) ['udp','shares','upnp','os','mac'].forEach(id => $(id).checked = true);
+  if (quick) ['udp','shares','upnp','os','mac'].forEach(id => $(id).checked = false);
+}
+async function startScan() {
+  $('start').disabled = true; $('cancel').disabled = false; $('downloads').hidden = true;
+  try { const response = await apiFetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(options())});
+    const data = await response.json(); if (!response.ok) throw new Error(data.error); poll(); }
+  catch(error) { showError(error.message); $('start').disabled = false; $('cancel').disabled = true; }
+}
+async function cancelScan() { await apiFetch('/api/cancel',{method:'POST'}); }
+function poll() { clearInterval(timer); refresh(); timer = setInterval(refresh,800); }
+async function refresh() {
+  const status = await (await apiFetch('/api/status')).json();
+  loadStatusText(status.status); $('queue').textContent = status.queue_size || 0; const phaseMessage = language === 'en' ? ({discovery:'Discovering targets',scanning:'Scanning hosts',complete:'Scan completed',cancelled:'Scan cancelled',error:'Scan stopped with an error'}[status.phase] || t('readyMessage')) : status.message; $('message').textContent = status.error || phaseMessage; $('bar').style.width = `${status.progress || 0}%`;
+  $('dot').className = `dot ${status.status}`;
+  $('activity').textContent = (status.log || []).join('\n') || (language === 'en' ? 'No activity yet.' : 'هنوز فعالیتی ثبت نشده است.');
+  if (status.status === 'complete' || status.status === 'error' || status.status === 'cancelled') { clearInterval(timer); $('start').disabled = false; $('cancel').disabled = true; }
+  if (status.status === 'complete') render((await (await apiFetch('/api/report')).json()).report);
+}
+function showError(message) { $('status').textContent=t('error'); $('message').textContent=message; $('dot').className='dot error'; }
+function render(report) {
+  if (!report) return; currentReport = report; $('downloads').hidden=false;
+  const hostCount = report.hosts.length, portCount = report.hosts.reduce((sum,h)=>sum+Object.keys(h.services).length,0);
+  const allFindings = report.hosts.flatMap(h=>h.findings); $('hosts').textContent=hostCount; $('portsCount').textContent=portCount; $('findings').textContent=allFindings.length; $('high').textContent=allFindings.filter(f=>['CRITICAL','HIGH'].includes(f.severity)).length; $('risk').textContent=report.risk_score || 0;
+  $('hostsView').className=''; $('hostsView').innerHTML = hostCount ? report.hosts.map(h=>`<details class="host"><summary>${escapeHtml(h.ip)} · ${Object.keys(h.services).length} ${t('services')} · ${h.findings.length} ${t('findings')}</summary><div class="finding-meta">${h.discovery && h.discovery.length ? `Discovery: ${escapeHtml(h.discovery.join(', '))}<br>` : ''}${h.udp_results ? `UDP: ${Object.entries(h.udp_results).map(([p,r])=>`${p}: ${escapeHtml(r.state)}`).join(', ')}<br>` : ''}${h.vendor ? `${t('vendor')}: ${escapeHtml(h.vendor)}<br>` : ''}${h.os_guess ? `${t('os')}: ${escapeHtml(h.os_guess.guess)}<br>` : ''}${t('services')}: ${Object.entries(h.services).map(([p,s])=>`${p}/tcp: ${escapeHtml(s.service)}${s.product ? ` (${escapeHtml(s.product)}${s.version ? ` ${escapeHtml(s.version)}` : ''})` : ''} [${s.confidence||''}]${s.banner ? ` — ${escapeHtml(s.banner)}` : ''}`).join('<br>')||'—'}</div></details>`).join('') : `<div class="empty">${t('noHosts')}</div>`;
+  renderFindings();
+}
+function renderFindings() {
+  if (!currentReport) return;
+  const severity = $('findingSeverity').value, search = $('findingSearch').value.toLowerCase();
+  const allFindings = currentReport.hosts.flatMap(h=>h.findings.map(f=>({...f, host:h.ip})));
+  const visible = allFindings.filter(f=>(severity==='ALL'||f.severity===severity) && `${f.host} ${f.title} ${f.evidence||''}`.toLowerCase().includes(search));
+  $('findingsView').className=''; $('findingsView').innerHTML = visible.length ? visible.map(f=>`<div class="finding ${f.severity}"><div class="finding-title">[${f.severity}] ${escapeHtml(f.host)} — ${escapeHtml(f.title)}</div><div class="finding-meta">${t('confidence')}: ${f.confidence||'MEDIUM'} · ${escapeHtml(f.evidence||'No evidence')}<br>${t('fix')}: ${escapeHtml(f.fix)}</div></div>`).join('') : `<div class="empty">${t('noFilteredFindings')}</div>`;
+}
+async function loadHistory() {
+  const data = await (await apiFetch('/api/history')).json();
+  $('historyView').className = data.history.length ? 'history' : 'history empty';
+  $('historyView').innerHTML = data.history.length ? data.history.map(item=>`<button onclick="loadHistorical('${item.id}')">${escapeHtml(item.created)} · ${escapeHtml(item.target)} · ${item.findings} ${t('findings')}</button>`).join('') : t('noHistory');
+}
+async function loadHistorical(id) { const data = await (await apiFetch(`/api/history/report?id=${encodeURIComponent(id)}`)).json(); if (data.report) { render(data.report); $('status').textContent=t('historical'); $('message').textContent=t('historicalMessage'); } }
+function escapeHtml(value) { return String(value).replace(/[&<>'"]/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char])); }
+fetch('/api/me').then(response => response.json()).then(data => {
+  applyLanguage(language); if (data.authenticated) { showDashboard(); if (data.must_change_password) $('passwordPanel').hidden=false; refresh(); loadHistory(); }
+  else showLogin();
+}).catch(showLogin);
+</script>
+</body>
+</html>
