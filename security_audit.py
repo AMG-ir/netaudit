@@ -1,84 +1,163 @@
+"""Safe, evidence-based security audit helpers for NetAudit.
+
+This module deliberately performs detection only.  It never exploits a service,
+brute-forces credentials, executes payloads, or attempts persistence.  Network
+scans can identify exposure and anomalies; endpoint backdoor detection requires
+an explicitly installed, read-only endpoint agent and is kept separate.
+"""
+
+from __future__ import annotations
+
 import ipaddress
-import platform
 import re
-import socket
-import subprocess
-import threading
+from collections import Counter
+
+
+SUSPICIOUS_PORTS = {
+    23: ("HIGH", "Telnet exposure", "Replace Telnet with SSH or isolate it."),
+    2323: ("HIGH", "Alternate Telnet exposure", "Investigate the device and disable Telnet."),
+    31337: ("HIGH", "Known backdoor-associated port", "Verify the service owner and remove unknown listeners."),
+    4444: ("HIGH", "Common remote-control port", "Identify the process and confirm it is authorized."),
+    5555: ("HIGH", "Common remote-debug/control port", "Restrict the port and verify the service owner."),
+    6666: ("MEDIUM", "Unusual control port", "Confirm that this listener is expected."),
+    9001: ("MEDIUM", "Unusual proxy/control port", "Confirm ownership and restrict exposure."),
+    12345: ("HIGH", "Backdoor-associated port", "Investigate the service and host immediately."),
+}
+
+MANAGEMENT_PORTS = {21, 23, 3389, 5900, 5901, 5985, 5986}
+SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 
 
 def validate_scope(targets, max_hosts=4096):
+    """Validate explicit audit targets and enforce a bounded scope.
+
+    Hostnames are accepted for compatibility with the main scanner; CIDRs and
+    literal IPs are checked locally when possible.  Resolution remains the
+    scanner's responsibility.
+    """
+    if not isinstance(targets, (list, tuple)) or not targets:
+        raise ValueError("Audit scope must contain at least one target")
+    if max_hosts is not None and (not isinstance(max_hosts, int) or max_hosts < 1):
+        raise ValueError("Audit max_hosts must be a positive integer")
     estimated = 0
-    for target in targets:
+    for raw in targets:
+        value = str(raw).strip()
+        if not value:
+            raise ValueError("Audit scope contains an empty target")
         try:
-            network = ipaddress.ip_network(target, strict=False)
+            network = ipaddress.ip_network(value, strict=False)
             estimated += network.num_addresses
         except ValueError:
-            estimated += 1
-    if estimated > max_hosts:
-        raise ValueError(f"Scope of {estimated} hosts exceeds max_hosts={max_hosts}")
-    return {"targets": targets, "estimated_hosts": estimated}
+            try:
+                ipaddress.ip_address(value)
+                estimated += 1
+            except ValueError:
+                # A hostname is bounded to one scanner-resolved target here.
+                estimated += 1
+    if max_hosts is not None and estimated > max_hosts:
+        raise ValueError(f"Audit scope exceeds max_hosts ({estimated} > {max_hosts})")
+    return {"targets": [str(item).strip() for item in targets], "estimated_hosts": estimated}
 
 
-_MANAGEMENT_PORTS = {22, 23, 3389, 5900, 161}
-_REMOTE_CONTROL_PORTS = {4444, 4899, 5555, 6666, 6667, 1337, 31337}
-
-
-def audit_report(report, history_changes=None):
-    history_changes = history_changes or []
-    changed_ports = {
-        item["ip"]: set(item.get("new_ports", []))
-        for item in history_changes
-        if item.get("new_ports")
+def _finding(severity, port, title, evidence, fix, confidence="MEDIUM", category="anomaly"):
+    return {
+        "severity": severity,
+        "port": port,
+        "title": title,
+        "evidence": evidence,
+        "fix": fix,
+        "confidence": confidence,
+        "category": category,
+        "source": "safe-network-audit",
     }
-    exploitation_detected = False
-    for host in report.get("hosts", []):
-        services = host.get("services", {})
-        findings = host.setdefault("findings", [])
-        for port in services:
-            if port in _REMOTE_CONTROL_PORTS:
-                findings.append({
-                    "severity": "MEDIUM", "port": port,
-                    "title": "Common remote-control port",
-                    "fix": "Confirm the owning process is expected; firewall if not",
-                    "confidence": "LOW", "evidence": "Port number association only",
-                })
-            if port in _MANAGEMENT_PORTS:
-                findings.append({
-                    "severity": "MEDIUM", "port": port,
-                    "title": "Management service exposed",
-                    "fix": "Restrict management ports to a trusted network",
-                    "confidence": "MEDIUM", "evidence": "Port reachable from scan source",
-                })
-        for new_port in changed_ports.get(host.get("ip"), set()):
-            findings.append({
-                "severity": "LOW", "port": new_port,
-                "title": "Newly observed network service",
-                "fix": "Confirm this change was expected",
-                "confidence": "MEDIUM", "evidence": "Absent from prior history for this host",
-            })
-    report["security_audit"] = {"exploitation": exploitation_detected}
+
+
+def audit_host(host, baseline_ports=None):
+    """Return deterministic, non-invasive audit findings for one scanned host."""
+    findings = []
+    ip = host.get("ip", "unknown")
+    services = host.get("services") or {}
+    ports = set()
+    for raw in services:
+        try:
+            ports.add(int(raw))
+        except (TypeError, ValueError):
+            continue
+    ports.update(int(port) for port in host.get("udp_ports", []) if str(port).isdigit())
+
+    for port in sorted(ports):
+        if port in SUSPICIOUS_PORTS:
+            severity, title, fix = SUSPICIOUS_PORTS[port]
+            findings.append(_finding(severity, port, title,
+                                     f"{ip}:{port} responded during a non-exploit probe",
+                                     fix, "MEDIUM", "backdoor-indicator"))
+        if port in MANAGEMENT_PORTS:
+            findings.append(_finding("MEDIUM", port, "Management service exposed",
+                                     f"Management-capable port {port} is reachable from the audit scope",
+                                     "Restrict management access to an administration VLAN or VPN.",
+                                     "HIGH", "exposure"))
+
+    baseline_ports = set(baseline_ports or [])
+    for port in sorted(ports - baseline_ports):
+        if baseline_ports:
+            findings.append(_finding(
+                "MEDIUM", port, "Newly observed network service",
+                f"Port {port} was not present in the supplied baseline for {ip}",
+                "Confirm the change, identify the owning process, and update the approved baseline.",
+                "HIGH", "change-detection"))
+
+    if host.get("discovery") and any("forced:skip-discovery" in str(item)
+                                     for item in host["discovery"]):
+        findings.append(_finding("INFO", None, "Host discovery was bypassed",
+                                 "The host was scanned because skip-discovery was enabled",
+                                 "Use hybrid or thorough discovery when validating asset inventory.",
+                                 "HIGH", "coverage"))
+    return findings
+
+
+def audit_report(report, changes=None):
+    """Attach safe audit findings and a compact audit summary to a report."""
+    changes = changes or report.get("changes", []) or []
+    all_findings = []
+    hosts = report.get("hosts", [])
+    for host in hosts:
+        baseline = []
+        matching = [item for item in changes if item.get("ip") == host.get("ip")]
+        if matching:
+            baseline = matching[0].get("old_ports", []) or []
+        additions = audit_host(host, baseline)
+        existing = {(item.get("title"), item.get("port")) for item in host.get("findings", [])}
+        for item in additions:
+            key = (item["title"], item.get("port"))
+            if key not in existing:
+                host.setdefault("findings", []).append(item)
+                existing.add(key)
+                all_findings.append(item)
+
+    counts = Counter(item["severity"] for item in all_findings)
+    report["security_audit"] = {
+        "mode": "safe-detection-only",
+        "exploitation": False,
+        "zero_day_claim": False,
+        "finding_count": len(all_findings),
+        "severity_counts": {key: counts.get(key, 0) for key in SEVERITY_ORDER},
+        "limitations": [
+            "Network evidence cannot prove absence of endpoint backdoors.",
+            "Zero-day discovery is not guaranteed; anomalies are reported as indicators only.",
+            "Endpoint process, startup, file-integrity and persistence checks require a separate read-only agent.",
+        ],
+    }
     return report
 
 
 def parse_netstat_listeners(text):
+    """Parse common netstat output into local TCP listener records."""
     listeners = []
-    for line in text.splitlines():
-        match = re.search(r"(\d+\.\d+\.\d+\.\d+):(\d+)\s+\S+\s+LISTENING\s+(\d+)", line)
+    pattern = re.compile(r"^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING(?:\s+(\d+))?", re.I)
+    for line in str(text).splitlines():
+        match = pattern.search(line)
         if match:
             listeners.append({"address": match.group(1), "port": int(match.group(2)),
-                               "pid": int(match.group(3))})
+                              "pid": int(match.group(3)) if match.group(3) else None})
     return listeners
 
-
-def collect_windows_listeners(runner=subprocess.run):
-    try:
-        result = runner(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=10)
-        return parse_netstat_listeners(result.stdout)
-    except (OSError, subprocess.SubprocessError):
-        return []
-
-
-def audit_local_endpoint(runner=subprocess.run):
-    if platform.system().lower() == "windows":
-        return {"listeners": collect_windows_listeners(runner), "collection_warnings": []}
-    return {"listeners": [], "collection_warnings": ["Non-Windows endpoint auditing not implemented here"]}
