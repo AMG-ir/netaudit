@@ -27,8 +27,9 @@ sudo ./install.sh
 
 This builds an isolated virtual environment under `/opt/netaudit` (so it never
 touches your system Python packages) and symlinks the `netaudit` command into
-`/usr/local/bin`, the same way installing `nmap` from a package manager gives
-you an `nmap` command from anywhere. After that:
+`/usr/local/bin` (plus a `netaudit-web` command for the dashboard), the same way
+installing `nmap` from a package manager gives you an `nmap` command from
+anywhere. After that:
 
 ```bash
 netaudit --help
@@ -117,7 +118,8 @@ password on first startup and prints it to the console once - use that to log
 in, and you will be required to change it before doing anything else (this is
 enforced server-side, not just a reminder). The password is stored as
 a salted PBKDF2-HMAC-SHA256 digest
-in the local, ignored `.netaudit_web_auth.json` file. Then open
+in the local, ignored `.netaudit_web_auth.json` file inside the dashboard's
+state directory (see below). Then open
 `http://127.0.0.1:8765` and sign in. Sessions use an HttpOnly cookie and expire
 after eight hours. To make it reachable on a
 trusted LAN, bind explicitly with `--host 0.0.0.0`; use HTTPS through a
@@ -179,6 +181,19 @@ Dashboard security and operation notes:
   `X-Content-Type-Options`, `X-Frame-Options`, CSP, and `Cache-Control`.
 - Scan history is stored in `web_history.sqlite3` with a one-time migration
   path from the older `web_history.json` format; generated files are ignored by Git.
+- **State directory.** The password record, scan history, IDS database and the
+  private `web-data/` folder live in one directory. Running from a writable
+  source checkout keeps them next to the code, as before. After a system install
+  (`install.sh`, where the code sits in a root-owned virtualenv) they go to
+  `~/.local/state/netaudit` for a normal user (`$XDG_STATE_HOME` is honoured),
+  `/var/lib/netaudit` for root, or `%LOCALAPPDATA%\netaudit` on Windows, so
+  `netaudit-web` works without `sudo`. Set `NETAUDIT_STATE_DIR` to choose another
+  location. Note that the root user and a normal user therefore have separate
+  passwords and histories. The directory in use is printed at startup.
+- **Connection timeouts.** Idle or half-open connections (including a stalled
+  TLS handshake) are dropped after 15 s / 10 s, and with `--certfile` the TLS
+  handshake runs in the per-connection thread, so one stuck client cannot block
+  the others. Scans run in a background worker and are not affected.
 - Use `127.0.0.1` for local access. If using `0.0.0.0`, keep the service on a
   trusted network and put HTTPS/reverse-proxy protection in front of it for
   any wider exposure.
