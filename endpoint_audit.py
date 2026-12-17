@@ -18,6 +18,28 @@ from pathlib import Path
 import security_audit
 
 
+_SECRET_NAME = r"(?:password|passwd|pass|pwd|secret|token|api[-_]?key|access[-_]?key|auth|authorization|credentials?)"
+_SECRET_FLAG_RE = re.compile(r"(?i)(--?" + _SECRET_NAME + r"(?:=|\s+))(\S+)")
+_SECRET_ASSIGN_RE = re.compile(r"(?i)(\b[\w.-]*" + _SECRET_NAME + r"[\w.-]*=)(\S+)")
+_URL_CREDENTIAL_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)([^@\s/]+)(@)")
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+
+
+def redact_command_line(line, max_length=300):
+    """Best-effort removal of secrets from a process command line.
+
+    Covers --password=x / --token x style options, NAME=value assignments with
+    secret-looking names, user:pass@ in URLs, and Bearer/Basic credentials. It
+    cannot recognise every convention (for example mysql's -pSECRET), which is
+    why command lines are not collected unless explicitly requested.
+    """
+    text = _SECRET_FLAG_RE.sub(r"\1[REDACTED]", str(line))
+    text = _SECRET_ASSIGN_RE.sub(r"\1[REDACTED]", text)
+    text = _URL_CREDENTIAL_RE.sub(r"\1[REDACTED]\3", text)
+    text = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", text)
+    return text if len(text) <= max_length else text[:max_length] + "..."
+
+
 def run_readonly_command(command, timeout=8):
     """Run a fixed inventory command and return text; never invoke a shell."""
     if not command or not isinstance(command, (list, tuple)):
@@ -35,12 +57,13 @@ def _available(command):
     return shutil.which(command) is not None
 
 
-def collect_snapshot(timeout=8):
+def collect_snapshot(timeout=8, include_args=False):
     """Collect local listeners, processes, services and persistence evidence."""
     system = platform.system().lower()
     snapshot = {"platform": system, "listeners": [], "processes": [],
                 "services": [], "startup": [], "scheduled_tasks": [],
-                "collection_warnings": []}
+                "collection_warnings": [],
+                "process_arguments": "redacted" if include_args else "not-collected"}
 
     if system == "windows":
         netstat = run_readonly_command(["netstat.exe", "-ano"], timeout)
@@ -62,7 +85,13 @@ def collect_snapshot(timeout=8):
             snapshot["collection_warnings"].append("No ss/netstat command available")
         snapshot["listeners"] = parse_unix_listeners(listeners)
         if _available("ps"):
-            snapshot["processes"] = run_readonly_command(["ps", "-eo", "pid,user,comm,args"], timeout).splitlines()
+            if include_args:
+                lines = run_readonly_command(["ps", "-eo", "pid,user,comm,args"], timeout).splitlines()
+                snapshot["processes"] = [redact_command_line(line) for line in lines]
+            else:
+                # Command lines routinely contain passwords and tokens, so by
+                # default only the PID, owner and command name are recorded.
+                snapshot["processes"] = run_readonly_command(["ps", "-eo", "pid,user,comm"], timeout).splitlines()
         if _available("systemctl"):
             snapshot["services"] = run_readonly_command(["systemctl", "list-units", "--type=service", "--all", "--no-pager"], timeout).splitlines()
         snapshot["scheduled_tasks"] = collect_unix_persistence()
@@ -114,8 +143,8 @@ def analyze_snapshot(snapshot):
     return findings
 
 
-def audit_local_endpoint(timeout=8):
-    snapshot = collect_snapshot(timeout)
+def audit_local_endpoint(timeout=8, include_args=False):
+    snapshot = collect_snapshot(timeout, include_args)
     return {"snapshot": snapshot, "findings": analyze_snapshot(snapshot),
             "mode": "read-only", "exploitation": False,
             "limitations": [
