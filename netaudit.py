@@ -339,15 +339,24 @@ def probe(ip, port, timeout, retries=1):
     return None if result == "timeout" else result
 
 
+def ping_command(ip, timeout, platform=None):
+    """
+    Build one bounded ICMP echo command for this platform. The reply-wait flag
+    differs: Linux `-W` is in SECONDS, while on macOS and FreeBSD `-W` is in
+    MILLISECONDS (passing 1 there would mean a 1 ms wait, so every host would
+    look down) and Windows `-w` is milliseconds too.
+    """
+    platform = platform or sys.platform
+    if platform.startswith("win"):
+        return ["ping", "-n", "1", "-w", str(max(100, int(timeout * 1000))), ip]
+    if platform.startswith(("darwin", "freebsd")):
+        return ["ping", "-c", "1", "-W", str(max(1000, int(timeout * 1000))), ip]
+    return ["ping", "-c", "1", "-W", str(max(1, int(timeout))), ip]
+
+
 def icmp_alive(ip, timeout):
     """Return whether the host answers one bounded ICMP echo request."""
-    is_windows = sys.platform.startswith("win")
-    command = ["ping", "-n" if is_windows else "-c", "1"]
-    if is_windows:
-        command += ["-w", str(max(100, int(timeout * 1000)))]
-    else:
-        command += ["-W", str(max(1, int(timeout)))]
-    command.append(ip)
+    command = ping_command(ip, timeout)
     try:
         result = subprocess.run(command, capture_output=True, text=True,
                                 timeout=max(2.0, timeout + 1.0))
@@ -1726,11 +1735,35 @@ def load_history(path):
 
 
 def save_history(path, history):
+    """
+    Write the history atomically: the JSON goes to a temporary file in the same
+    directory, is flushed to disk, and then replaces the real file in a single
+    step. A crash, a full disk or a Ctrl-C mid-write therefore leaves the old
+    history intact instead of a truncated file (which load_history would read
+    as "no history" and the next save would then overwrite).
+    """
+    import tempfile
+    target = os.path.realpath(path)  # keep a symlinked history file a symlink
+    directory = os.path.dirname(target) or "."
+    temporary = None
     try:
-        with open(path, "w", encoding="utf-8") as f:
+        fd, temporary = tempfile.mkstemp(dir=directory, prefix=".netaudit_history.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
-    except OSError as e:
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, target)
+        temporary = None
+        return True
+    except (OSError, TypeError, ValueError) as e:
         log(f"[!] Could not save scan history to {path}: {e}")
+        return False
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 def history_scope_key(raw_targets):
@@ -1842,6 +1875,62 @@ def summarize_for_notification(report, changes):
 
 
 # -------------------------------------------------------------------- cron
+def build_cron_args(args):
+    """
+    The CLI arguments a scheduled run needs to behave like the run that
+    installed it (--install-cron itself, -y, and Telegram credentials are
+    handled separately by the caller).
+    """
+    cron_args = []
+    if args.targets:
+        cron_args.extend(args.targets)
+    cron_args += ["--profile", args.profile, "-p", args.ports, "-t", str(args.threads),
+                  "--timeout", str(args.timeout),
+                  "--retries", str(args.retries),
+                  "--discovery", args.discovery,
+                  "--max-hosts", str(args.max_hosts),
+                  "--min-severity", args.min_severity]
+    if args.prefix:
+        cron_args += ["--prefix", str(args.prefix)]
+    if args.ignore:
+        # Without this, findings you already reviewed and accepted would come
+        # back in every scheduled run.
+        cron_args += ["--ignore", args.ignore]
+    if args.quiet:
+        cron_args.append("--quiet")
+    if args.skip_discovery:
+        cron_args.append("--skip-discovery")
+    if args.check_default_creds:
+        cron_args.append("--check-default-creds")
+    if args.check_shares:
+        cron_args.append("--check-shares")
+    if args.udp:
+        cron_args += ["--udp", "--udp-ports", args.udp_ports]
+    if args.check_upnp:
+        cron_args.append("--check-upnp")
+    if args.fingerprint_os:
+        cron_args.append("--fingerprint-os")
+    if args.mac_lookup:
+        cron_args.append("--mac-lookup")
+    if args.audit:
+        cron_args.append("--audit")
+    if args.history:
+        cron_args += ["--history", "--history-file", args.history_file]
+    if args.output:
+        cron_args += ["-o", args.output]
+    if args.csv:
+        cron_args += ["--csv", "--csv-output", args.csv_output]
+    if args.sarif:
+        cron_args += ["--sarif", "--sarif-output", args.sarif_output]
+    if args.pdf:
+        cron_args += ["--pdf", "--pdf-output", args.pdf_output]
+    if args.map:
+        cron_args += ["--map", "--map-output", args.map_output]
+    if args.auto_install_tools:
+        cron_args.append("--auto-install-tools")
+    return cron_args
+
+
 def install_cron(schedule, script_args):
     import shlex
     script_path = os.path.abspath(sys.argv[0])
@@ -2702,43 +2791,7 @@ Full documentation: https://github.com/AMG-ir/netaudit
             log("[*] Telegram notification sent.")
     if args.install_cron:
         # Rebuild the equivalent CLI args (minus --install-cron itself) for the cron job.
-        cron_args = []
-        if args.targets:
-            cron_args.extend(args.targets)
-        cron_args += ["--profile", args.profile, "-p", args.ports, "-t", str(args.threads),
-                      "--timeout", str(args.timeout),
-                      "--retries", str(args.retries),
-                      "--discovery", args.discovery,
-                      "--max-hosts", str(args.max_hosts),
-                      "--min-severity", args.min_severity]
-        if args.check_default_creds:
-            cron_args.append("--check-default-creds")
-        if args.check_shares:
-            cron_args.append("--check-shares")
-        if args.udp:
-            cron_args += ["--udp", "--udp-ports", args.udp_ports]
-        if args.check_upnp:
-            cron_args.append("--check-upnp")
-        if args.fingerprint_os:
-            cron_args.append("--fingerprint-os")
-        if args.mac_lookup:
-            cron_args.append("--mac-lookup")
-        if args.audit:
-            cron_args.append("--audit")
-        if args.history:
-            cron_args += ["--history", "--history-file", args.history_file]
-        if args.output:
-            cron_args += ["-o", args.output]
-        if args.csv:
-            cron_args += ["--csv", "--csv-output", args.csv_output]
-        if args.sarif:
-            cron_args += ["--sarif", "--sarif-output", args.sarif_output]
-        if args.pdf:
-            cron_args += ["--pdf", "--pdf-output", args.pdf_output]
-        if args.map:
-            cron_args += ["--map", "--map-output", args.map_output]
-        if args.auto_install_tools:
-            cron_args.append("--auto-install-tools")
+        cron_args = build_cron_args(args)
         if args.telegram_token and args.telegram_chat_id:
             # Don't put the bot token in crontab as plaintext ('crontab -l' is
             # readable by the owning user and sometimes by admins/backups).
