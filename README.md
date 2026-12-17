@@ -145,7 +145,24 @@ changes. Optional alerts can be enabled before starting the server with
 Dashboard security and operation notes:
 
 - Every scan, report, history, export, and cancellation API requires login.
-- The login session is stored in an `HttpOnly` cookie and expires after eight hours.
+- The login session is stored in an `HttpOnly`, `SameSite=Strict` cookie and expires
+  after eight hours. The cookie also gets the `Secure` attribute automatically when
+  the server runs HTTPS itself (`--certfile`/`--keyfile`); add `--secure-cookies` when
+  HTTPS is terminated by a reverse proxy in front of it.
+- The scan API only accepts the documented scan options and rejects anything else
+  (for example `history_file` or `auto_install_tools`), and `max_hosts` cannot be
+  set to 0 to remove the host cap.
+- API requests never choose file paths. The agent baseline is a plain file name
+  (default `netaudit-agent-baseline.json`) stored in the private `web-data/`
+  directory next to `web_monitor.py`, and the advisory cache location is fixed.
+  Upgrading: a baseline created by an older version in the program folder is not
+  picked up - copy it into `web-data/` if you want to keep it.
+- File-integrity hashing from the dashboard is **off by default**. Start the server
+  with `--integrity-root DIR` (repeatable, or `NETAUDIT_INTEGRITY_ROOTS` separated by
+  the OS path separator) to allow specific directories; anything outside them,
+  including symlinks that point out, is refused.
+- The page is served with a per-response CSP nonce and no `'unsafe-inline'` for
+  scripts, so injected inline script cannot run (styles still allow inline).
 - The password is never stored in the repository. `python3 web_monitor.py
   --set-password` can configure it from the terminal, and the authenticated
   dashboard can replace the temporary first-run password.
@@ -252,6 +269,13 @@ python3 agent_service.py --once --baseline agent-baseline.json
 python3 agent_service.py --baseline agent-baseline.json --interval 300 \
     --path /etc --path /opt/myapp
 ```
+
+The baseline file is written with owner-only permissions (`0600`; on Windows
+protect the folder with ACLs). Process command lines often contain passwords and
+tokens, so by default only the PID, owner and command name are recorded. Pass
+`--include-process-args` to also record command lines; common secret patterns
+(`--password=...`, `TOKEN=...`, `user:pass@` URLs, Bearer tokens) are redacted on a
+best-effort basis, which cannot catch every convention.
 
 Linux systemd and Windows Scheduled Task installation templates are in
 `deploy/`. Installation is explicit; the repository never silently installs a
