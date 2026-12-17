@@ -34,6 +34,33 @@ import cve_database
 
 ROOT = Path(__file__).resolve().parent
 WEB_ROOT = ROOT / "web"
+
+# Files whose *name* comes from an API request (agent baseline, CVE cache) may
+# only ever be written inside this one directory. A full path is never
+# accepted from a request: that would let any dashboard user overwrite
+# arbitrary files as the user running the server.
+WEB_DATA_DIR = ROOT / "web-data"
+CVE_CACHE_FILE = WEB_DATA_DIR / "cve-cache.json"
+DEFAULT_AGENT_BASELINE = "netaudit-agent-baseline.json"
+BASELINE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.json$")
+# Directories the file-integrity features may hash. Empty means the feature is
+# disabled. Filled from --integrity-root / NETAUDIT_INTEGRITY_ROOTS in main().
+INTEGRITY_ROOTS = []
+# Adds the "Secure" attribute to the session cookie. Turned on automatically
+# with --certfile, or with --secure-cookies behind a TLS-terminating proxy.
+SECURE_COOKIES = False
+
+SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+# The complete list of options /api/scan understands. Anything else is
+# rejected and, as a second line of defence, dropped before the scan starts,
+# so a request can never set internal options such as history_file or
+# auto_install_tools.
+SCAN_OPTION_KEYS = frozenset({
+    "targets", "profile", "discovery", "ports", "udp_ports", "ignore", "min_severity",
+    "timeout", "retries", "threads", "max_hosts",
+    "udp", "check_shares", "check_upnp", "fingerprint_os", "mac_lookup",
+    "check_default_creds", "history", "skip_discovery", "audit",
+})
 STATE_LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
 HISTORY_FILE = ROOT / "web_history.json"
@@ -388,7 +415,9 @@ def run_scan(options, job_id, cancel_event=None):
     netaudit.QUIET = True
     netaudit.USE_COLOR = False
     profile = profile_defaults(options.get("profile", "standard"))
-    profile.update({key: value for key, value in options.items() if value is not None})
+    profile.update(sanitize_scan_options(options))
+    # Never let a web request install packages on the server.
+    profile["auto_install_tools"] = False
     profile.setdefault("targets", "")
     targets = parse_targets(profile["targets"])
     timeout = float(profile.get("timeout", 0.8))
@@ -566,9 +595,91 @@ def start_scan(options):
     return job_id
 
 
+def sanitize_scan_options(options):
+    """Keep only documented scan options; drop None values and unknown keys."""
+    return {key: value for key, value in options.items()
+            if key in SCAN_OPTION_KEYS and value is not None}
+
+
+def _is_within(target, root):
+    try:
+        target_text = os.path.normcase(os.path.abspath(str(target)))
+        root_text = os.path.normcase(os.path.abspath(str(root)))
+        return os.path.commonpath([target_text, root_text]) == root_text
+    except ValueError:  # e.g. different drives on Windows
+        return False
+
+
+def resolve_baseline_path(name):
+    """Map a requested baseline *file name* to a path inside WEB_DATA_DIR."""
+    name = DEFAULT_AGENT_BASELINE if name in (None, "") else name
+    if not isinstance(name, str) or not BASELINE_NAME_RE.match(name):
+        raise ValueError(
+            "baseline must be a plain file name ending in .json (letters, digits, '.', '_' "
+            "and '-' only, no folders). It is stored in the dashboard data directory.")
+    WEB_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(WEB_DATA_DIR, 0o700)
+    except OSError:
+        pass
+    return str(WEB_DATA_DIR / name)
+
+
+def resolve_integrity_paths(paths):
+    """Validate paths for file-integrity hashing against the allowed roots."""
+    if paths is None:
+        paths = []
+    if not isinstance(paths, list) or len(paths) > 10:
+        raise ValueError("paths must be a list of at most 10 entries")
+    if not paths:
+        return []
+    roots = [Path(root).resolve() for root in INTEGRITY_ROOTS]
+    if not roots:
+        raise ValueError(
+            "File-integrity paths are disabled. Start the dashboard with "
+            "--integrity-root DIR (repeatable) to allow specific directories.")
+    resolved = []
+    for item in paths:
+        if not isinstance(item, str) or not item or len(item) > 512 or "\x00" in item:
+            raise ValueError("each path must be a non-empty string of at most 512 characters")
+        if not os.path.isabs(item):
+            raise ValueError(f"path must be absolute: {item}")
+        target = Path(item).resolve()  # resolves symlinks and '..' before the check
+        if not any(_is_within(target, root) for root in roots):
+            raise ValueError(f"path is outside the allowed integrity roots: {item}")
+        resolved.append(str(target))
+    return resolved
+
+
+def build_csp(script_nonce=None):
+    script_src = "script-src 'self'" + (f" 'nonce-{script_nonce}'" if script_nonce else "")
+    return "; ".join([
+        "default-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        script_src,
+        "object-src 'none'",
+        "base-uri 'none'",
+        "frame-ancestors 'none'",
+        "form-action 'self'",
+    ])
+
+
+def session_cookie(value, max_age):
+    parts = [f"{SESSION_COOKIE}={value}", "HttpOnly", "SameSite=Strict",
+             f"Max-Age={max_age}", "Path=/"]
+    if SECURE_COOKIES:
+        parts.append("Secure")
+    return "; ".join(parts)
+
+
 def validate_scan_options(options):
     if not isinstance(options, dict):
         raise ValueError("Scan options must be a JSON object")
+    unknown = sorted(str(key) for key in options if key not in SCAN_OPTION_KEYS)
+    if unknown:
+        raise ValueError("Unknown scan option(s): " + ", ".join(unknown[:5]))
+    if options.get("min_severity", "INFO") not in SEVERITIES:
+        raise ValueError("Invalid min_severity")
     targets = options.get("targets", "")
     if not isinstance(targets, str) or not targets.strip() or len(targets) > 4096:
         raise ValueError("Targets must be a non-empty string up to 4096 characters")
@@ -578,7 +689,7 @@ def validate_scan_options(options):
         raise ValueError("Invalid discovery mode")
     for key, low, high in (("timeout", 0.05, 30.0), ("retries", 0, 3),
                            ("threads", 1, netaudit.MAX_SCAN_THREADS),
-                           ("max_hosts", 0, 100000)):
+                           ("max_hosts", 1, 100000)):
         if key in options:
             try:
                 value = float(options[key]) if key == "timeout" else int(options[key])
@@ -613,11 +724,11 @@ class MonitorHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def send_security_headers(self):
+    def send_security_headers(self, script_nonce=None):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'")
+        self.send_header("Content-Security-Policy", build_csp(script_nonce))
         self.send_header("Cache-Control", "no-store")
 
     def authenticated(self):
@@ -659,9 +770,11 @@ class MonitorHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/":
-            content = (WEB_ROOT / "index.html").read_bytes()
+            nonce = secrets.token_urlsafe(16)
+            page = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
+            content = page.replace("__CSP_NONCE__", nonce).encode("utf-8")
             self.send_response(200)
-            self.send_security_headers()
+            self.send_security_headers(script_nonce=nonce)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
@@ -812,7 +925,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                     SESSIONS[token] = {"created": time.time(), "csrf": secrets.token_urlsafe(24), "role": "admin"}
                 self.send_json({"ok": True, "must_change_password": auth_requires_change(),
                                 "csrf_token": session_csrf_token(token), "role": "admin"}, headers={
-                    "Set-Cookie": f"{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL}; Path=/"
+                    "Set-Cookie": session_cookie(token, SESSION_TTL)
                 })
             except Exception:
                 self.send_json({"error": "Invalid request"}, 400)
@@ -835,7 +948,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 with SESSION_LOCK:
                     SESSIONS.pop(token, None)
             self.send_json({"ok": True}, headers={
-                "Set-Cookie": f"{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/"
+                "Set-Cookie": session_cookie("", 0)
             })
             return
         if not self.require_auth(write=True):
@@ -862,9 +975,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
             try:
                 payload = self.read_json()
                 paths = payload.get("integrity_paths", []) if isinstance(payload, dict) else []
-                if not isinstance(paths, list) or len(paths) > 10 or any(
-                        not isinstance(item, str) or len(item) > 512 for item in paths):
-                    raise ValueError("integrity_paths must contain at most 10 short paths")
+                paths = resolve_integrity_paths(paths)
                 endpoint = endpoint_audit.audit_local_endpoint()
                 files = advanced_audit.snapshot_files(paths) if paths else []
                 result = advanced_audit.build_agent_report(endpoint, files=files)
@@ -889,11 +1000,11 @@ class MonitorHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/agent/snapshot":
             try:
                 payload = self.read_json()
-                baseline = str(payload.get("baseline", str(ROOT / "netaudit-agent-baseline.json")))
-                paths = payload.get("paths", [])
-                if not isinstance(paths, list) or len(paths) > 10:
-                    raise ValueError("paths must contain at most 10 entries")
-                result = agent_service.run_once(baseline, [str(item) for item in paths])
+                if not isinstance(payload, dict):
+                    raise ValueError("request body must be a JSON object")
+                baseline = resolve_baseline_path(payload.get("baseline"))
+                paths = resolve_integrity_paths(payload.get("paths", []))
+                result = agent_service.run_once(baseline, paths)
                 self.send_json({"result": result})
             except Exception as error:
                 self.send_json({"error": str(error)}, 400)
@@ -903,7 +1014,10 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 payload = self.read_json()
                 package = str(payload.get("package", "")).strip()
                 ecosystem = str(payload.get("ecosystem", "PyPI"))
-                database = str(payload.get("database", str(ROOT / "cve-cache.json")))
+                if "database" in payload:
+                    raise ValueError("the advisory cache location cannot be set through the API")
+                WEB_DATA_DIR.mkdir(parents=True, exist_ok=True)
+                database = str(CVE_CACHE_FILE)
                 result = cve_database.update_osv(database, package, ecosystem)
                 self.send_json({"updated_at": result.get("updated_at"), "source": result.get("source"),
                                 "advisories": len(result.get("advisories", []))})
@@ -925,6 +1039,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
 
 
 def main():
+    global SECURE_COOKIES, INTEGRITY_ROOTS
     parser = argparse.ArgumentParser(
         description="NetAudit authenticated local web monitor",
         epilog="Run --set-password once before starting. The dashboard provides Network Scan, White-Hat Audit, Endpoint/Advanced Audit, IDS/IPS alerts and rules, live progress, history, filters, and JSON/CSV/SARIF/PDF/HTML exports. HTTPS is available with --certfile and --keyfile."
@@ -937,12 +1052,21 @@ def main():
                         help="set or replace the local web password, then exit")
     parser.add_argument("--certfile", help="TLS certificate PEM file (enables HTTPS with --keyfile)")
     parser.add_argument("--keyfile", help="TLS private key PEM file (required with --certfile)")
+    parser.add_argument("--secure-cookies", action="store_true",
+                        help="mark the session cookie Secure (use when HTTPS is terminated by a reverse proxy; "
+                             "implied by --certfile)")
+    parser.add_argument("--integrity-root", action="append", default=[], metavar="DIR",
+                        help="directory the dashboard may hash for file-integrity checks (repeatable; "
+                             "also read from NETAUDIT_INTEGRITY_ROOTS). Without it, integrity paths are disabled.")
     args = parser.parse_args()
     if args.set_password:
         set_web_password()
         return
     if bool(args.certfile) != bool(args.keyfile):
         raise SystemExit("--certfile and --keyfile must be supplied together")
+    SECURE_COOKIES = bool(args.certfile) or args.secure_cookies
+    env_roots = [item for item in os.environ.get("NETAUDIT_INTEGRITY_ROOTS", "").split(os.pathsep) if item]
+    INTEGRITY_ROOTS = [str(Path(item).resolve()) for item in list(args.integrity_root) + env_roots]
     bootstrapped_password = ensure_default_web_password()
     if bootstrapped_password:
         print("=" * 60)
