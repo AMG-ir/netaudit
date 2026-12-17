@@ -205,8 +205,9 @@ TLS_PORTS = {443, 465, 636, 993, 995, 2376, 3269, 4443, 5061, 5986,
 PROBE_PORTS = [80, 443, 22, 445, 135, 3389, 8080, 53]
 
 # Ports historically associated with well-known malware/RAT/backdoor families.
-# A hit here is a strong red flag and is always reported as CRITICAL -
-# the tool only reports that the port is open, it never connects as the trojan.
+# A hit here is only a prompt to verify what is listening (reported as MEDIUM,
+# low confidence): a port number alone never proves malware. The tool only
+# reports that the port is open, it never connects as the trojan.
 BACKDOOR_PORTS = {
     31337: "Back Orifice / 'elite' backdoor convention",
     12345: "NetBus",
@@ -236,7 +237,10 @@ DEFAULT_CREDS = [("admin", "admin"), ("admin", "password"), ("root", "root"),
 # Coarse known-vulnerable version matching for common services.
 # Not a live CVE feed - a short, static list of old/EOL versions worth flagging.
 VERSION_FLAGS = [
-    (re.compile(r"OpenSSH_(\d)\.(\d+)"), lambda m: int(m.group(1)) == 7 and int(m.group(2)) <= 2,
+    # (major, minor) is compared as a tuple. The old test required major == 7, so
+    # 6.x and older - which are worse than 7.2 - were never flagged, and the
+    # single-digit (\d) could not even read 10.x banners.
+    (re.compile(r"OpenSSH_(\d+)\.(\d+)"), lambda m: (int(m.group(1)), int(m.group(2))) <= (7, 2),
      "OpenSSH 7.2 or older - check for known pre-auth and user-enum CVEs"),
     (re.compile(r"vsFTPd (\d)\.(\d)\.(\d)"), lambda m: m.group(0) == "vsFTPd 2.3.4",
      "vsFTPd 2.3.4 - contains a well-known backdoor (CVE-2011-2523)"),
@@ -922,20 +926,36 @@ def check_default_creds_http(ip, port, tls, timeout, add):
 
 
 def check_default_creds_ftp(ip, port, timeout, add):
+    """Try each default credential pair once, stopping as soon as the server stops cooperating.
+
+    Only a clean "login rejected" reply (ftplib.error_perm, e.g. 530) means "try the
+    next pair". Anything else - connection refused, timeout, a dropped connection, a
+    4xx "too many connections"/rate-limit reply - ends the check instead of repeating
+    the same failure for every pair (which also risks locking accounts).
+    """
     for user, pwd in DEFAULT_CREDS:
+        ftp = ftplib.FTP()
         try:
-            ftp = ftplib.FTP()
-            ftp.connect(ip, port, timeout=timeout)
-            ftp.login(user, pwd)
-            ftp.quit()
+            try:
+                ftp.connect(ip, port, timeout=timeout)
+            except (ftplib.Error, OSError, EOFError):
+                return  # unreachable, refused, or an unusable greeting: nothing to test
+            try:
+                ftp.login(user, pwd)
+            except ftplib.error_perm:
+                continue  # this pair was rejected; try the next one
+            except (ftplib.Error, OSError, EOFError):
+                return  # dropped or throttled mid-login: stop rather than keep trying
+            # Report the finding before the polite QUIT, which can itself fail.
             add("CRITICAL", port, f"FTP accepted default credential '{user}:{pwd}'",
                 "Change the default password immediately", "HIGH",
                 "The FTP server accepted the credential pair")
             return
-        except ftplib.all_errors:
-            continue
-        except OSError:
-            return
+        finally:
+            try:
+                ftp.close()
+            except Exception:
+                pass
 
 
 def service_metadata(service, confidence, evidence, method):
@@ -1063,7 +1083,9 @@ def analyze_host(ip, open_ports, timeout, check_creds=False, check_shares=False,
                 add("CRITICAL", port, "SSH protocol version 1 supported", "Allow only SSH-2",
                     "HIGH", f"SSH banner: {banner}")
             m = re.search(r"OpenSSH_(\d+)\.(\d+)", banner)
-            if m and int(m.group(1)) < 8:
+            # 7.2 and older are already reported as HIGH by VERSION_FLAGS; this generic
+            # note covers 7.3-7.9 only, so one banner never gets two findings.
+            if m and (7, 2) < (int(m.group(1)), int(m.group(2))) < (8, 0):
                 add("MEDIUM", port, f"Old OpenSSH version ({banner}) - verify patch level",
                     "Update OpenSSH (distros may backport fixes, so verify)",
                     "HIGH", f"SSH banner: {banner}")
@@ -1142,6 +1164,16 @@ def apply_ignore_filter(findings, ip, global_ports, host_ports):
     return [f for f in findings
             if f["port"] is None
             or (f["port"] not in global_ports and (ip, f["port"]) not in host_ports)]
+
+
+def ignore_predicate(global_ports, host_ports):
+    """Return f(ip, port) -> bool for the same rules apply_ignore_filter uses, or None if empty.
+
+    Lets later stages that add findings (the --audit pass) honour --ignore too.
+    """
+    if not global_ports and not host_ports:
+        return None
+    return lambda ip, port: port in global_ports or (ip, port) in host_ports
 
 
 class PortSpecError(ValueError):
@@ -2518,6 +2550,15 @@ Full documentation: https://github.com/AMG-ir/netaudit
             f"{len(args.targets)} target(s), which is over the safety limit of {max_hosts}. "
             f"Use smaller ranges, or pass --max-hosts {total_count} to raise the limit."
         )
+    if args.audit:
+        # Checked before scanning, so a bad scope fails immediately instead of after the
+        # whole scan. The size limit was just enforced above with the scanner's own host
+        # counter (which honours --max-hosts 0 = unlimited), so only the structural
+        # checks run here.
+        try:
+            security_audit.validate_scope(args.targets, None)
+        except ValueError as e:
+            sys.exit(f"[!] {e}")
 
     all_targets = []
     for _, r in resolved_targets:
@@ -2632,8 +2673,8 @@ Full documentation: https://github.com/AMG-ir/netaudit
         log(f"[*] Scan history updated at {args.history_file}")
 
     if args.audit:
-        security_audit.validate_scope(args.targets, args.max_hosts)
-        security_audit.audit_report(report, changes)
+        security_audit.audit_report(report, changes,
+                                    ignore_predicate(ignore_global_ports, ignore_host_ports))
         log(paint("ACCENT", "[*] Safe white-hat audit evidence attached (detection only)."))
     filter_report_findings(report, args.min_severity)
     print_report(report)
