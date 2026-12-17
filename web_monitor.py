@@ -429,6 +429,10 @@ def run_scan(options, job_id, cancel_event=None):
     total_count = sum(netaudit.target_host_count(resolved) for _, resolved in resolved_targets)
     if max_hosts is not None and total_count > max_hosts:
         raise ValueError(f"تعداد هدف‌ها ({total_count}) از سقف {max_hosts} بیشتر است")
+    if profile.get("audit"):
+        # Validated before the scan starts. The size limit was just enforced above, so
+        # this only checks the structure of the target list.
+        security_audit.validate_scope(targets, None)
     all_targets = []
     for _, resolved in resolved_targets:
         all_targets.extend(netaudit.expand_target(resolved))
@@ -515,8 +519,7 @@ def run_scan(options, job_id, cancel_event=None):
         netaudit.update_history(history, report, scope)
         netaudit.save_history(history_file, history)
     if profile.get("audit"):
-        security_audit.validate_scope(targets, max_hosts)
-        security_audit.audit_report(report, changes)
+        security_audit.audit_report(report, changes, netaudit.ignore_predicate(ignore_global, ignore_host))
     filter_report(report, profile.get("min_severity", "INFO"))
     enrich_risk(report)
     report["changes"] = changes
