@@ -36,6 +36,6 @@ echo "[*] Pulling latest changes ..."
 git pull --ff-only
 
 echo "[*] Reinstalling (this needs root - you may be asked for your password) ..."
-sudo "$SCRIPT_DIR/install.sh"
+sudo bash "$SCRIPT_DIR/install.sh"
 
 echo "[+] Updated. Try: netaudit --help"
