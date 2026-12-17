@@ -38,6 +38,23 @@ netaudit 192.168.1.0/24 --all
 
 To remove it: `sudo ./uninstall.sh`.
 
+### Debian / Ubuntu / Kali: install the `.deb`
+
+```bash
+packaging/build-deb.sh                      # builds dist/netaudit_<version>_all.deb
+sudo apt install ./dist/netaudit_*_all.deb  # apt pulls in python3 and the recommended tools
+```
+
+This is the nmap-style install: `netaudit`, `netaudit-web` and `netaudit-agent`
+land in `/usr/bin`, man pages are installed (`man netaudit`), and `apt remove
+netaudit` / `apt purge netaudit` cleans up (purge also deletes root's dashboard
+state in `/var/lib/netaudit`; per-user state under `~/.local/state/netaudit`
+is never touched). To upgrade, install a newer `.deb` the same way. The
+optional agent service is installed but **not** enabled: `sudo systemctl
+enable --now netaudit-agent` (use `sudo systemctl edit netaudit-agent` to add
+`--path` options). Set `DEB_MAINTAINER='Your Name <you@example.org>'` when
+building if you publish the package. The build only needs `dpkg-deb`.
+
 ### Updating an existing install
 
 ```bash
@@ -366,6 +383,7 @@ pyproject.toml   packaging metadata (console_scripts entry point: netaudit -> ne
 install.sh       sudo installer AND updater: isolated venv under /opt/netaudit + /usr/local/bin symlink
 update.sh        convenience wrapper: git pull + sudo ./install.sh in one command
 uninstall.sh     removes what install.sh set up
+packaging/       build-deb.sh + debian/ files for building the .deb package
 README.md        this file
 ```
 
