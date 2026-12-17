@@ -173,6 +173,16 @@ class StateDirTests(unittest.TestCase):
             os.environ.pop("NETAUDIT_STATE_DIR", None)
             self.assertEqual(web_monitor.resolve_state_dir(), Path("/var/lib/netaudit"))
 
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX path layout")
+    def test_deb_install_path_never_holds_state_even_for_root(self):
+        # /usr/lib/netaudit is where the .deb puts the code; root can write
+        # there, but state must still go to /var/lib/netaudit.
+        with patch.object(web_monitor, "ROOT", Path("/usr/lib/netaudit")), \
+                patch.object(web_monitor.os, "access", return_value=True), \
+                patch.object(web_monitor.os, "geteuid", return_value=0):
+            os.environ.pop("NETAUDIT_STATE_DIR", None)
+            self.assertEqual(web_monitor.resolve_state_dir(), Path("/var/lib/netaudit"))
+
     @unittest.skipIf(sys.platform.startswith("win"), "POSIX permissions")
     def test_read_only_checkout_falls_back_to_user_directory(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as xdg, \
@@ -273,8 +283,65 @@ class DashboardTlsTests(unittest.TestCase):
             self.assertEqual(stalled.recv(10), b"")   # handshake timed out -> connection dropped
 
 
+@unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb needed to build the package")
+class DebPackageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.out = tempfile.mkdtemp()
+        env = dict(os.environ, DIST_DIR=cls.out, VERSION="9.9.9", SOURCE_DATE_EPOCH="1700000000",
+                   DEB_MAINTAINER="Test <t@example.org>")
+        subprocess.run(["bash", str(REPO / "packaging" / "build-deb.sh")], check=True,
+                       capture_output=True, env=env)
+        cls.deb = os.path.join(cls.out, "netaudit_9.9.9_all.deb")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.out, True)
+
+    def listing(self):
+        return subprocess.run(["dpkg-deb", "-c", self.deb], check=True,
+                              capture_output=True, text=True).stdout
+
+    def test_control_fields(self):
+        def field(name):
+            return subprocess.run(["dpkg-deb", "-f", self.deb, name], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        self.assertEqual(field("Package"), "netaudit")
+        self.assertEqual(field("Version"), "9.9.9")
+        self.assertEqual(field("Architecture"), "all")
+        self.assertEqual(field("Depends"), "python3 (>= 3.9)")
+        self.assertEqual(field("Maintainer"), "Test <t@example.org>")
+
+    def test_contains_commands_modules_docs_and_unit(self):
+        listing = self.listing()
+        for path in ("./usr/bin/netaudit", "./usr/bin/netaudit-web", "./usr/bin/netaudit-agent",
+                     "./usr/lib/netaudit/netaudit.py", "./usr/lib/netaudit/web_monitor.py",
+                     "./usr/lib/netaudit/web/index.html", "./usr/share/man/man1/netaudit.1.gz",
+                     "./usr/share/doc/netaudit/copyright",
+                     "./usr/lib/systemd/system/netaudit-agent.service"):
+            self.assertIn(path, listing)
+        self.assertNotIn("tests/", listing)
+        self.assertNotIn("__pycache__", listing)
+
+    def test_commands_are_executable_and_modules_are_not(self):
+        for line in self.listing().splitlines():
+            if line.endswith("/usr/bin/netaudit") or line.endswith("/usr/bin/netaudit-web"):
+                self.assertTrue(line.startswith("-rwxr-xr-x root/root"), line)
+            if line.endswith("/usr/lib/netaudit/netaudit.py"):
+                self.assertTrue(line.startswith("-rw-r--r-- root/root"), line)
+
+    def test_service_is_not_enabled_by_the_package(self):
+        scripts = "".join((REPO / "packaging" / "debian" / name).read_text()
+                          for name in ("postinst", "prerm", "postrm"))
+        self.assertNotIn("systemctl enable", scripts)
+        self.assertNotIn("systemctl start", scripts)
+
+
 class ShellScriptTests(unittest.TestCase):
-    SCRIPTS = ("install.sh", "update.sh", "uninstall.sh", "deploy/install_systemd_agent.sh")
+    SCRIPTS = ("install.sh", "update.sh", "uninstall.sh", "deploy/install_systemd_agent.sh",
+               "packaging/build-deb.sh", "packaging/debian/postinst", "packaging/debian/prerm",
+               "packaging/debian/postrm", "packaging/debian/wrapper-netaudit",
+               "packaging/debian/wrapper-netaudit-web", "packaging/debian/wrapper-netaudit-agent")
 
     @unittest.skipUnless(shutil.which("bash"), "bash needed")
     def test_scripts_have_valid_syntax(self):
