@@ -133,7 +133,7 @@ def run_daemon(baseline_path, interval, paths=None, include_process_args=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NetAudit read-only endpoint agent")
+    parser = argparse.ArgumentParser(prog="netaudit-agent", description="NetAudit read-only endpoint agent")
     parser.add_argument("--baseline", default="netaudit-agent-baseline.json")
     parser.add_argument("--interval", type=int, default=300, help="seconds between snapshots")
     parser.add_argument("--path", action="append", default=[], help="file/directory to include in integrity baseline")
