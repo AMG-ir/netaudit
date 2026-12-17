@@ -1,0 +1,15 @@
+.TH NETAUDIT-AGENT 1 "2026" "netaudit" "User Commands"
+.SH NAME
+netaudit\-agent \- read-only endpoint snapshot and change agent
+.SH SYNOPSIS
+.B netaudit\-agent
+[\fB\-\-baseline\fR \fIFILE\fR] [\fB\-\-interval\fR \fISECONDS\fR] [\fB\-\-path\fR \fIDIR\fR ...] [\fB\-\-once\fR]
+.SH DESCRIPTION
+Collects listening ports, processes and (optionally) file hashes, compares them
+with a stored baseline and reports changes. It only reads; it never changes the
+system. The package ships a systemd unit, \fBnetaudit\-agent.service\fR, that is
+not enabled automatically:
+.PP
+.B systemctl enable \-\-now netaudit\-agent
+.SH SEE ALSO
+.BR netaudit (1)

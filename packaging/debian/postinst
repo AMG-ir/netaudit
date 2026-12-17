@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+    # Pre-compile the modules so the first run is not slow and works even
+    # when a normal user cannot write __pycache__ under /usr/lib.
+    /usr/bin/python3 -m compileall -q /usr/lib/netaudit >/dev/null 2>&1 || true
+fi
+exit 0

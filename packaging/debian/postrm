@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+case "$1" in
+    remove|purge)
+        # bytecode written by postinst is not tracked by dpkg
+        find /usr/lib/netaudit -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
+        rmdir /usr/lib/netaudit/web 2>/dev/null || true
+        rmdir /usr/lib/netaudit 2>/dev/null || true
+        ;;
+esac
+if [ "$1" = "purge" ]; then
+    # System-level state only (root's dashboard password/history, agent
+    # baseline). Per-user state under ~/.local/state/netaudit is never touched.
+    rm -rf /var/lib/netaudit
+fi
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+exit 0

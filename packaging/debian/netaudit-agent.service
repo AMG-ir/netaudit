@@ -1,0 +1,21 @@
+[Unit]
+Description=NetAudit read-only endpoint agent
+Documentation=man:netaudit-agent(1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Add --path DIR (repeatable) to also watch file hashes, e.g. with
+#   sudo systemctl edit netaudit-agent
+ExecStart=/usr/bin/netaudit-agent --baseline /var/lib/netaudit/agent-baseline.json --interval 300
+StateDirectory=netaudit
+StateDirectoryMode=0700
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,27 @@
+.TH NETAUDIT-WEB 1 "2026" "netaudit" "User Commands"
+.SH NAME
+netaudit\-web \- local web dashboard for netaudit
+.SH SYNOPSIS
+.B netaudit\-web
+[\fB\-\-host\fR \fIADDR\fR] [\fB\-\-port\fR \fIN\fR] [\fB\-\-certfile\fR \fIPEM\fR \fB\-\-keyfile\fR \fIPEM\fR]
+.br
+.B netaudit\-web \-\-set\-password
+.SH DESCRIPTION
+Password-protected dashboard for running scans and audits and browsing their
+history. It listens on 127.0.0.1:8765 by default.
+.SH FILES
+.TP
+.I ~/.local/state/netaudit/
+State (password record, history) for a normal user. Honours $XDG_STATE_HOME.
+.TP
+.I /var/lib/netaudit/
+State when run as root.
+.SH ENVIRONMENT
+.TP
+.B NETAUDIT_STATE_DIR
+Use this directory for state instead.
+.TP
+.B NETAUDIT_INTEGRITY_ROOTS
+Directories the dashboard may hash for file-integrity checks (path-separated).
+.SH SEE ALSO
+.BR netaudit (1)

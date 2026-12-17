@@ -1,0 +1,23 @@
+Package: netaudit
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: all
+Installed-Size: @SIZE@
+Depends: python3 (>= 3.9)
+Recommends: iproute2, iputils-ping, python3-reportlab
+Suggests: smbclient, nfs-common, nftables, python3-scapy
+Maintainer: @MAINTAINER@
+Homepage: https://github.com/AMG-ir/netaudit
+Description: network scanner and security audit toolkit
+ NetAudit scans networks you own or are authorised to test and reports
+ weaknesses: open and risky services, outdated service versions, weak TLS,
+ exposed shares, default credentials and more. It is a detection and
+ enumeration tool, not an exploitation tool.
+ .
+ The package also ships a local, password-protected web dashboard
+ (netaudit-web), a read-only endpoint agent (netaudit-agent, with an optional
+ systemd unit that is not enabled automatically) and an IDS engine library.
+ .
+ Everything runs on the Python 3 standard library. PDF reports need
+ python3-reportlab; the --check-shares option uses smbclient and showmount.
