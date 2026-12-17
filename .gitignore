@@ -19,3 +19,13 @@ ids.sqlite3-wal
 ids.sqlite3-shm
 netaudit-report.csv
 netaudit.sarif
+
+# Test coverage output
+.coverage
+.coverage.*
+htmlcov/
+
+# Dashboard / agent state created at runtime
+web-data/
+netaudit-agent-baseline.json
+.netaudit_history.*.tmp
