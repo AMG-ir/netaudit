@@ -73,8 +73,8 @@
 </head>
 <body>
 <section id="authScreen" class="auth-screen">
-  <form class="auth-card" onsubmit="login(event)">
-    <div class="auth-language"><select id="authLanguage" onchange="applyLanguage(this.value)" aria-label="Language"><option value="en">English</option><option value="fa">فارسی</option></select></div>
+  <form class="auth-card" data-submit="login">
+    <div class="auth-language"><select id="authLanguage" data-change="applyLanguage" aria-label="Language"><option value="en">English</option><option value="fa">فارسی</option></select></div>
     <h1>NetAudit Monitor</h1>
     <div id="authSubtitle" class="subtle">Sign in to the local network monitoring dashboard</div>
     <input id="password" type="password" autocomplete="current-password" placeholder="Password" required>
@@ -85,23 +85,23 @@
 <main>
   <header>
     <div><h1>NetAudit Monitor</h1><div id="brandSubtitle" class="subtle">Local network security scanning dashboard</div></div>
-    <select id="language" onchange="applyLanguage(this.value)" aria-label="Language"><option value="en">English</option><option value="fa">فارسی</option></select>
+    <select id="language" data-change="applyLanguage" aria-label="Language"><option value="en">English</option><option value="fa">فارسی</option></select>
     <div id="scopeSubtitle" class="subtle">Default: this computer only</div>
   </header>
   <section id="passwordPanel" class="password-panel" hidden>
     <b id="passwordTitle">Change your initial password</b>
     <div class="subtle" id="passwordHint">The initial password must be replaced before normal use.</div>
     <div class="row"><input id="currentPassword" type="password" placeholder="Current password"><input id="newPassword" type="password" placeholder="New password (8+ characters)"></div>
-    <button onclick="changePassword()">Change password</button>
+    <button data-click="changePassword">Change password</button>
     <div id="passwordMessage" class="auth-error"></div>
   </section>
   <nav class="tabs" aria-label="Tool menu">
-    <button class="tab active" data-section="networkSection" onclick="selectTool('networkSection',this)">Network Scan</button>
-    <button class="tab" data-section="endpointSection" onclick="selectTool('endpointSection',this)">Endpoint Audit</button>
-    <button class="tab" data-section="advancedSection" onclick="selectTool('advancedSection',this)">Advanced Audit</button>
-    <button class="tab" data-section="reportsSection" onclick="selectTool('reportsSection',this)">Reports</button>
-    <button class="tab" data-section="idsSection" onclick="selectTool('idsSection',this)">IDS / IPS</button>
-    <button class="tab" data-section="agentSection" onclick="selectTool('agentSection',this)">Agent / CVE</button>
+    <button class="tab active" data-section="networkSection" data-click="selectTool">Network Scan</button>
+    <button class="tab" data-section="endpointSection" data-click="selectTool">Endpoint Audit</button>
+    <button class="tab" data-section="advancedSection" data-click="selectTool">Advanced Audit</button>
+    <button class="tab" data-section="reportsSection" data-click="selectTool">Reports</button>
+    <button class="tab" data-section="idsSection" data-click="selectTool">IDS / IPS</button>
+    <button class="tab" data-section="agentSection" data-click="selectTool">Agent / CVE</button>
   </nav>
   <div class="grid">
     <section id="networkSection" class="panel tool-section active">
@@ -109,7 +109,7 @@
       <label for="targets">Targets</label>
       <input id="targets" value="192.168.1.0/24" placeholder="IP, hostname or CIDR">
       <label for="profile">Profile</label>
-      <select id="profile" onchange="applyProfileToForm()"><option value="quick">Quick</option><option value="standard" selected>Standard</option><option value="deep">Deep</option></select>
+      <select id="profile" data-change="applyProfileToForm"><option value="quick">Quick</option><option value="standard" selected>Standard</option><option value="deep">Deep</option></select>
       <div class="row">
         <div><label for="ports">Ports</label><input id="ports" value="common"></div>
         <div><label for="severity">Minimum severity</label><select id="severity"><option>CRITICAL</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option><option selected>INFO</option></select></div>
@@ -119,7 +119,7 @@
         <div><label for="retries">Retry</label><input id="retries" type="number" min="0" max="3" value="1"></div>
       </div>
       <label for="maxHosts">Host limit</label>
-      <input id="maxHosts" type="number" min="0" value="4096">
+      <input id="maxHosts" type="number" min="1" value="4096">
       <div class="checks">
         <label class="check"><input id="udp" type="checkbox"> UDP</label>
         <label class="check"><input id="shares" type="checkbox"> Share discovery</label>
@@ -131,8 +131,8 @@
         <label class="check"><input id="skip" type="checkbox"> Skip discovery</label>
         <label class="check"><input id="audit" type="checkbox"> White-hat audit</label>
       </div>
-      <button id="start" onclick="startScan()">Start scan</button>
-      <button id="cancel" class="secondary" onclick="cancelScan()" disabled>Cancel scan</button>
+      <button id="start" data-click="startScan">Start scan</button>
+      <button id="cancel" class="secondary" data-click="cancelScan" disabled>Cancel scan</button>
       <div class="downloads" id="downloads" hidden>
         <a class="download" href="/api/export?format=json">JSON</a>
         <a class="download" href="/api/export?format=csv">CSV</a>
@@ -144,7 +144,7 @@
     <section id="endpointSection" class="panel tool-section">
       <h2 id="endpointTitle">Endpoint Audit</h2>
       <div id="endpointDescription" class="subtle">Read-only listeners, processes, services and persistence on this computer</div>
-      <button onclick="runEndpointAudit(false)">Run Endpoint Audit</button>
+      <button data-click="runEndpointAudit" data-advanced="false">Run Endpoint Audit</button>
       <div id="endpointOutput" class="tool-output">No report has been run yet.</div>
     </section>
     <section id="advancedSection" class="panel tool-section">
@@ -152,7 +152,7 @@
       <div id="advancedDescription" class="subtle">Hash files and analyze the local agent; enter one path per line.</div>
       <label for="integrityPaths">File Integrity paths</label>
       <textarea id="integrityPaths" rows="5" placeholder="C:\\App\\config&#10;C:\\App\\server.exe"></textarea>
-      <button onclick="runEndpointAudit(true)">Run Advanced Audit</button>
+      <button data-click="runEndpointAudit" data-advanced="true">Run Advanced Audit</button>
       <div id="advancedOutput" class="tool-output">No report has been run yet.</div>
     </section>
     <section id="reportsSection" class="panel tool-section">
@@ -170,8 +170,8 @@
       <h2 id="idsTitle">IDS / IPS</h2>
       <div id="idsDescription" class="subtle">Alerts and rules; default mode is Detect-only and real blocking is disabled.</div>
       <div class="row"><input id="idsRuleId" placeholder="Rule ID"><input id="idsThreshold" type="number" min="3" value="20" placeholder="Threshold"></div>
-      <button id="saveRuleButton" onclick="saveIDSRule()">Save rule</button>
-      <button id="refreshAlertsButton" class="secondary" onclick="loadIDS()">Refresh alerts</button>
+      <button id="saveRuleButton" data-click="saveIDSRule">Save rule</button>
+      <button id="refreshAlertsButton" class="secondary" data-click="loadIDS">Refresh alerts</button>
       <div id="idsOutput" class="tool-output">No IDS alerts yet.</div>
     </section>
     <section id="agentSection" class="panel tool-section">
@@ -181,10 +181,10 @@
       <input id="agentBaseline" value="netaudit-agent-baseline.json">
       <label for="agentPaths">Integrity paths (one per line)</label>
       <textarea id="agentPaths" rows="4" placeholder="C:\\App\\config"></textarea>
-      <button onclick="runAgentSnapshot()">Run Agent Snapshot</button>
+      <button data-click="runAgentSnapshot">Run Agent Snapshot</button>
       <hr style="border-color:#26354d;margin:18px 0">
       <div class="row"><input id="cvePackage" placeholder="Package, e.g. requests"><input id="cveEcosystem" value="PyPI" placeholder="Ecosystem"></div>
-      <button onclick="updateCVE()">Update OSV Database</button>
+      <button data-click="updateCVE">Update OSV Database</button>
       <div id="agentOutput" class="tool-output">No operation has been run yet.</div>
     </section>
     <section class="panel">
@@ -194,7 +194,7 @@
       <h2 id="hostsTitle">Hosts and services</h2>
       <div id="hostsView" class="empty">No report yet.</div>
       <h2 id="findingsTitle" style="margin-top:22px">Security findings</h2>
-      <div class="filters"><select id="findingSeverity" onchange="renderFindings()"><option value="ALL">All severities</option><option>CRITICAL</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option><option>INFO</option></select><input id="findingSearch" oninput="renderFindings()" placeholder="Search title, host or evidence"></div>
+      <div class="filters"><select id="findingSeverity" data-change="renderFindings"><option value="ALL">All severities</option><option>CRITICAL</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option><option>INFO</option></select><input id="findingSearch" data-input="renderFindings" placeholder="Search title, host or evidence"></div>
       <div id="findingsView" class="empty">No findings to display.</div>
       <h2 id="activityTitle" style="margin-top:22px">Live activity</h2>
       <div id="activity" class="log">No activity yet.</div>
@@ -203,7 +203,7 @@
     </section>
   </div>
 </main>
-<script>
+<script nonce="__CSP_NONCE__">
 let timer = null;
 let currentReport = null;
 let language = localStorage.getItem('netaudit-language') || 'en';
@@ -349,7 +349,7 @@ function renderFindings() {
 async function loadHistory() {
   const data = await (await apiFetch('/api/history')).json();
   $('historyView').className = data.history.length ? 'history' : 'history empty';
-  $('historyView').innerHTML = data.history.length ? data.history.map(item=>`<button onclick="loadHistorical('${item.id}')">${escapeHtml(item.created)} · ${escapeHtml(item.target)} · ${item.findings} ${t('findings')}</button>`).join('') : t('noHistory');
+  $('historyView').innerHTML = data.history.length ? data.history.map(item=>`<button data-click="loadHistorical" data-id="${escapeHtml(item.id)}">${escapeHtml(item.created)} · ${escapeHtml(item.target)} · ${item.findings} ${t('findings')}</button>`).join('') : t('noHistory');
 }
 async function loadHistorical(id) { const data = await (await apiFetch(`/api/history/report?id=${encodeURIComponent(id)}`)).json(); if (data.report) { render(data.report); $('status').textContent=t('historical'); $('message').textContent=t('historicalMessage'); } }
 function escapeHtml(value) { return String(value).replace(/[&<>'"]/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char])); }
@@ -357,6 +357,28 @@ fetch('/api/me').then(response => response.json()).then(data => {
   applyLanguage(language); if (data.authenticated) { showDashboard(); if (data.must_change_password) $('passwordPanel').hidden=false; refresh(); loadHistory(); }
   else showLogin();
 }).catch(showLogin);
+
+// Event wiring. The page's CSP forbids inline event-handler attributes, so
+// elements declare what they do with data-click / data-change / data-input /
+// data-submit and this table maps those names to functions.
+const ACTIONS = {
+  click: {
+    changePassword, startScan, cancelScan, saveIDSRule, loadIDS, runAgentSnapshot, updateCVE,
+    selectTool: el => selectTool(el.dataset.section, el),
+    runEndpointAudit: el => runEndpointAudit(el.dataset.advanced === 'true'),
+    loadHistorical: el => loadHistorical(el.dataset.id)
+  },
+  change: { applyLanguage: el => applyLanguage(el.value), applyProfileToForm, renderFindings },
+  input: { renderFindings },
+  submit: { login: (el, event) => login(event) }
+};
+for (const type of Object.keys(ACTIONS)) {
+  document.addEventListener(type, event => {
+    const el = event.target.closest ? event.target.closest('[data-' + type + ']') : null;
+    const action = el && ACTIONS[type][el.dataset[type]];
+    if (action) action(el, event);
+  });
+}
 </script>
 </body>
 </html>
