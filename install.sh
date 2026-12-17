@@ -22,6 +22,7 @@ set -euo pipefail
 
 INSTALL_DIR="/opt/netaudit"
 BIN_LINK="/usr/local/bin/netaudit"
+WEB_LINK="/usr/local/bin/netaudit-web"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -60,6 +61,8 @@ echo "[*] Installing NetAudit (with PDF report support) ..."
 
 echo "[*] Linking $BIN_LINK -> $INSTALL_DIR/bin/netaudit ..."
 ln -sf "$INSTALL_DIR/bin/netaudit" "$BIN_LINK"
+echo "[*] Linking $WEB_LINK -> $INSTALL_DIR/bin/netaudit-web ..."
+ln -sf "$INSTALL_DIR/bin/netaudit-web" "$WEB_LINK"
 
 echo "[*] Checking optional system tools used by --check-shares ..."
 for tool in smbclient showmount; do
@@ -74,5 +77,7 @@ echo
 echo "[+] Done. 'netaudit' is now available system-wide. Try:"
 echo "      netaudit --help"
 echo "      netaudit 192.168.1.0/24 --all"
+echo "    Dashboard (as a normal user, state is kept in ~/.local/state/netaudit):"
+echo "      netaudit-web --set-password && netaudit-web"
 echo
-echo "    To uninstall: sudo ./uninstall.sh (or just 'sudo rm -rf $INSTALL_DIR $BIN_LINK')"
+echo "    To uninstall: sudo ./uninstall.sh (or just 'sudo rm -rf $INSTALL_DIR $BIN_LINK $WEB_LINK')"
