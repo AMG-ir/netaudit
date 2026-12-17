@@ -25,6 +25,10 @@ SUSPICIOUS_PORTS = {
 }
 
 MANAGEMENT_PORTS = {21, 23, 3389, 5900, 5901, 5985, 5986}
+AUDIT_SOURCE = "safe-network-audit"
+# Categories generated from the static port tables above. For these, the main
+# scanner's verdict on a port wins (see audit_report).
+_PORT_TABLE_CATEGORIES = {"backdoor-indicator", "exposure"}
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 
 
@@ -68,7 +72,7 @@ def _finding(severity, port, title, evidence, fix, confidence="MEDIUM", category
         "fix": fix,
         "confidence": confidence,
         "category": category,
-        "source": "safe-network-audit",
+        "source": AUDIT_SOURCE,
     }
 
 
@@ -91,7 +95,9 @@ def audit_host(host, baseline_ports=None):
             findings.append(_finding(severity, port, title,
                                      f"{ip}:{port} responded during a non-exploit probe",
                                      fix, "MEDIUM", "backdoor-indicator"))
-        if port in MANAGEMENT_PORTS:
+        # elif: a port that is already a known suspicious port (23) must not also get a
+        # second, differently-rated "management exposed" finding.
+        elif port in MANAGEMENT_PORTS:
             findings.append(_finding("MEDIUM", port, "Management service exposed",
                                      f"Management-capable port {port} is reachable from the audit scope",
                                      "Restrict management access to an administration VLAN or VPN.",
@@ -115,8 +121,19 @@ def audit_host(host, baseline_ports=None):
     return findings
 
 
-def audit_report(report, changes=None):
-    """Attach safe audit findings and a compact audit summary to a report."""
+def audit_report(report, changes=None, is_ignored=None):
+    """Attach safe audit findings and a compact audit summary to a report.
+
+    The main scanner has already assessed every port it found open. For the
+    port-table categories (backdoor-indicator, exposure) the scanner's verdict
+    stands: no second finding is added for a port the scanner already reported
+    on, so a report never carries two findings for one port with different
+    severities. The audit only contributes where the scanner had nothing to say,
+    plus change detection against history.
+
+    is_ignored(ip, port) -> bool, if given, suppresses findings the user asked to
+    ignore with --ignore, so they cannot come back through the audit pass.
+    """
     changes = changes or report.get("changes", []) or []
     all_findings = []
     hosts = report.get("hosts", [])
@@ -126,9 +143,17 @@ def audit_report(report, changes=None):
         if matching:
             baseline = matching[0].get("old_ports", []) or []
         additions = audit_host(host, baseline)
-        existing = {(item.get("title"), item.get("port")) for item in host.get("findings", [])}
+        current = host.get("findings", [])
+        existing = {(item.get("title"), item.get("port")) for item in current}
+        scanner_ports = {item.get("port") for item in current
+                         if item.get("source") != AUDIT_SOURCE and item.get("port") is not None}
         for item in additions:
-            key = (item["title"], item.get("port"))
+            port = item.get("port")
+            if is_ignored is not None and port is not None and is_ignored(host.get("ip"), port):
+                continue
+            if item.get("category") in _PORT_TABLE_CATEGORIES and port in scanner_ports:
+                continue
+            key = (item["title"], port)
             if key not in existing:
                 host.setdefault("findings", []).append(item)
                 existing.add(key)
