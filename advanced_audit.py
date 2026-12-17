@@ -7,6 +7,7 @@ the provenance and freshness of an advisory database remain visible.
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import ipaddress
 import json
@@ -31,19 +32,42 @@ def sha256_file(path, max_bytes=MAX_HASH_BYTES):
     return {"path": str(path), "size": size, "sha256": digest.hexdigest()}
 
 
-def snapshot_files(paths, max_files=5000):
+def _iter_files(path):
+    """Yield the regular files under path, in a stable order, without loading the whole tree."""
+    if path.is_file():
+        yield path
+    elif path.is_dir():
+        for root, directories, names in os.walk(str(path), followlinks=False):
+            directories.sort()
+            for name in sorted(names):
+                candidate = Path(root) / name
+                if candidate.is_file():  # skips sockets, FIFOs and broken links
+                    yield candidate
+
+
+def snapshot_files(paths, max_files=5000, info=None):
+    """Hash the files under each path, never failing just because a tree is large.
+
+    At most max_files files are hashed, in a stable (sorted) order. Hitting the
+    limit used to raise, which aborted the whole snapshot - and killed the agent
+    daemon. Now the scan stops, and info (an optional dict) is filled with
+    {"max_files", "hashed", "truncated"} so the caller can warn the user.
+    """
     records = []
+    truncated = False
     for raw in paths:
-        path = Path(raw)
-        candidates = [path] if path.is_file() else list(path.rglob("*")) if path.is_dir() else []
-        for candidate in candidates:
+        for candidate in _iter_files(Path(raw)):
             if len(records) >= max_files:
-                raise ValueError("file integrity scope exceeds max_files")
-            if candidate.is_file():
-                try:
-                    records.append(sha256_file(candidate))
-                except (OSError, ValueError):
-                    continue
+                truncated = True
+                break
+            try:
+                records.append(sha256_file(candidate))
+            except (OSError, ValueError):
+                continue
+        if truncated:
+            break
+    if info is not None:
+        info.update({"max_files": max_files, "hashed": len(records), "truncated": truncated})
     return records
 
 
@@ -110,6 +134,59 @@ def analyze_arp_dhcp_observations(arp_rows=None, dhcp_rows=None, approved_macs=N
     dhcp_servers = sorted({str(row.get("server")) for row in dhcp_rows or [] if row.get("server")})
     return {"unknown_macs": rogue, "duplicate_ips": duplicate_ips,
             "dhcp_servers": dhcp_servers, "anomaly": bool(rogue or duplicate_ips or len(dhcp_servers) > 1)}
+
+
+_DIGIT_RUNS = re.compile(r"\d+")
+# Linux kernel worker threads rename themselves constantly after the slash
+# (kworker/0:1-events, kworker/u8:3-writeback, kworker/R-rcu_gp ...). They are one
+# program as far as "what is running" goes.
+_KERNEL_WORKER = re.compile(r"kworker/[^\s\]]*")
+
+
+def process_identity(line):
+    """Reduce one raw process-list line to what identifies the program, or None.
+
+    PIDs, memory use and session numbers differ on every snapshot, so comparing
+    the raw lines reports a change every single time. Digits inside the command
+    name are collapsed too (ksoftirqd/0 and ksoftirqd/3 are the same program), and
+    the ever-changing kworker/... kernel threads are folded into one entry.
+    """
+    text = str(line).strip()
+    if not text:
+        return None
+    if text.startswith('"'):  # Windows: tasklist /fo csv /nh -> "name","pid","session","session#","mem"
+        try:
+            row = next(csv.reader([text]))
+        except (csv.Error, StopIteration):
+            return None
+        return f"{row[0]} [{row[2]}]" if len(row) >= 3 else (row[0] if row else None)
+    parts = text.split(None, 2)  # Unix: "PID USER COMMAND [ARGS]"
+    if len(parts) < 3 or not parts[0].isdigit():  # the header line, or something unexpected
+        return None
+    user, command = parts[1], _KERNEL_WORKER.sub("kworker", parts[2])
+    name, _, rest = command.partition(" ")
+    return f"{user} {_DIGIT_RUNS.sub('#', name)} {rest}".rstrip()
+
+
+def task_identity(line):
+    """Identify a scheduled task by name only (Windows rows also carry a changing next-run time)."""
+    text = str(line).strip()
+    if not text:
+        return None
+    if text.startswith('"'):
+        try:
+            return next(csv.reader([text]))[0]
+        except (csv.Error, StopIteration, IndexError):
+            return None
+    return text
+
+
+def compare_identity_sets(previous, current, identity):
+    """Compare two listings by identity; returns {} when the same set is present in both."""
+    old = {item for item in map(identity, previous or []) if item}
+    new = {item for item in map(identity, current or []) if item}
+    added, removed = sorted(new - old), sorted(old - new)
+    return {"added": added, "removed": removed} if added or removed else {}
 
 
 def compare_baseline(previous, current):
