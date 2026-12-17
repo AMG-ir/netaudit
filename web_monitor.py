@@ -17,6 +17,7 @@ import queue
 import urllib.parse
 import urllib.request
 import ssl
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -35,11 +36,55 @@ import cve_database
 ROOT = Path(__file__).resolve().parent
 WEB_ROOT = ROOT / "web"
 
+
+def resolve_state_dir():
+    """
+    Where the dashboard keeps its writable state (password record, scan history,
+    IDS database, the private web-data/ folder).
+
+    * NETAUDIT_STATE_DIR, when set, always wins.
+    * Running from a source checkout that the current user can write to keeps
+      the long-standing behaviour: state lives next to the code.
+    * After a system install (install.sh puts the code in a root-owned venv
+      under site-packages) or from a read-only checkout, state goes to a
+      per-user directory instead: /var/lib/netaudit for root, otherwise
+      $XDG_STATE_HOME/netaudit (default ~/.local/state/netaudit), or
+      %LOCALAPPDATA%\\netaudit on Windows. Writing next to installed code
+      would fail for a normal user and would mix state into the venv.
+    """
+    override = os.environ.get("NETAUDIT_STATE_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    installed = any(part in ("site-packages", "dist-packages") for part in ROOT.parts)
+    if not installed and os.access(ROOT, os.W_OK):
+        return ROOT
+    if sys.platform.startswith("win"):
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        return Path(base) / "netaudit"
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return Path("/var/lib/netaudit")
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "netaudit"
+
+
+STATE_DIR = resolve_state_dir()
+
+
+def ensure_state_dir():
+    """Create the state directory if needed (private, 0700, unless it is the source checkout)."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        if STATE_DIR != ROOT:
+            os.chmod(STATE_DIR, 0o700)
+    except OSError as error:
+        raise SystemExit(f"Cannot create the dashboard state directory {STATE_DIR}: {error}\n"
+                         "Set NETAUDIT_STATE_DIR to a directory you can write to.")
+
 # Files whose *name* comes from an API request (agent baseline, CVE cache) may
 # only ever be written inside this one directory. A full path is never
 # accepted from a request: that would let any dashboard user overwrite
 # arbitrary files as the user running the server.
-WEB_DATA_DIR = ROOT / "web-data"
+WEB_DATA_DIR = STATE_DIR / "web-data"
 CVE_CACHE_FILE = WEB_DATA_DIR / "cve-cache.json"
 DEFAULT_AGENT_BASELINE = "netaudit-agent-baseline.json"
 BASELINE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.json$")
@@ -63,10 +108,10 @@ SCAN_OPTION_KEYS = frozenset({
 })
 STATE_LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
-HISTORY_FILE = ROOT / "web_history.json"
-HISTORY_DB = ROOT / "web_history.sqlite3"
-IDS_DB = ROOT / "ids.sqlite3"
-AUTH_FILE = ROOT / ".netaudit_web_auth.json"
+HISTORY_FILE = STATE_DIR / "web_history.json"
+HISTORY_DB = STATE_DIR / "web_history.sqlite3"
+IDS_DB = STATE_DIR / "ids.sqlite3"
+AUTH_FILE = STATE_DIR / ".netaudit_web_auth.json"
 # No fixed default password: a known universal default ("1234" in the
 # previous version) is itself a vulnerability the moment this dashboard is
 # reachable from more than localhost. ensure_default_web_password() below
@@ -118,6 +163,7 @@ def load_auth_record():
 
 
 def write_auth_record(password, must_change=False):
+    ensure_state_dir()
     salt = secrets.token_bytes(16)
     AUTH_FILE.write_text(json.dumps({
         "algorithm": "PBKDF2-HMAC-SHA256",
@@ -196,6 +242,7 @@ def change_web_password(current, new_password):
 
 
 def open_history_db():
+    ensure_state_dir()
     connection = sqlite3.connect(HISTORY_DB, timeout=5)
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("""
@@ -710,8 +757,54 @@ def validate_scan_options(options):
             raise ValueError(f"{key} must be boolean")
 
 
+# Seconds a client may stay silent - while sending its request line, headers or
+# body, or while completing a TLS handshake - before the connection is dropped.
+# Without it, one client that connects and then sends nothing (or a half
+# request) would hold a worker thread forever, and enough of them exhaust the
+# server (slowloris). Scans run in a background worker, so this never
+# interrupts a long-running scan, only idle sockets.
+REQUEST_TIMEOUT = 15
+TLS_HANDSHAKE_TIMEOUT = 10
+
+
+class DashboardServer(ThreadingHTTPServer):
+    """
+    ThreadingHTTPServer that can speak HTTPS without a blocking handshake.
+
+    Wrapping the *listening* socket in TLS makes accept() perform the handshake
+    on the single thread that accepts connections, so one client that connects
+    and then stalls would block every other client. Here accept() only accepts
+    the TCP connection; the TLS handshake happens in the per-connection worker
+    thread, under a timeout.
+    """
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_class, ssl_context=None):
+        self.ssl_context = ssl_context
+        super().__init__(server_address, handler_class)
+
+    def finish_request(self, request, client_address):
+        if self.ssl_context is None:
+            return super().finish_request(request, client_address)
+        try:
+            request.settimeout(TLS_HANDSHAKE_TIMEOUT)
+            secured = self.ssl_context.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError):
+            return  # failed or stalled handshake: drop just this connection
+        try:
+            super().finish_request(secured, client_address)
+        finally:
+            try:
+                secured.close()
+            except OSError:
+                pass
+
+
 class MonitorHandler(BaseHTTPRequestHandler):
     server_version = "NetAuditWeb/1.0"
+    # StreamRequestHandler applies this to the socket, so reads of the request
+    # line, headers and body all time out (see REQUEST_TIMEOUT).
+    timeout = REQUEST_TIMEOUT
 
     def log_message(self, format_string, *args):
         return
@@ -1070,6 +1163,7 @@ def main():
     SECURE_COOKIES = bool(args.certfile) or args.secure_cookies
     env_roots = [item for item in os.environ.get("NETAUDIT_INTEGRITY_ROOTS", "").split(os.pathsep) if item]
     INTEGRITY_ROOTS = [str(Path(item).resolve()) for item in list(args.integrity_root) + env_roots]
+    ensure_state_dir()
     bootstrapped_password = ensure_default_web_password()
     if bootstrapped_password:
         print("=" * 60)
@@ -1081,13 +1175,15 @@ def main():
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         print("WARNING: dashboard is bound beyond localhost; use HTTPS/reverse proxy on untrusted networks.")
     threading.Thread(target=job_worker, daemon=True).start()
-    server = ThreadingHTTPServer((args.host, args.port), MonitorHandler)
+    context = None
     if args.certfile:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(args.certfile, args.keyfile)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-    print(f"NetAudit dashboard: http://{args.host}:{args.port}")
+    server = DashboardServer((args.host, args.port), MonitorHandler, ssl_context=context)
+    scheme = "https" if context else "http"
+    print(f"NetAudit dashboard: {scheme}://{args.host}:{args.port}")
+    print(f"State directory: {STATE_DIR}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
