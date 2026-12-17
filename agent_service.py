@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import signal
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -56,30 +57,52 @@ def save_baseline(path, baseline):
 
 def snapshot(paths=None, include_process_args=False):
     endpoint = endpoint_audit.audit_local_endpoint(include_args=include_process_args)
-    files = advanced_audit.snapshot_files(paths or []) if paths else []
-    return {"created": utc_now(), "endpoint": endpoint, "files": files}
+    result = {"created": utc_now(), "endpoint": endpoint, "files": []}
+    if paths:
+        scan_info = {}
+        result["files"] = advanced_audit.snapshot_files(paths, info=scan_info)
+        result["file_scan"] = scan_info
+        if scan_info.get("truncated"):
+            endpoint.setdefault("snapshot", {}).setdefault("collection_warnings", []).append(
+                f"File-integrity scan stopped after {scan_info['max_files']} files; the remaining "
+                "files were not hashed. Narrow the --path list to cover what matters.")
+    return result
 
 
 def analyze_change(previous, current):
     previous = previous or {}
     current = current or {}
-    changes = advanced_audit.compare_baseline(
-        {"listeners": previous.get("endpoint", {}).get("snapshot", {}).get("listeners", []),
-         "processes": previous.get("endpoint", {}).get("snapshot", {}).get("processes", []),
-         "services": previous.get("endpoint", {}).get("snapshot", {}).get("services", []),
-         "startup": previous.get("endpoint", {}).get("snapshot", {}).get("startup", []),
-         "scheduled_tasks": previous.get("endpoint", {}).get("snapshot", {}).get("scheduled_tasks", [])},
-        {"listeners": current.get("endpoint", {}).get("snapshot", {}).get("listeners", []),
-         "processes": current.get("endpoint", {}).get("snapshot", {}).get("processes", []),
-         "services": current.get("endpoint", {}).get("snapshot", {}).get("services", []),
-         "startup": current.get("endpoint", {}).get("snapshot", {}).get("startup", []),
-         "scheduled_tasks": current.get("endpoint", {}).get("snapshot", {}).get("scheduled_tasks", [])},
-    )
+    old = previous.get("endpoint", {}).get("snapshot", {})
+    new = current.get("endpoint", {}).get("snapshot", {})
+    stable_keys = ("listeners", "services", "startup")
+    changes = advanced_audit.compare_baseline({key: old.get(key, []) for key in stable_keys},
+                                              {key: new.get(key, []) for key in stable_keys})
+    notes = []
+    # Process and scheduled-task listings contain values that change on every
+    # snapshot (PID, memory use, next run time), so comparing them line by line
+    # reported a change every single time. Compare what is running, not how.
+    for key, identity in (("processes", advanced_audit.process_identity),
+                          ("scheduled_tasks", advanced_audit.task_identity)):
+        if key == "processes" and old.get("process_arguments") != new.get("process_arguments"):
+            notes.append("Process list not compared: command-line collection changed since the previous snapshot.")
+            continue
+        difference = advanced_audit.compare_identity_sets(old.get(key), new.get(key), identity)
+        if difference:
+            changes[key] = difference
     file_diff = advanced_audit.compare_file_baseline(previous.get("files", []), current.get("files", []))
-    suspicious = bool(changes or file_diff["added"] or file_diff["changed"] or current.get("endpoint", {}).get("findings"))
+    findings = current.get("endpoint", {}).get("findings", [])
+    # "Inventory incomplete" notes describe what the agent could not see (for example
+    # no ss/netstat installed); they are not evidence of a threat. Counting them made
+    # such hosts report "Suspicious" on every run. They still appear under
+    # "indicators", and they lower the confidence of a Stable result.
+    gaps = [item.get("evidence", "") for item in findings if item.get("category") == "coverage"]
+    threats = [item for item in findings if item.get("category") != "coverage"]
+    if gaps:
+        notes.append("Inventory incomplete (" + "; ".join(gaps) + "): a Stable result only covers what could be collected.")
+    suspicious = bool(changes or file_diff["added"] or file_diff["changed"] or threats)
     return {"detected_at": utc_now(), "status": "Suspicious" if suspicious else "Stable",
-            "confidence": "MEDIUM" if suspicious else "HIGH", "endpoint_changes": changes,
-            "file_changes": file_diff, "indicators": current.get("endpoint", {}).get("findings", [])}
+            "confidence": "HIGH" if not suspicious and not gaps else "MEDIUM", "endpoint_changes": changes,
+            "file_changes": file_diff, "indicators": findings, "notes": notes}
 
 
 def run_once(baseline_path, paths=None, include_process_args=False):
@@ -102,7 +125,10 @@ def run_daemon(baseline_path, interval, paths=None, include_process_args=False):
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     while not STOP.is_set():
-        run_once(baseline_path, paths, include_process_args)
+        try:
+            run_once(baseline_path, paths, include_process_args)
+        except Exception as error:  # noqa: BLE001 - one bad cycle must not end monitoring
+            print(f"[!] snapshot failed, will retry in {interval}s: {error}", file=sys.stderr, flush=True)
         STOP.wait(interval)
 
 
