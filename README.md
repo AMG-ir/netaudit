@@ -7,9 +7,11 @@ with a plain-language fix for each one.
 
 **This is a detection/enumeration tool, not an exploitation tool.** It reports
 what is reachable and misconfigured; it does not attempt to break into
-anything. The one exception, `--check-default-creds`, tries a short list of
-extremely common default credentials **exactly once per service** — it is not
-a brute forcer and never loops through wordlists.
+anything. The one exception, `--check-default-creds`, tries a short fixed list of
+five extremely common default credential pairs, **one attempt per pair per
+service**, and stops as soon as the server stops answering normally (refused,
+timed out, dropped, rate-limited) — it is not a brute forcer and never loops
+through wordlists.
 
 > **Only run this against networks and devices you own or are explicitly
 > authorized to test.** Scanning other people's networks without permission is
@@ -208,7 +210,10 @@ python3 web_monitor.py --help
    (`--pdf`), and an HTML host overview (`--map`).
 5. **Safe white-hat audit** — `--audit` adds evidence-based indicators for
    backdoor-associated ports, exposed management services, newly observed
-   services, and skipped-discovery coverage gaps.
+   services, and skipped-discovery coverage gaps. The audit never contradicts the
+   scanner: for a port the scanner already reported on, the scanner's finding is
+   the only one in the report. `--ignore` applies to audit findings too, and the
+   target scope is checked before scanning starts.
 6. **Read-only endpoint audit** — `--endpoint-audit` inventories local
    listeners, processes, services, scheduled tasks and platform persistence
    records on Windows or Linux.
@@ -276,6 +281,17 @@ tokens, so by default only the PID, owner and command name are recorded. Pass
 `--include-process-args` to also record command lines; common secret patterns
 (`--password=...`, `TOKEN=...`, `user:pass@` URLs, Bearer tokens) are redacted on a
 best-effort basis, which cannot catch every convention.
+
+Each run is compared with the previous one by *what is running*, not by raw
+listings: PIDs, memory use, scheduled-task next-run times and kernel `kworker/...`
+thread names are ignored, so an unchanged machine reports `Stable`. A new or
+stopped program, listener, service or file change reports `Suspicious`. If the
+inventory is incomplete (for example no `ss`/`netstat` installed), the result is
+still `Stable` but with `MEDIUM` confidence and a note saying what was missed.
+At most 5000 files are hashed per snapshot, in sorted order; when a `--path` tree
+is larger the snapshot still completes, stops at the limit and records a warning
+(`file_scan.truncated`), so narrow `--path` to what matters. A failed cycle in
+daemon mode is logged to stderr and retried on the next interval.
 
 Linux systemd and Windows Scheduled Task installation templates are in
 `deploy/`. Installation is explicit; the repository never silently installs a
