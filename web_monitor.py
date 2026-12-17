@@ -45,8 +45,8 @@ def resolve_state_dir():
     * NETAUDIT_STATE_DIR, when set, always wins.
     * Running from a source checkout that the current user can write to keeps
       the long-standing behaviour: state lives next to the code.
-    * After a system install (install.sh puts the code in a root-owned venv
-      under site-packages) or from a read-only checkout, state goes to a
+    * After a system install (install.sh's venv under /opt, pip's site-packages,
+      or the .deb's /usr/lib/netaudit) or from a read-only checkout, state goes to a
       per-user directory instead: /var/lib/netaudit for root, otherwise
       $XDG_STATE_HOME/netaudit (default ~/.local/state/netaudit), or
       %LOCALAPPDATA%\\netaudit on Windows. Writing next to installed code
@@ -55,7 +55,12 @@ def resolve_state_dir():
     override = os.environ.get("NETAUDIT_STATE_DIR")
     if override:
         return Path(override).expanduser().resolve()
-    installed = any(part in ("site-packages", "dist-packages") for part in ROOT.parts)
+    # site-packages / dist-packages: pip or the venv from install.sh.
+    # /usr/... and /opt/...: the .deb package (code in /usr/lib/netaudit) or
+    # another system-wide install. Never write state next to such code, even
+    # as root.
+    installed = (any(part in ("site-packages", "dist-packages") for part in ROOT.parts)
+                 or (os.name == "posix" and len(ROOT.parts) > 1 and ROOT.parts[1] in ("usr", "opt")))
     if not installed and os.access(ROOT, os.W_OK):
         return ROOT
     if sys.platform.startswith("win"):
@@ -1137,6 +1142,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
 def main():
     global SECURE_COOKIES, INTEGRITY_ROOTS
     parser = argparse.ArgumentParser(
+        prog="netaudit-web",
         description="NetAudit authenticated local web monitor",
         epilog="Run --set-password once before starting. The dashboard provides Network Scan, White-Hat Audit, Endpoint/Advanced Audit, IDS/IPS alerts and rules, live progress, history, filters, and JSON/CSV/SARIF/PDF/HTML exports. HTTPS is available with --certfile and --keyfile."
     )
