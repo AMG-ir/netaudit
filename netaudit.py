@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 NetAudit - scan a network, then analyze the results and report weaknesses.
 Standard library only (Python 3.8+).
@@ -1041,6 +1041,7 @@ def classify_service(port, banner, tls_detected=False, http_detected=False,
     signature = banner.lower()
     signature_services = (
         (("vmware authentication daemon", "vmware"), "vmware-auth"),
+        (("http/1.0", "http/1.1"), "http"),
         (("ftp", "vsftpd", "proftpd"), "ftp"),
         (("smtp", "esmtp"), "smtp"),
         (("+ok", "pop3"), "pop3"),
@@ -2001,7 +2002,7 @@ def install_cron(schedule, script_args):
     quoted_args = " ".join(shlex.quote(a) for a in script_args)
     cmd_line = f"{schedule} {shlex.quote(sys.executable)} {shlex.quote(script_path)} {quoted_args} -y"
     try:
-        current = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+        current = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10)
         existing = current.stdout if current.returncode == 0 else ""
     except Exception as e:
         log(f"[!] Could not read crontab: {e}")
@@ -2011,7 +2012,7 @@ def install_cron(schedule, script_args):
         return True
     new_crontab = existing.rstrip("\n") + ("\n" if existing.strip() else "") + cmd_line + "\n"
     try:
-        p = subprocess.run(["crontab", "-"], input=new_crontab, text=True)
+        p = subprocess.run(["crontab", "-"], input=new_crontab, text=True, timeout=10)
     except Exception as e:
         log(f"[!] Could not write crontab: {e}")
         return False

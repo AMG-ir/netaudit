@@ -180,8 +180,206 @@ IDS_AGENT = None          # ids_agent.IDSAgent, created in main() after ensure_s
 IDS_LOCK = threading.Lock()
 
 
+# ---------------------------------------------------------------------------
+# UI localization (dashboard is bilingual: Persian default, English toggle).
+#
+# Every user-facing string the dashboard shows goes through this catalog so a
+# Persian reader never sees an English message and an English reader never sees
+# a Persian one. Technical identifiers (CSRF, OSV, reportlab, Scapy/Npcap,
+# JSON/CSV/SARIF/PDF, alert/block/monitor, Host, IP, CIDR, Baseline, Snapshot,
+# Rule, Detect, Block, UDP, UPnP, OS, MAC, ...) stay English in BOTH languages -
+# they are proper nouns / CLI values, not translatable prose.
+#
+# The English strings are kept byte-for-byte identical to the previous hard-coded
+# literals so the existing regression tests (which assert on substrings like
+# "Unknown scan option", "disabled", "outside") keep passing.
+# ---------------------------------------------------------------------------
+API_TEXT = {
+    "en": {
+        # auth / sessions
+        "auth_required": "Authentication required",
+        "password_change_required": "Password change required before continuing",
+        "csrf_required": "CSRF token required",
+        "admin_required": "Administrator role required",
+        "internal_error": "Internal error processing the request",
+        "login_rate_limited": "Too many login attempts",
+        "login_invalid": "Invalid password",
+        "login_invalid_request": "Invalid request",
+        "password_current_incorrect": "Current password is incorrect",
+        "password_new_short": "New password must be at least 8 characters long",
+        # request body
+        "body_content_length": "Invalid Content-Length",
+        "body_too_large": "Request body is too large",
+        # scan validation
+        "scan_not_object": "Scan options must be a JSON object",
+        "scan_unknown_options": "Unknown scan option(s): {keys}",
+        "scan_min_severity": "Invalid min_severity",
+        "scan_targets": "Targets must be a non-empty string up to 4096 characters",
+        "scan_profile": "Invalid scan profile",
+        "scan_discovery": "Invalid discovery mode",
+        "scan_invalid_value": "Invalid value for {key}",
+        "scan_range": "{key} must be between {low} and {high}",
+        "scan_too_long": "{key} is too long or invalid",
+        "scan_ports_error": "{key}: {exc}",
+        "scan_bool": "{key} must be boolean",
+        "targets_required": "Enter at least one IP, hostname or CIDR",
+        "too_many_targets": "Target count ({count}) exceeds the limit of {max}",
+        # integrity / baseline
+        "baseline_invalid": "baseline must be a plain file name ending in .json (letters, digits, '.', '_' and '-' only, no folders). It is stored in the dashboard data directory.",
+        "paths_list_limit": "paths must be a list of at most 10 entries",
+        "integrity_roots_disabled": "File-integrity paths are disabled. Start the dashboard with --integrity-root DIR (repeatable) to allow specific directories.",
+        "path_format": "each path must be a non-empty string of at most 512 characters",
+        "path_absolute": "path must be absolute: {path}",
+        "path_outside_roots": "path is outside the allowed integrity roots: {path}",
+        "snapshot_not_object": "request body must be a JSON object",
+        # ids
+        "rule_id_required": "rule_id is required",
+        "ids_interface_type": "interface must be a string or omitted",
+        "ids_count_int": "count must be an integer",
+        "ids_count_range": "count must be between 0 and 100000",
+        "ids_not_initialised": "IDS agent not initialised",
+        "ids_capture_unavailable": "Packet capture needs Scapy + Npcap/libpcap and raw-socket privileges; not available here",
+        # cve
+        "ecosystem_unsupported": "unsupported ecosystem: {list}",
+        "cve_db_locked": "the advisory cache location cannot be set through the API",
+        "cve_unreachable": "Could not reach the advisory service (OSV). Check this server's internet connection and try again.",
+        # export / history / routing
+        "export_not_ready": "No report is ready yet",
+        "history_not_found": "Historical report not found",
+        "export_pdf_missing": "PDF export requires reportlab to be installed",
+        "export_format_unsupported": "Output format not supported",
+        "not_found": "Path not found",
+        "cancel_no_active": "No active scan to cancel",
+        # scan status (localized at read time so the banner follows the toggle)
+        "status_queued": "Queued for scanning",
+        "status_started": "Scan started from the queue",
+        "status_starting": "Scan is preparing",
+        "status_discovery": "Discovering {count} targets",
+        "status_scanning": "Scanning {ip} ({index}/{total})",
+        "status_complete": "Scan finished successfully",
+        "status_error": "Scan stopped with an error",
+        "status_cancel_requested": "Scan cancellation requested",
+        "scan_cancelled_before_run": "Scan cancelled before it ran",
+        "scan_cancelled": "Scan cancelled",
+        # operational log lines
+        "log_webhook_failed": "Webhook alert failed",
+        "log_telegram_failed": "Telegram alert failed",
+    },
+    "fa": {
+        "auth_required": "نیاز به احراز هویت است",
+        "password_change_required": "قبل از ادامه باید رمز را تغییر دهید",
+        "csrf_required": "توکن CSRF لازم است",
+        "admin_required": "نقش مدیر (Administrator) لازم است",
+        "internal_error": "خطای داخلی در پردازش درخواست",
+        "login_rate_limited": "تعداد تلاش برای ورود بیش از حد است",
+        "login_invalid": "رمز عبور نادرست است",
+        "login_invalid_request": "درخواست نامعتبر است",
+        "password_current_incorrect": "رمز فعلی نادرست است",
+        "password_new_short": "رمز جدید باید حداقل ۸ نویسه باشد",
+        "body_content_length": "مقدار Content-Length نامعتبر است",
+        "body_too_large": "بدنهٔ درخواست بیش از حد بزرگ است",
+        "scan_not_object": "گزینه‌های اسکن باید یک شیء JSON باشد",
+        "scan_unknown_options": "گزینهٔ ناشناخته در اسکن: {keys}",
+        "scan_min_severity": "min_severity نامعتبر است",
+        "scan_targets": "Targets باید رشته‌ای غیرخالی و حداکثر ۴۰۹۶ نویسه باشد",
+        "scan_profile": "پروفایل اسکن نامعتبر است",
+        "scan_discovery": "حالت کشف (Discovery) نامعتبر است",
+        "scan_invalid_value": "مقدار {key} نامعتبر است",
+        "scan_range": "{key} باید بین {low} و {high} باشد",
+        "scan_too_long": "{key} بیش از حد بلند یا نامعتبر است",
+        "scan_ports_error": "{key}: {exc}",
+        "scan_bool": "{key} باید مقدار بولی باشد",
+        "targets_required": "حداقل یک IP، hostname یا CIDR وارد کنید",
+        "too_many_targets": "تعداد هدف‌ها ({count}) از سقف {max} بیشتر است",
+        "baseline_invalid": "baseline باید یک نام فایل ساده با پسوند .json باشد (فقط حرف، رقم، '.', '_' و '-'، بدون پوشه). این فایل در پوشهٔ دادهٔ داشبورد ذخیره می‌شود.",
+        "paths_list_limit": "paths باید فهرستی حداکثر ۱۰ تایی باشد",
+        "integrity_roots_disabled": "مسیرهای یکپارچگی فایل غیرفعال هستند. داشبورد را با --integrity-root DIR (قابل تکرار) اجرا کنید تا پوشه‌های مشخص مجاز شوند.",
+        "path_format": "هر مسیر باید رشته‌ای غیرخالی و حداکثر ۵۱۲ نویسه باشد",
+        "path_absolute": "مسیر باید مطلق باشد: {path}",
+        "path_outside_roots": "مسیر خارج از پوشه‌های مجاز یکپارچگی است: {path}",
+        "snapshot_not_object": "بدنهٔ درخواست باید یک شیء JSON باشد",
+        "rule_id_required": "rule_id لازم است",
+        "ids_interface_type": "interface باید رشته باشد یا ارسال نشود",
+        "ids_count_int": "count باید عدد صحیح باشد",
+        "ids_count_range": "count باید بین ۰ و ۱۰۰۰۰۰ باشد",
+        "ids_not_initialised": "ایجنت IDS مقداردهی نشده است",
+        "ids_capture_unavailable": "برای بسته‌گیری به Scapy + Npcap/libpcap و دسترسی raw-socket نیاز است؛ در این محیط در دسترس نیست",
+        "ecosystem_unsupported": "اکوسیستم پشتیبانی‌نشده: {list}",
+        "cve_db_locked": "محل کش advisory از طریق API قابل تنظیم نیست",
+        "cve_unreachable": "سرویس advisory (OSV) در دسترس نبود. اتصال اینترنت این سرور را بررسی کنید و دوباره تلاش کنید.",
+        "export_not_ready": "هنوز گزارشی آماده نیست",
+        "history_not_found": "گزارش تاریخی پیدا نشد",
+        "export_pdf_missing": "برای خروجی PDF باید reportlab نصب باشد",
+        "export_format_unsupported": "فرمت خروجی پشتیبانی نمی‌شود",
+        "not_found": "مسیر پیدا نشد",
+        "cancel_no_active": "اسکن فعالی برای لغو وجود ندارد",
+        "status_queued": "در صف اسکن قرار گرفت",
+        "status_started": "اسکن از صف خارج شد و شروع شد",
+        "status_starting": "اسکن در حال آماده‌سازی است",
+        "status_discovery": "در حال کشف {count} هدف",
+        "status_scanning": "در حال اسکن {ip} ({index}/{total})",
+        "status_complete": "اسکن با موفقیت تمام شد",
+        "status_error": "اسکن با خطا متوقف شد",
+        "status_cancel_requested": "درخواست لغو اسکن ثبت شد",
+        "scan_cancelled_before_run": "اسکن قبل از اجرا لغو شد",
+        "scan_cancelled": "اسکن لغو شد",
+        "log_webhook_failed": "ارسال هشدار Webhook ناموفق بود",
+        "log_telegram_failed": "ارسال هشدار Telegram ناموفق بود",
+    },
+}
+# English is the safe server-side fallback (non-UI callers, tests); the browser
+# always sends X-Netaudit-Lang, and its own initial language is Persian.
+
+
+class I18nError(ValueError):
+    """A deliberate, user-facing validation error.
+
+    Subclasses ValueError so every existing ``except ValueError`` /
+    ``assertRaisesRegex(ValueError, ...)`` keeps working, and ``str(exc)`` is the
+    English text (backward compatible). The ``key``/``params`` let the request
+    layer return the message in the viewer's language."""
+
+    def __init__(self, _key, **params):
+        self.key = _key
+        self.params = params
+        super().__init__(API_TEXT["en"].get(_key, _key).format(**params))
+
+
+def request_lang(handler):
+    """Resolve the UI language for a request from its headers.
+
+    Defaults to English when the handler carries no headers (unit tests that call
+    ``client_error`` with a bare stub, or non-UI callers). The browser always sends
+    ``X-Netaudit-Lang`` so real users get their selected language."""
+    headers = getattr(handler, "headers", None)
+    raw = ""
+    if headers is not None:
+        try:
+            raw = headers.get("X-Netaudit-Lang") or headers.get("Accept-Language") or ""
+        except Exception:
+            raw = ""
+    token = raw.split(",")[0].strip().lower()
+    if token.startswith("en"):
+        return "en"
+    if token.startswith("fa"):
+        return "fa"
+    return "en"
+
+
+def localize(key, lang, **params):
+    table = API_TEXT.get(lang) or API_TEXT["en"]
+    template = table.get(key) or API_TEXT["en"].get(key) or key
+    try:
+        return template.format(**params)
+    except (KeyError, IndexError):
+        return template
+
+
 class ScanCancelled(Exception):
-    pass
+    def __init__(self, key="scan_cancelled", **params):
+        self.key = key
+        self.params = params
+        super().__init__(API_TEXT["en"].get(key, key).format(**params))
 
 
 def password_digest(password, salt):
@@ -277,9 +475,9 @@ def session_role(token):
 
 def change_web_password(current, new_password):
     if not verify_web_password(current):
-        raise ValueError("Current password is incorrect")
+        raise I18nError("password_current_incorrect")
     if len(new_password) < 8:
-        raise ValueError("New password must be at least 8 characters long")
+        raise I18nError("password_new_short")
     write_auth_record(new_password, must_change=False)
     # Changing the password must not leave any previously issued session alive -
     # otherwise a stolen session survives the very action taken to lock out an
@@ -459,12 +657,30 @@ def profile_defaults(profile):
 
 def update_state(**values):
     job_id = values.get("job_id")
+    # Accept a localization key for the status banner / activity log so the text
+    # is rendered in the VIEWER's language at read time (in /api/status), not
+    # baked in at the language of whoever triggered the action.
+    message_key = values.pop("message_key", None)
+    message_params = values.pop("message_params", None) or {}
+    if message_key is not None:
+        values["message_key"] = message_key
+        values["message_params"] = message_params
+        values["message"] = localize(message_key, "en", **message_params)  # stable fallback
     with STATE_LOCK:
-        message = values.get("message")
-        if message and message != STATE.get("message"):
+        if message_key is not None:
+            new_entry = {"key": message_key, "params": message_params}
+            last = STATE.get("log") or []
+            prev = last[-1] if last else None
+            if prev != new_entry:
+                log_entries = list(last)
+                log_entries.append(new_entry)
+                STATE["log"] = log_entries[-80:]
+                values["log"] = STATE["log"]
+        elif values.get("message") and values["message"] != STATE.get("message"):
             log_entries = list(STATE.get("log", []))
-            log_entries.append(message)
+            log_entries.append({"text": values["message"]})
             STATE["log"] = log_entries[-80:]
+            values["log"] = STATE["log"]
         STATE.update(values)
     if job_id:
         with JOB_LOCK:
@@ -478,7 +694,7 @@ def update_state(**values):
 def parse_targets(raw_targets):
     targets = [item for item in re.split(r"[\s,]+", raw_targets.strip()) if item]
     if not targets:
-        raise ValueError("حداقل یک IP، hostname یا CIDR وارد کنید")
+        raise I18nError("targets_required")
     return targets
 
 
@@ -531,7 +747,7 @@ def send_monitor_alert(report, changes):
             with urllib.request.urlopen(request, timeout=5):
                 pass
         except Exception:
-            update_state(message="Webhook alert failed")
+            update_state(message_key="log_webhook_failed")
     token = os.environ.get("NETAUDIT_TELEGRAM_TOKEN", "")
     chat_id = os.environ.get("NETAUDIT_TELEGRAM_CHAT_ID", "")
     if token and chat_id:
@@ -541,7 +757,7 @@ def send_monitor_alert(report, changes):
         try:
             netaudit.send_telegram(token, chat_id, text)
         except Exception:
-            update_state(message="Telegram alert failed")
+            update_state(message_key="log_telegram_failed")
 
 
 def run_scan(options, job_id, cancel_event=None):
@@ -562,7 +778,7 @@ def run_scan(options, job_id, cancel_event=None):
     resolved_targets = [(target, netaudit.resolve_target(target)) for target in targets]
     total_count = sum(netaudit.target_host_count(resolved) for _, resolved in resolved_targets)
     if max_hosts is not None and total_count > max_hosts:
-        raise ValueError(f"تعداد هدف‌ها ({total_count}) از سقف {max_hosts} بیشتر است")
+        raise I18nError("too_many_targets", count=total_count, max=max_hosts)
     if profile.get("audit"):
         # Validated before the scan starts. The size limit was just enforced above, so
         # this only checks the structure of the target list.
@@ -576,7 +792,8 @@ def run_scan(options, job_id, cancel_event=None):
     udp_ports = []
     if profile.get("udp"):
         udp_ports = sorted({int(item.strip()) for item in profile.get("udp_ports", "").split(",") if item.strip()})
-    update_state(phase="discovery", progress=5, message=f"در حال کشف {len(all_targets)} هدف", job_id=job_id)
+    update_state(phase="discovery", progress=5, message_key="status_discovery",
+                 message_params={"count": len(all_targets)}, job_id=job_id)
     if profile.get("skip_discovery"):
         alive = all_targets
         discovery_evidence = {ip: ["forced:skip-discovery"] for ip in alive}
@@ -591,10 +808,11 @@ def run_scan(options, job_id, cancel_event=None):
     hosts = []
     for index, ip in enumerate(alive, start=1):
         if cancel_event.is_set():
-            raise ScanCancelled("اسکن توسط کاربر لغو شد")
+            raise ScanCancelled("scan_cancelled")
         progress = 10 + int((index - 1) / max(1, len(alive)) * 70)
         update_state(phase="scanning", progress=progress,
-                     message=f"در حال اسکن {ip} ({index}/{len(alive)})", job_id=job_id)
+                     message_key="status_scanning",
+                     message_params={"ip": ip, "index": index, "total": len(alive)}, job_id=job_id)
         open_ports = netaudit.scan_ports(ip, ports, timeout, threads, retries)
         udp_results = (netaudit.scan_udp_results(ip, udp_ports, timeout, threads, retries)
                        if udp_ports else {})
@@ -657,7 +875,7 @@ def run_scan(options, job_id, cancel_event=None):
     filter_report(report, profile.get("min_severity", "INFO"))
     enrich_risk(report)
     report["changes"] = changes
-    update_state(phase="complete", progress=100, message="اسکن با موفقیت تمام شد", job_id=job_id)
+    update_state(phase="complete", progress=100, message_key="status_complete", job_id=job_id)
     return report
 
 
@@ -681,7 +899,7 @@ def job_worker():
         # the global default. Per-job cancel uses its own event.
         CANCEL_EVENT.clear()
         update_state(status="running", job_id=job_id, phase="starting", progress=0,
-                     message="اسکن در حال آماده‌سازی است", report=None, error=None, log=[])
+                     message_key="status_starting", report=None, error=None, log=[])
         try:
             report = run_scan(options, job_id, cancel_event)
             entry = record_history(report, options)
@@ -698,15 +916,22 @@ def job_worker():
                 job = JOBS.get(job_id)
                 if job:
                     job.update({"status": "cancelled", "error": None, "completed": time.time()})
-            update_state(status="cancelled", phase="cancelled", message=str(error),
+            update_state(status="cancelled", phase="cancelled",
+                         message_key=getattr(error, "key", "scan_cancelled"),
+                         message_params=getattr(error, "params", {}),
                          error=None, report=None, job_id=job_id)
         except Exception as error:
+            error_key = getattr(error, "key", None)
+            error_params = getattr(error, "params", {}) or {}
             with JOB_LOCK:
                 job = JOBS.get(job_id)
                 if job:
-                    job.update({"status": "error", "error": str(error), "completed": time.time()})
-            update_state(status="error", phase="error", message="اسکن با خطا متوقف شد",
-                         error=str(error), report=None, job_id=job_id)
+                    job.update({"status": "error", "error": str(error),
+                                "error_key": error_key, "error_params": error_params,
+                                "completed": time.time()})
+            update_state(status="error", phase="error", message_key="status_error",
+                         error=str(error), error_key=error_key, error_params=error_params,
+                         report=None, job_id=job_id)
         finally:
             set_active_job_id(None)
             JOB_QUEUE.task_done()
@@ -731,7 +956,8 @@ def start_scan(options):
     job_id = uuid.uuid4().hex
     record = {
         "id": job_id, "status": "queued", "created": time.time(),
-        "phase": "queued", "progress": 0, "message": "در صف اسکن قرار گرفت",
+        "phase": "queued", "progress": 0, "message": "Queued for scanning",
+        "message_key": "status_queued", "message_params": {},
         "error": None, "history_id": None, "report": None,
         "options": dict(options), "cancel_event": threading.Event(),
     }
@@ -744,7 +970,8 @@ def start_scan(options):
     with STATE_LOCK:
         if STATE["status"] not in ("running",):
             STATE.update({"status": "queued", "job_id": job_id, "phase": "queued",
-                          "progress": 0, "message": "در صف اسکن قرار گرفت",
+                          "progress": 0, "message": "Queued for scanning",
+                          "message_key": "status_queued", "message_params": {},
                           "report": None, "error": None, "log": [],
                           "queue_position": queue_position})
     return job_id
@@ -769,9 +996,7 @@ def resolve_baseline_path(name):
     """Map a requested baseline *file name* to a path inside WEB_DATA_DIR."""
     name = DEFAULT_AGENT_BASELINE if name in (None, "") else name
     if not isinstance(name, str) or not BASELINE_NAME_RE.fullmatch(name):
-        raise ValueError(
-            "baseline must be a plain file name ending in .json (letters, digits, '.', '_' "
-            "and '-' only, no folders). It is stored in the dashboard data directory.")
+        raise I18nError("baseline_invalid")
     WEB_DATA_DIR.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(WEB_DATA_DIR, 0o700)
@@ -785,23 +1010,21 @@ def resolve_integrity_paths(paths):
     if paths is None:
         paths = []
     if not isinstance(paths, list) or len(paths) > 10:
-        raise ValueError("paths must be a list of at most 10 entries")
+        raise I18nError("paths_list_limit")
     if not paths:
         return []
     roots = [Path(root).resolve() for root in INTEGRITY_ROOTS]
     if not roots:
-        raise ValueError(
-            "File-integrity paths are disabled. Start the dashboard with "
-            "--integrity-root DIR (repeatable) to allow specific directories.")
+        raise I18nError("integrity_roots_disabled")
     resolved = []
     for item in paths:
         if not isinstance(item, str) or not item or len(item) > 512 or "\x00" in item:
-            raise ValueError("each path must be a non-empty string of at most 512 characters")
+            raise I18nError("path_format")
         if not os.path.isabs(item):
-            raise ValueError(f"path must be absolute: {item}")
+            raise I18nError("path_absolute", path=item)
         target = Path(item).resolve()  # resolves symlinks and '..' before the check
         if not any(_is_within(target, root) for root in roots):
-            raise ValueError(f"path is outside the allowed integrity roots: {item}")
+            raise I18nError("path_outside_roots", path=item)
         resolved.append(str(target))
     return resolved
 
@@ -869,19 +1092,19 @@ def session_cookie(value, max_age):
 
 def validate_scan_options(options):
     if not isinstance(options, dict):
-        raise ValueError("Scan options must be a JSON object")
+        raise I18nError("scan_not_object")
     unknown = sorted(str(key) for key in options if key not in SCAN_OPTION_KEYS)
     if unknown:
-        raise ValueError("Unknown scan option(s): " + ", ".join(unknown[:5]))
+        raise I18nError("scan_unknown_options", keys=", ".join(unknown[:5]))
     if options.get("min_severity", "INFO") not in SEVERITIES:
-        raise ValueError("Invalid min_severity")
+        raise I18nError("scan_min_severity")
     targets = options.get("targets", "")
     if not isinstance(targets, str) or not targets.strip() or len(targets) > 4096:
-        raise ValueError("Targets must be a non-empty string up to 4096 characters")
+        raise I18nError("scan_targets")
     if options.get("profile", "standard") not in ("quick", "standard", "deep"):
-        raise ValueError("Invalid scan profile")
+        raise I18nError("scan_profile")
     if options.get("discovery", "hybrid") not in ("tcp", "hybrid", "thorough"):
-        raise ValueError("Invalid discovery mode")
+        raise I18nError("scan_discovery")
     for key, low, high in (("timeout", 0.05, 30.0), ("retries", 0, 3),
                            ("threads", 1, netaudit.MAX_SCAN_THREADS),
                            ("max_hosts", 1, 100000)):
@@ -889,13 +1112,13 @@ def validate_scan_options(options):
             try:
                 value = float(options[key]) if key == "timeout" else int(options[key])
             except (TypeError, ValueError):
-                raise ValueError(f"Invalid value for {key}")
+                raise I18nError("scan_invalid_value", key=key)
             if not low <= value <= high:
-                raise ValueError(f"{key} must be between {low} and {high}")
+                raise I18nError("scan_range", key=key, low=low, high=high)
     for key, limit in (("ports", 10000), ("udp_ports", 2000), ("ignore", 4096)):
         value = options.get(key, "")
         if not isinstance(value, str) or len(value) > limit:
-            raise ValueError(f"{key} is too long or invalid")
+            raise I18nError("scan_too_long", key=key)
     # Validate ports/udp_ports through the scanner's own parser so named presets
     # ("common", "all") and ranges ("1-1024") are accepted exactly as the CLI accepts
     # them. A hand-rolled numeric-only check here previously rejected the form's default
@@ -908,11 +1131,11 @@ def validate_scan_options(options):
         try:
             netaudit.parse_ports(str(spec))
         except netaudit.PortSpecError as exc:
-            raise ValueError(f"{key}: {exc}")
+            raise I18nError("scan_ports_error", key=key, exc=str(exc))
     for key in ("udp", "check_shares", "check_upnp", "fingerprint_os", "mac_lookup",
                 "check_default_creds", "history", "skip_discovery", "audit"):
         if key in options and not isinstance(options[key], bool):
-            raise ValueError(f"{key} must be boolean")
+            raise I18nError("scan_bool", key=key)
 
 
 # Seconds a client may stay silent - while sending its request line, headers or
@@ -1059,7 +1282,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
             # temporary password in place indefinitely - without ever being
             # forced to change it.
             if auth_requires_change() and not allow_pending_change:
-                self.send_json({"error": "Password change required before continuing",
+                self.send_json({"error": localize("password_change_required", request_lang(self)),
                                 "must_change_password": True}, 403)
                 return False
             if write:
@@ -1071,38 +1294,42 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 provided = self.headers.get("X-CSRF-Token")
                 if (not expected or not provided
                         or not hmac.compare_digest(str(provided), str(expected))):
-                    self.send_json({"error": "CSRF token required"}, 403)
+                    self.send_json({"error": localize("csrf_required", request_lang(self))}, 403)
                     return False
             if role == "admin" and session_role(token) != "admin":
-                self.send_json({"error": "Administrator role required"}, 403)
+                self.send_json({"error": localize("admin_required", request_lang(self))}, 403)
                 return False
             return True
-        self.send_json({"error": "Authentication required", "authenticated": False}, 401)
+        self.send_json({"error": localize("auth_required", request_lang(self)),
+                        "authenticated": False}, 401)
         return False
 
     def read_json(self):
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
-            raise ValueError("Invalid Content-Length")
+            raise I18nError("body_content_length")
         if length < 0 or length > MAX_BODY_BYTES:
-            raise ValueError("Request body is too large")
+            raise I18nError("body_too_large")
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
     def client_error(self, error, status=400):
         """Send a client-safe error response.
 
-        Deliberate ValueError messages (input validation) are returned as written
-        so the UI can show them, with the caller's status (400 by default). Any
-        other exception is an unexpected server-side fault: it is logged in full to
+        Deliberate validation errors are localized to the viewer's language: an
+        ``I18nError`` carries a catalog key, and any other ``ValueError`` is shown
+        as written (both with the caller's status, 400 by default). Any other
+        exception is an unexpected server-side fault: it is logged in full to
         stderr and reported as 500 (not 400), so the client can tell "my request was
         bad" from "the server hit a bug" - and internal paths/tracebacks never reach
         the browser."""
-        if isinstance(error, ValueError):
+        if isinstance(error, I18nError):
+            self.send_json({"error": localize(error.key, request_lang(self), **error.params)}, status)
+        elif isinstance(error, ValueError):
             self.send_json({"error": str(error)}, status)
         else:
             traceback.print_exc()
-            self.send_json({"error": "Internal error processing the request"}, 500)
+            self.send_json({"error": localize("internal_error", request_lang(self))}, 500)
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -1136,6 +1363,23 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 status = {key: value for key, value in STATE.items() if key != "report"}
             with JOB_LOCK:
                 status["queue_size"] = sum(1 for job in JOBS.values() if job["status"] == "queued")
+            # Render UI text in the VIEWER's language (the banner/log follow the toggle
+            # live), then drop the internal key/params fields from the response.
+            lang = request_lang(self)
+            mkey = status.pop("message_key", None)
+            mparams = status.pop("message_params", None) or {}
+            if mkey:
+                status["message"] = localize(mkey, lang, **mparams)
+            ekey = status.pop("error_key", None)
+            eparams = status.pop("error_params", None) or {}
+            if ekey:
+                status["error"] = localize(ekey, lang, **eparams)
+            status["log"] = [
+                localize(entry["key"], lang, **(entry.get("params") or {}))
+                if isinstance(entry, dict) and "key" in entry
+                else (entry.get("text") if isinstance(entry, dict) else entry)
+                for entry in (status.get("log") or [])
+            ]
             self.send_json(status)
             return
         if parsed.path == "/api/jobs":
@@ -1156,7 +1400,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
             with STATE_LOCK:
                 entry = next((item for item in HISTORY if item["id"] == history_id), None)
             if not entry:
-                self.send_json({"error": "گزارش تاریخی پیدا نشد"}, 404)
+                self.send_json({"error": localize("history_not_found", request_lang(self))}, 404)
             else:
                 self.send_json({"report": entry["report"]})
             return
@@ -1201,7 +1445,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
             with STATE_LOCK:
                 report = STATE["report"]
             if not report:
-                self.send_json({"error": "هنوز گزارشی آماده نیست"}, 404)
+                self.send_json({"error": localize("export_not_ready", request_lang(self))}, 404)
                 return
             export_format = parse_qs(parsed.query).get("format", ["json"])[0]
             if export_format == "json":
@@ -1234,7 +1478,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 try:
                     if export_format == "pdf":
                         if not netaudit._ensure_reportlab(False):
-                            self.send_json({"error": "برای PDF باید reportlab نصب باشد"}, 503)
+                            self.send_json({"error": localize("export_pdf_missing", request_lang(self))}, 503)
                             return
                         netaudit.build_pdf_report(report, temporary_path)
                         content_type, filename = "application/pdf", "netaudit-report.pdf"
@@ -1245,7 +1489,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 finally:
                     Path(temporary_path).unlink(missing_ok=True)
             else:
-                self.send_json({"error": "فرمت خروجی پشتیبانی نمی‌شود"}, 400)
+                self.send_json({"error": localize("export_format_unsupported", request_lang(self))}, 400)
                 return
             self.send_response(200)
             self.send_security_headers()
@@ -1268,7 +1512,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 client_ip = self.client_address[0]
                 if not login_allowed(client_ip):
                     audit_log("login", ip=client_ip, result="rate-limited")
-                    self.send_json({"error": "Too many login attempts"}, 429,
+                    self.send_json({"error": localize("login_rate_limited", request_lang(self))}, 429,
                                    headers={"Retry-After": str(LOGIN_WINDOW)})
                     return
                 payload = self.read_json()
@@ -1276,7 +1520,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 if not verify_web_password(password):
                     record_login_attempt(client_ip)
                     audit_log("login", ip=client_ip, result="failure")
-                    self.send_json({"error": "Invalid password"}, 401)
+                    self.send_json({"error": localize("login_invalid", request_lang(self))}, 401)
                     return
                 record_login_attempt(client_ip, success=True)
                 token = uuid.uuid4().hex + uuid.uuid4().hex
@@ -1288,7 +1532,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                     "Set-Cookie": session_cookie(token, SESSION_TTL)
                 })
             except Exception:
-                self.send_json({"error": "Invalid request"}, 400)
+                self.send_json({"error": localize("login_invalid_request", request_lang(self))}, 400)
             return
         if parsed.path == "/api/change-password":
             if not self.require_auth(write=True, role="admin", allow_pending_change=True):
@@ -1323,17 +1567,19 @@ class MonitorHandler(BaseHTTPRequestHandler):
             with JOB_LOCK:
                 job = JOBS.get(target_id)
                 if not job or job["status"] not in ("queued", "running"):
-                    self.send_json({"error": "اسکن فعالی برای لغو وجود ندارد"}, 409)
+                    self.send_json({"error": localize("cancel_no_active", request_lang(self))}, 409)
                     return
                 job["cancel_event"].set()
                 if job["status"] == "queued":
                     job["status"] = "cancelled"
                     job["phase"] = "cancelled"
-                    job["message"] = "اسکن قبل از اجرا لغو شد"
+                    job["message"] = "Scan cancelled before it ran"
+                    job["message_key"] = "scan_cancelled_before_run"
+                    job["message_params"] = {}
             # Re-read under the lock rather than trusting the earlier value, which the
             # worker may have changed while the cancel was being processed.
             if target_id == get_active_job_id():
-                update_state(message="درخواست لغو اسکن ثبت شد", job_id=target_id)
+                update_state(message_key="status_cancel_requested", job_id=target_id)
             self.send_json({"ok": True, "job_id": target_id})
             return
         if parsed.path == "/api/endpoint-audit":
@@ -1357,7 +1603,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
             try:
                 rule = self.read_json()
                 if not isinstance(rule, dict) or not rule.get("rule_id"):
-                    raise ValueError("rule_id is required")
+                    raise I18nError("rule_id_required")
                 db = ids_storage.open_store(IDS_DB)
                 try:
                     ids_storage.upsert_rule(db, rule)
@@ -1382,26 +1628,25 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 body = {}
             interface = body.get("interface")
             if interface is not None and not isinstance(interface, str):
-                self.send_json({"error": "interface must be a string or omitted"}, 400)
+                self.send_json({"error": localize("ids_interface_type", request_lang(self))}, 400)
                 return
             try:
                 count = int(body.get("count", 0))
             except (TypeError, ValueError):
-                self.send_json({"error": "count must be an integer"}, 400)
+                self.send_json({"error": localize("ids_count_int", request_lang(self))}, 400)
                 return
             if not 0 <= count <= 100000:
-                self.send_json({"error": "count must be between 0 and 100000"}, 400)
+                self.send_json({"error": localize("ids_count_range", request_lang(self))}, 400)
                 return
             with IDS_LOCK:
                 if IDS_AGENT is None:
-                    self.send_json({"error": "IDS agent not initialised"}, 503)
+                    self.send_json({"error": localize("ids_not_initialised", request_lang(self))}, 503)
                     return
                 if IDS_AGENT.thread and IDS_AGENT.thread.is_alive():
                     self.send_json({"ok": True, "already_running": True})
                     return
                 if not packet_capture.scapy_available():
-                    self.send_json({"error": "Packet capture needs Scapy + Npcap/libpcap "
-                                             "and raw-socket privileges; not available here"}, 503)
+                    self.send_json({"error": localize("ids_capture_unavailable", request_lang(self))}, 503)
                     return
                 ids_apply_saved_rules()
                 IDS_AGENT.start(interface=interface, count=count)
@@ -1419,7 +1664,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
             try:
                 payload = self.read_json()
                 if not isinstance(payload, dict):
-                    raise ValueError("request body must be a JSON object")
+                    raise I18nError("snapshot_not_object")
                 baseline = resolve_baseline_path(payload.get("baseline"))
                 paths = resolve_integrity_paths(payload.get("paths", []))
                 result = agent_service.run_once(baseline, paths)
@@ -1435,9 +1680,9 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 # Allowlist the OSV ecosystems we actually support instead of passing an
                 # arbitrary client string into the update logic / outbound request.
                 if ecosystem not in CVE_ECOSYSTEMS:
-                    raise ValueError("unsupported ecosystem: " + ", ".join(sorted(CVE_ECOSYSTEMS)))
+                    raise I18nError("ecosystem_unsupported", list=", ".join(sorted(CVE_ECOSYSTEMS)))
                 if "database" in payload:
-                    raise ValueError("the advisory cache location cannot be set through the API")
+                    raise I18nError("cve_db_locked")
                 WEB_DATA_DIR.mkdir(parents=True, exist_ok=True)
                 database = str(CVE_CACHE_FILE)
                 result = cve_database.update_osv(database, package, ecosystem)
@@ -1446,13 +1691,12 @@ class MonitorHandler(BaseHTTPRequestHandler):
             except OSError:
                 # URLError / TimeoutError / ConnectionError are all OSError: this is a
                 # network problem reaching OSV, not a bug - say so instead of "Internal error".
-                self.send_json({"error": "Could not reach the advisory service (OSV). "
-                                         "Check this server's internet connection and try again."}, 502)
+                self.send_json({"error": localize("cve_unreachable", request_lang(self))}, 502)
             except Exception as error:
                 self.client_error(error)
             return
-        if self.path != "/api/scan":
-            self.send_json({"error": "مسیر پیدا نشد"}, 404)
+        if parsed.path != "/api/scan":
+            self.send_json({"error": localize("not_found", request_lang(self))}, 404)
             return
         try:
             options = self.read_json()

@@ -1,4 +1,4 @@
-﻿"""Regression tests for the 19 review fixes.
+"""Regression tests for the 19 review fixes.
 
 Each test targets a specific bug that was found in review and confirms it is now
 closed. Run with the rest of the suite via unittest.
@@ -1001,6 +1001,205 @@ class CliHelpConsistencyTests(unittest.TestCase):
         self.assertIn("WHAT IT DOES", agent)
         self.assertIn("COMPARISON", agent)
         self.assertIn("QUICK START", agent)
+
+
+class IdsRuleActionTests(unittest.TestCase):
+    """Bug: the per-rule 'action' was stored/validated but never honored."""
+
+    def _engine_with_sweep(self, action):
+        eng = ids_engine.IDSEngine(mode="enforce", threshold=3,
+                                   enforcer=ids_engine.MemoryEnforcer())
+        rules = [{"rule_id": "NET-PORT-SWEEP", "enabled": True, "action": action}]
+        eng.apply_rules(rules)
+        recs = []
+        for i in range(5):
+            recs += eng.ingest({"src_ip": "1.2.3.4", "dst_ip": "10.0.0.9", "src_port": 40000,
+                                "dst_port": 1000 + i, "protocol": "tcp",
+                                "timestamp": 1000 + i * 0.01}) or []
+        sweep = next((r for r in recs if r["rule_id"] == "NET-PORT-SWEEP"), None)
+        return eng, sweep
+
+    def test_monitor_action_never_enforces(self):
+        _, sweep = self._engine_with_sweep("monitor")
+        self.assertIsNotNone(sweep)
+        self.assertEqual(sweep["action"], "monitor")
+
+    def test_alert_action_caps_enforcement(self):
+        _, sweep = self._engine_with_sweep("alert")
+        self.assertEqual(sweep["action"], "alert-only")
+
+    def test_block_action_defers_to_mode(self):
+        eng, sweep = self._engine_with_sweep("block")
+        self.assertTrue(sweep["action"].startswith("enforced-block"))
+        self.assertIn("1.2.3.4", eng.enforcer.blocks)
+
+    def test_unconfigured_rule_keeps_mode_behavior(self):
+        # No apply_rules call at all -> prior behavior (mode drives action) preserved.
+        eng = ids_engine.IDSEngine(mode="enforce", threshold=3,
+                                   enforcer=ids_engine.MemoryEnforcer())
+        recs = []
+        for i in range(5):
+            recs += eng.ingest({"src_ip": "1.2.3.4", "dst_ip": "10.0.0.9", "src_port": 40000,
+                                "dst_port": 1000 + i, "protocol": "tcp",
+                                "timestamp": 1000 + i * 0.01}) or []
+        sweep = next((r for r in recs if r["rule_id"] == "NET-PORT-SWEEP"), None)
+        self.assertTrue(sweep["action"].startswith("enforced-block"))
+
+
+class HttpNonStandardPortTests(unittest.TestCase):
+    """Bug: HTTP banner on a non-standard port was labeled 'unknown'."""
+
+    def test_http_banner_on_odd_port_is_classified_http(self):
+        meta = netaudit.classify_service(8081, "HTTP/1.1 200 OK\r\nServer: nginx/1.20.1\r\n")
+        self.assertEqual(meta["service"], "http")
+        self.assertEqual(meta["product"], "nginx")
+
+    def test_http_10_also_detected(self):
+        self.assertEqual(netaudit.classify_service(9999, "HTTP/1.0 404 Not Found\r\n")["service"], "http")
+
+    def test_non_http_banner_still_unknown(self):
+        # A non-HTTP banner on an unknown port must not be mislabeled http.
+        meta = netaudit.classify_service(8081, "SOMEOTHERPROTOCOL hello")
+        self.assertNotEqual(meta["service"], "http")
+
+
+class ScanPathQueryTests(unittest.TestCase):
+    """Bug: /api/scan matched raw self.path, so a query string 404'd while other
+    routes used parsed.path."""
+
+    def _server(self):
+        import http.client, threading
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
+        tmp = tempfile.mkdtemp(); root = Path(tmp).resolve()
+        patches = []
+        for target, value in (("AUTH_FILE", root / "auth.json"), ("WEB_DATA_DIR", root / "web-data"),
+                              ("CVE_CACHE_FILE", root / "web-data" / "cve.json"),
+                              ("INTEGRITY_ROOTS", []), ("SECURE_COOKIES", False)):
+            p = patch.object(web_monitor, target, value); p.start(); patches.append(p)
+        os.makedirs(root / "web-data", exist_ok=True)
+        web_monitor.write_auth_record("pw-for-path-test")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), web_monitor.MonitorHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, patches, http.client
+
+    def test_scan_with_query_string_is_accepted(self):
+        server, patches, client_mod = self._server()
+        try:
+            port = server.server_address[1]
+            conn = client_mod.HTTPConnection("127.0.0.1", port, timeout=20)
+            conn.request("POST", "/api/login", json.dumps({"password": "pw-for-path-test"}),
+                         {"Content-Type": "application/json"})
+            resp = conn.getresponse(); hdr = dict(resp.getheaders()); body = resp.read().decode()
+            conn.close()
+            cookie = hdr["Set-Cookie"].split(";")[0]; csrf = json.loads(body)["csrf_token"]
+            payload = {"targets": "127.0.0.1", "profile": "quick", "ports": "4444", "timeout": 0.5,
+                       "retries": 0, "min_severity": "INFO", "udp": False, "check_shares": False,
+                       "check_upnp": False, "fingerprint_os": False, "mac_lookup": False,
+                       "check_default_creds": False, "history": False, "skip_discovery": True,
+                       "audit": False, "threads": 200, "max_hosts": 4096, "udp_ports": "53"}
+            conn = client_mod.HTTPConnection("127.0.0.1", port, timeout=20)
+            conn.request("POST", "/api/scan?cachebust=1", json.dumps(payload),
+                         {"Content-Type": "application/json", "Cookie": cookie, "X-CSRF-Token": csrf})
+            resp = conn.getresponse(); status = resp.status; resp.read(); conn.close()
+            self.assertEqual(status, 202)  # would be 404 before the parsed.path fix
+        finally:
+            server.shutdown(); server.server_close()
+            for p in patches:
+                p.stop()
+
+
+class I18nUnitTests(unittest.TestCase):
+    """Dashboard is bilingual: same endpoint returns the viewer's language, with a
+    safe English fallback when no header is present (keeps old tests green)."""
+
+    def test_request_lang_defaults_to_english(self):
+        class Bare: pass
+        self.assertEqual(web_monitor.request_lang(Bare()), "en")
+
+    def test_request_lang_reads_header(self):
+        class WithHeader:
+            def __init__(self, value): self.headers = {"X-Netaudit-Lang": value}
+        self.assertEqual(web_monitor.request_lang(WithHeader("fa")), "fa")
+        self.assertEqual(web_monitor.request_lang(WithHeader("en")), "en")
+
+    def test_localize_returns_each_language(self):
+        self.assertEqual(web_monitor.localize("login_invalid", "en"), "Invalid password")
+        self.assertEqual(web_monitor.localize("login_invalid", "fa"), "رمز عبور نادرست است")
+
+    def test_localize_formats_params(self):
+        out = web_monitor.localize("too_many_targets", "fa", count=5000, max=4096)
+        self.assertIn("5000", out); self.assertIn("4096", out)
+
+    def test_i18n_error_is_value_error_with_english_str(self):
+        # Subclasses ValueError (catch sites stay compatible) and str() is English.
+        err = web_monitor.I18nError("scan_unknown_options", keys="history_file")
+        self.assertIsInstance(err, ValueError)
+        self.assertIn("Unknown scan option", str(err))
+        self.assertEqual(err.key, "scan_unknown_options")
+
+    def test_client_error_localizes_by_header(self):
+        class Stub:
+            def __init__(self, lang): self.headers = {"X-Netaudit-Lang": lang}; self.sent = None
+            def send_json(self, payload, status=200, headers=None): self.sent = (status, payload)
+        fa = Stub("fa")
+        web_monitor.MonitorHandler.client_error(fa, web_monitor.I18nError("scan_profile"))
+        self.assertEqual(fa.sent[1]["error"], "پروفایل اسکن نامعتبر است")
+        en = Stub("en")
+        web_monitor.MonitorHandler.client_error(en, web_monitor.I18nError("scan_profile"))
+        self.assertEqual(en.sent[1]["error"], "Invalid scan profile")
+
+
+class BilingualDashboardTests(unittest.TestCase):
+    """End-to-end: the same request returns Persian vs English based on the header."""
+
+    def _server(self):
+        import http.client, threading
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
+        tmp = tempfile.mkdtemp(); root = Path(tmp).resolve()
+        patches = []
+        for target, value in (("AUTH_FILE", root / "auth.json"), ("WEB_DATA_DIR", root / "web-data"),
+                              ("CVE_CACHE_FILE", root / "web-data" / "cve.json"),
+                              ("INTEGRITY_ROOTS", []), ("SECURE_COOKIES", False)):
+            p = patch.object(web_monitor, target, value); p.start(); patches.append(p)
+        os.makedirs(root / "web-data", exist_ok=True)
+        web_monitor.write_auth_record("pw-for-i18n-test")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), web_monitor.MonitorHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, patches, http.client
+
+    def _login(self, client_mod, port):
+        conn = client_mod.HTTPConnection("127.0.0.1", port, timeout=20)
+        conn.request("POST", "/api/login", json.dumps({"password": "pw-for-i18n-test"}),
+                     {"Content-Type": "application/json"})
+        resp = conn.getresponse(); hdr = dict(resp.getheaders()); body = resp.read().decode()
+        conn.close()
+        return hdr["Set-Cookie"].split(";")[0], json.loads(body)["csrf_token"]
+
+    def _bad_scan(self, client_mod, port, cookie, csrf, lang):
+        conn = client_mod.HTTPConnection("127.0.0.1", port, timeout=20)
+        conn.request("POST", "/api/scan", json.dumps({"targets": "127.0.0.1", "bogus_option": 1}),
+                     {"Content-Type": "application/json", "Cookie": cookie,
+                      "X-CSRF-Token": csrf, "X-Netaudit-Lang": lang})
+        resp = conn.getresponse(); body = json.loads(resp.read().decode()); conn.close()
+        return resp.status, body
+
+    def test_same_error_is_localized_per_request(self):
+        server, patches, client_mod = self._server()
+        try:
+            port = server.server_address[1]
+            cookie, csrf = self._login(client_mod, port)
+            status_fa, body_fa = self._bad_scan(client_mod, port, cookie, csrf, "fa")
+            status_en, body_en = self._bad_scan(client_mod, port, cookie, csrf, "en")
+            self.assertEqual(status_fa, 400); self.assertEqual(status_en, 400)
+            self.assertIn("ناشناخته", body_fa["error"])      # Persian wording
+            self.assertIn("Unknown scan option", body_en["error"])  # English wording
+            self.assertNotIn("Unknown", body_fa["error"])    # no English leak in fa
+        finally:
+            server.shutdown(); server.server_close()
+            for p in patches:
+                p.stop()
 
 
 if __name__ == "__main__":

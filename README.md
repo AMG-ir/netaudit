@@ -56,6 +56,29 @@ enable --now netaudit-agent` (use `sudo systemctl edit netaudit-agent` to add
 `--path` options). Set `DEB_MAINTAINER='Your Name <you@example.org>'` when
 building if you publish the package. The build only needs `dpkg-deb`.
 
+### Fedora / RHEL / CentOS / Rocky / AlmaLinux: install the `.rpm`
+
+```bash
+packaging/build-rpm.sh                       # builds dist/netaudit_<version>-1.noarch.rpm
+sudo dnf install ./dist/netaudit-*.noarch.rpm  # dnf pulls in python3 and the recommended tools
+```
+
+Same layout as the `.deb`: `netaudit`, `netaudit-web` and `netaudit-agent`
+land in `/usr/bin`, man pages are installed (`man netaudit`), and
+`sudo dnf remove netaudit` stops and disables the optional agent unit and cleans
+up the package's files. The RPM reuses the very same wrappers, man pages and
+systemd unit as the `.deb` (single source of truth under `packaging/debian/`).
+
+The build needs `rpmbuild` (`sudo dnf install rpm-build systemd-rpm-macros`) and
+must run on a Fedora/RHEL-family system. RPM package names differ from Debian's,
+and the spec already uses them: `iproute` (Debian `iproute2`), `iputils`
+(`iputils-ping`), `samba-client` (`smbclient`) and `nfs-utils` (`nfs-common`,
+for `showmount`). Unlike Debian, RPM has no separate *purge* step: `dnf remove`
+leaves root's state in `/var/lib/netaudit` in place; delete it yourself with
+`sudo rm -rf /var/lib/netaudit` only if you really want to. To upgrade, install
+a newer `.rpm` the same way. The optional agent service is installed but **not**
+enabled: `sudo systemctl enable --now netaudit-agent`.
+
 ### Updating an existing install
 
 ```bash
@@ -402,7 +425,7 @@ pyproject.toml   packaging metadata (console_scripts entry point: netaudit -> ne
 install.sh       sudo installer AND updater: isolated venv under /opt/netaudit + /usr/local/bin symlink
 update.sh        convenience wrapper: git pull + sudo ./install.sh in one command
 uninstall.sh     removes what install.sh set up
-packaging/       build-deb.sh + debian/ files for building the .deb package
+packaging/       build-deb.sh + build-rpm.sh + debian/ and rpm/ files for building the .deb and .rpm packages
 README.md        this file
 ```
 

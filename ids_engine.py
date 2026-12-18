@@ -97,6 +97,11 @@ class IDSEngine:
         # via apply_rules() so saved rules actually influence detection instead of
         # being write-only.
         self.disabled_rules = set()
+        # Per-rule action the operator chose (rule_id -> "alert"|"block"|"monitor").
+        # Loaded via apply_rules() so the stored action is honored: "monitor" and
+        # "alert" cap enforcement (never block), while "block"/unconfigured defers to
+        # the global mode. Rebuilt from scratch each apply_rules() call.
+        self.rule_actions = {}
         # Hard caps so a long-running agent cannot grow these unbounded:
         # `sources` (one deque per distinct src) and `last_alert` (one entry per
         # dedupe key) previously had no ceiling at all.
@@ -232,12 +237,17 @@ class IDSEngine:
         unrelated rules cannot silently change overall sensitivity."""
         with self.lock:
             disabled = set()
+            rule_actions = {}
             allowlist = set(self.base_allowlist)
             threshold = self.base_threshold
             for rule in rules or []:
                 rule_id = rule.get("rule_id")
                 if rule_id and not rule.get("enabled", True):
                     disabled.add(rule_id)
+                if rule_id:
+                    action = str(rule.get("action", "")).strip().lower()
+                    if action in ("alert", "block", "monitor"):
+                        rule_actions[rule_id] = action
                 for address in rule.get("allowlist", []) or []:
                     allowlist.add(str(address))
                 if rule_id in ("NET-PORT-SWEEP", "NET-CONNECTION-BURST") and rule.get("threshold"):
@@ -246,6 +256,7 @@ class IDSEngine:
                     except (TypeError, ValueError):
                         pass
             self.disabled_rules = disabled
+            self.rule_actions = rule_actions
             self.allowlist = allowlist
             self.threshold = threshold
 
@@ -267,6 +278,15 @@ class IDSEngine:
         return round(min(100, base * confidence + repetition), 1)
 
     def _action(self, src, record):
+        # Per-rule action chosen by the operator. "monitor" and "alert" cap the
+        # response so a rule the operator marked informational can never mutate the
+        # firewall, even when the engine runs in an enforcement mode. "block" (or no
+        # configured action) defers to the global mode below, preserving prior behavior.
+        rule_action = self.rule_actions.get(record.get("rule_id"))
+        if rule_action == "monitor":
+            return "monitor"
+        if rule_action == "alert" and self.mode in ("temporary-block", "enforce"):
+            return "alert-only"
         if self.mode == "detect":
             return "alert-only"
         if self.mode == "recommend":

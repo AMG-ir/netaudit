@@ -340,6 +340,92 @@ class DebPackageTests(unittest.TestCase):
         self.assertNotIn("systemctl start", scripts)
 
 
+class RpmSpecStructureTests(unittest.TestCase):
+    """The RPM packaging must exist and mirror the .deb, using Fedora names.
+    These run everywhere (no rpmbuild needed) so regressions are caught on any host."""
+    SPEC = REPO / "packaging" / "rpm" / "netaudit.spec"
+    SCRIPT = REPO / "packaging" / "build-rpm.sh"
+
+    def test_spec_and_build_script_exist(self):
+        self.assertTrue(self.SPEC.is_file())
+        self.assertTrue(self.SCRIPT.is_file())
+
+    def test_spec_key_metadata(self):
+        spec = self.SPEC.read_text(encoding="utf-8")
+        self.assertIn("BuildArch:", spec)
+        self.assertIn("noarch", spec)
+        self.assertIn("License:        MIT", spec)
+        self.assertIn("python3 >= 3.9", spec)
+        self.assertIn("%{_unitdir}/netaudit-agent.service", spec)
+
+    def test_spec_uses_fedora_package_names_not_debian(self):
+        dep_lines = [ln for ln in self.SPEC.read_text(encoding="utf-8").splitlines()
+                     if ln.split(":", 1)[0].strip() in ("Requires", "Recommends", "Suggests")]
+        deps = "\n".join(dep_lines)
+        self.assertTrue(dep_lines, "no dependency lines found")
+        for fedora in ("iproute", "iputils", "samba-client", "nfs-utils"):
+            self.assertIn(fedora, deps)
+        # the Debian-only spellings must not appear in the actual dependency lines
+        for debian in ("iproute2", "iputils-ping", "smbclient", "nfs-common"):
+            self.assertNotIn(debian, deps)
+
+    def test_agent_unit_is_not_auto_enabled(self):
+        spec = self.SPEC.read_text(encoding="utf-8")
+        self.assertNotIn("systemctl enable", spec)
+
+    def test_build_script_reuses_debian_assets(self):
+        script = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("packaging/debian", script)
+        self.assertIn("rpmbuild", script)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash needed")
+    def test_build_script_has_valid_syntax(self):
+        result = subprocess.run(["bash", "-n", str(self.SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+@unittest.skipUnless(shutil.which("rpmbuild") and shutil.which("rpm"),
+                     "rpmbuild + rpm needed to build the package")
+class RpmPackageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.out = tempfile.mkdtemp()
+        env = dict(os.environ, DIST_DIR=cls.out, VERSION="9.9.9", RELEASE="1",
+                   SOURCE_DATE_EPOCH="1700000000")
+        subprocess.run(["bash", str(REPO / "packaging" / "build-rpm.sh")], check=True,
+                       capture_output=True, text=True, env=env)
+        matches = [p for p in os.listdir(cls.out) if p.endswith(".noarch.rpm")]
+        assert matches, "build-rpm.sh produced no .rpm"
+        cls.rpm = os.path.join(cls.out, matches[0])
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.out, True)
+
+    def _query(self, *args):
+        return subprocess.run(["rpm", "-qp", *args, self.rpm], check=True,
+                              capture_output=True, text=True).stdout
+
+    def test_metadata(self):
+        out = self._query("--qf", "%{NAME}|%{VERSION}|%{ARCH}|%{LICENSE}\n").strip()
+        self.assertEqual(out, "netaudit|9.9.9|noarch|MIT")
+
+    def test_contains_commands_modules_man_and_unit(self):
+        listing = self._query("-ql")
+        for path in ("/usr/bin/netaudit", "/usr/bin/netaudit-web", "/usr/bin/netaudit-agent",
+                     "/usr/lib/netaudit/netaudit.py", "/usr/lib/netaudit/web_monitor.py",
+                     "/usr/lib/netaudit/web/index.html",
+                     "/usr/lib/systemd/system/netaudit-agent.service"):
+            self.assertIn(path, listing)
+        self.assertIn("/usr/share/man/man1/netaudit.1", listing)
+        self.assertNotIn("tests/", listing)
+        self.assertNotIn("__pycache__", listing)
+
+    def test_requires_python3(self):
+        reqs = self._query("--requires")
+        self.assertTrue(any(r.startswith("python3") for r in reqs.splitlines()), reqs)
+
+
 class ShellScriptTests(unittest.TestCase):
     SCRIPTS = ("install.sh", "update.sh", "uninstall.sh", "deploy/install_systemd_agent.sh",
                "packaging/build-deb.sh", "packaging/debian/postinst", "packaging/debian/prerm",

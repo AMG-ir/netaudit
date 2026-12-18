@@ -206,38 +206,107 @@
 <script nonce="__CSP_NONCE__">
 let timer = null;
 let currentReport = null;
-let language = localStorage.getItem('netaudit-language') || 'en';
+let language = localStorage.getItem('netaudit-language') || 'fa';
 let csrfToken = '';
 const $ = id => document.getElementById(id);
 async function apiFetch(url, options) {
   options = options || {};
+  options.headers = {...(options.headers || {}), 'X-Netaudit-Lang': language};
   if ((options.method || 'GET').toUpperCase() !== 'GET' && csrfToken) {
-    options.headers = {...(options.headers || {}), 'X-CSRF-Token': csrfToken};
+    options.headers['X-CSRF-Token'] = csrfToken;
   }
   const response = await fetch(url, options);
-  if (response.status === 401) { showLogin(); throw new Error('Authentication required'); }
+  if (response.status === 401) { showLogin(); throw new Error(t('authRequired')); }
   return response;
 }
 function showLogin() { $('authScreen').style.display='grid'; document.querySelector('main').style.display='none'; }
 function showDashboard() { $('authScreen').style.display='none'; document.querySelector('main').style.display='block'; }
 async function login(event) {
   event.preventDefault(); $('authError').textContent='';
-  const response = await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('password').value})});
+  const response = await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-Netaudit-Lang':language},body:JSON.stringify({password:$('password').value})});
   const data = await response.json();
-  if (!response.ok) { $('authError').textContent=language === 'en' ? 'Invalid password' : 'رمز عبور نادرست است'; return; }
+  if (!response.ok) { $('authError').textContent = data.error || t('invalidPassword'); return; }
   csrfToken = data.csrf_token || ''; $('password').value=''; showDashboard(); applyLanguage(language); if (data.must_change_password) $('passwordPanel').hidden=false; refresh(); loadHistory();
 }
+// Full UI dictionary. Technical identifiers (Host, IP, CIDR, Endpoint, Listener,
+// Process, Service, Persistence, IDS/IPS, CVE, OSV, Rule, Detect, Block, UDP,
+// UPnP, OS, MAC, JSON/CSV/SARIF/PDF, Baseline, Snapshot, Timeout, reportlab,
+// CSRF, Scapy/Npcap) stay English in BOTH languages on purpose.
 const translations = {
-  fa: { settings:'تنظیمات اسکن', hosts:'Hostها و سرویس‌ها', findings:'یافته‌های امنیتی', activity:'فعالیت زنده', history:'تاریخچهٔ اسکن', start:'شروع اسکن', cancel:'لغو اسکن', ready:'آماده', queued:'در صف', readyMessage:'آمادهٔ شروع اسکن', allSeverities:'همهٔ شدت‌ها', noReport:'هنوز گزارشی وجود ندارد.', noFindings:'یافته‌ای برای نمایش نیست.', noHistory:'تاریخچه‌ای وجود ندارد.', search:'جست‌وجو در عنوان، Host یا evidence', hostCount:'Hostهای روشن', portCount:'پورت‌های باز', findingCount:'یافته‌ها', highCount:'شدت بالا', riskScore:'امتیاز ریسک', queue:'صف اسکن', noHosts:'Host روشن پیدا نشد.', noFilteredFindings:'یافته‌ای با این فیلتر وجود ندارد.', vendor:'Vendor', os:'OS', services:'سرویس‌ها', fix:'Fix', confidence:'Confidence', evidence:'Evidence', complete:'کامل شد', running:'در حال اسکن', error:'خطا', cancelled:'لغو شد', historical:'گزارش تاریخی', historicalMessage:'نمایش گزارش ذخیره‌شده', networkTab:'اسکن شبکه', endpointTab:'Endpoint Audit', advancedTab:'Advanced Audit', reportsTab:'گزارش‌ها', endpointRun:'اجرای Endpoint Audit', advancedRun:'اجرای Advanced Audit'},
-  en: { settings:'Scan settings', hosts:'Hosts and services', findings:'Security findings', activity:'Live activity', history:'Scan history', start:'Start scan', cancel:'Cancel scan', ready:'Ready', queued:'Queued', readyMessage:'Ready to start a scan', allSeverities:'All severities', noReport:'No report yet.', noFindings:'No findings to display.', noHistory:'No scan history.', search:'Search title, host, or evidence', hostCount:'Hosts up', portCount:'Open ports', findingCount:'Findings', highCount:'High severity', riskScore:'Risk score', queue:'Scan queue', noHosts:'No live hosts found.', noFilteredFindings:'No findings match this filter.', vendor:'Vendor', os:'OS', services:'Services', fix:'Fix', confidence:'Confidence', evidence:'Evidence', complete:'Complete', running:'Scanning', error:'Error', cancelled:'Cancelled', historical:'Historical report', historicalMessage:'Showing a saved report', networkTab:'Network Scan', endpointTab:'Endpoint Audit', advancedTab:'Advanced Audit', reportsTab:'Reports', endpointRun:'Run Endpoint Audit', advancedRun:'Run Advanced Audit'}
+  fa: {
+    brand:'NetAudit Monitor', authSubtitle:'ورود به داشبورد پایش شبکه', passwordPh:'رمز عبور', signIn:'ورود',
+    invalidPassword:'رمز عبور نادرست است', authRequired:'نیاز به احراز هویت است',
+    brandSubtitle:'داشبورد محلی اسکن و تحلیل امنیت شبکه', scopeSubtitle:'پیش‌فرض: فقط روی همین کامپیوتر',
+    passwordTitle:'رمز اولیه را تغییر دهید', passwordHint:'رمز اولیه باید قبل از استفادهٔ عادی تغییر کند.',
+    currentPasswordPh:'رمز فعلی', newPasswordPh:'رمز جدید (حداقل ۸ نویسه)', changePasswordBtn:'تغییر رمز',
+    networkTab:'اسکن شبکه', endpointTab:'بازرسی Endpoint', advancedTab:'بازرسی پیشرفته', reportsTab:'گزارش‌ها',
+    idsTab:'IDS / IPS', agentTab:'Agent / CVE',
+    settings:'تنظیمات اسکن', targets:'هدف‌ها', targetsPh:'IP، hostname یا CIDR', profile:'پروفایل',
+    profileQuick:'سریع', profileStandard:'استاندارد', profileDeep:'عمیق', ports:'پورت‌ها',
+    severity:'حداقل شدت', timeout:'مهلت', retries:'تلاش مجدد', maxHosts:'سقف Host',
+    checkUdp:'UDP', checkShares:'کشف Shareها', checkUpnp:'UPnP', checkOs:'اثر انگشت OS', checkMac:'جست‌وجوی MAC',
+    checkCreds:'رمزهای پیش‌فرض', checkHistory:'تاریخچه', checkSkip:'رد کردن کشف', checkAudit:'بازرسی White-hat',
+    start:'شروع اسکن', cancel:'لغو اسکن', ready:'آماده', queued:'در صف', readyMessage:'آمادهٔ شروع اسکن',
+    endpointTitle:'بازرسی Endpoint', endpointDescription:'بررسی فقط‌خواندنی Listener، Process، Service و Persistence روی همین سیستم',
+    endpointRun:'اجرای بازرسی Endpoint', collecting:'در حال جمع‌آوری شواهد فقط‌خواندنی…', noReportRun:'هنوز گزارشی اجرا نشده است.',
+    advancedTitle:'بازرسی پیشرفته', advancedDescription:'Hash فایل‌ها و تحلیل Agent محلی؛ مسیرها را خط‌به‌خط وارد کنید.',
+    integrityPaths:'مسیرهای File Integrity', advancedRun:'اجرای بازرسی پیشرفته',
+    reportsTitle:'گزارش‌ها و تاریخچه', reportsDescription:'گزارش‌های آخرین Job و تاریخچه از پنل اصلی قابل دانلود و مشاهده هستند.',
+    idsDescription:'آزمایشی: هشدارها و Ruleها؛ حالت پیش‌فرض فقط Detect است و Block واقعی فعال نیست.',
+    ruleIdPh:'شناسهٔ Rule', thresholdPh:'آستانه (Threshold)', saveRule:'ذخیرهٔ Rule', refreshAlerts:'به‌روزرسانی هشدارها', noIdsAlerts:'هنوز هشداری از IDS نیست.',
+    agentDescription:'آزمایشی: اجرای Snapshot، مقایسهٔ Baseline و به‌روزرسانی صریح OSV (مطابقت CVE هنوز end-to-end نیست).',
+    baselineLabel:'فایل Baseline', integrityPaths2:'مسیرهای یکپارچگی (هر خط یکی)', runSnapshot:'اجرای Snapshot ایجنت',
+    packagePh:'بسته، مثلاً requests', ecosystemPh:'اکوسیستم', updateOsv:'به‌روزرسانی دیتابیس OSV', noOperation:'هنوز عملیاتی اجرا نشده است.',
+    hosts:'Hostها و سرویس‌ها', findings:'یافته‌های امنیتی', activity:'فعالیت زنده', history:'تاریخچهٔ اسکن',
+    allSeverities:'همهٔ شدت‌ها', search:'جست‌وجو در عنوان، Host یا evidence',
+    noReport:'هنوز گزارشی وجود ندارد.', noFindings:'یافته‌ای برای نمایش نیست.', noHistory:'تاریخچه‌ای وجود ندارد.', noActivity:'هنوز فعالیتی ثبت نشده است.',
+    hostCount:'Hostهای روشن', portCount:'پورت‌های باز', findingCount:'یافته‌ها', highCount:'شدت بالا', riskScore:'امتیاز ریسک', queue:'صف اسکن',
+    noHosts:'Host روشن پیدا نشد.', noFilteredFindings:'یافته‌ای با این فیلتر وجود ندارد.',
+    vendor:'Vendor', os:'OS', services:'سرویس‌ها', fix:'راه‌حل', confidence:'اطمینان', evidence:'شواهد',
+    complete:'کامل شد', running:'در حال اسکن', error:'خطا', cancelled:'لغو شد', historical:'گزارش تاریخی', historicalMessage:'نمایش گزارش ذخیره‌شده',
+    phaseDiscovery:'در حال کشف هدف‌ها', phaseScanning:'در حال اسکن Hostها', phaseComplete:'اسکن کامل شد', phaseCancelled:'اسکن لغو شد', phaseError:'اسکن با خطا متوقف شد'
+  },
+  en: {
+    brand:'NetAudit Monitor', authSubtitle:'Sign in to the local network monitoring dashboard', passwordPh:'Password', signIn:'Sign in',
+    invalidPassword:'Invalid password', authRequired:'Authentication required',
+    brandSubtitle:'Local network security scanning dashboard', scopeSubtitle:'Default: this computer only',
+    passwordTitle:'Change your initial password', passwordHint:'The initial password must be replaced before normal use.',
+    currentPasswordPh:'Current password', newPasswordPh:'New password (8+ characters)', changePasswordBtn:'Change password',
+    networkTab:'Network Scan', endpointTab:'Endpoint Audit', advancedTab:'Advanced Audit', reportsTab:'Reports',
+    idsTab:'IDS / IPS', agentTab:'Agent / CVE',
+    settings:'Scan settings', targets:'Targets', targetsPh:'IP, hostname or CIDR', profile:'Profile',
+    profileQuick:'Quick', profileStandard:'Standard', profileDeep:'Deep', ports:'Ports',
+    severity:'Minimum severity', timeout:'Timeout', retries:'Retries', maxHosts:'Host limit',
+    checkUdp:'UDP', checkShares:'Share discovery', checkUpnp:'UPnP', checkOs:'OS fingerprint', checkMac:'MAC lookup',
+    checkCreds:'Default credentials', checkHistory:'History', checkSkip:'Skip discovery', checkAudit:'White-hat audit',
+    start:'Start scan', cancel:'Cancel scan', ready:'Ready', queued:'Queued', readyMessage:'Ready to start a scan',
+    endpointTitle:'Endpoint Audit', endpointDescription:'Read-only listeners, processes, services and persistence on this computer',
+    endpointRun:'Run Endpoint Audit', collecting:'Collecting read-only endpoint evidence…', noReportRun:'No report has been run yet.',
+    advancedTitle:'Advanced Audit', advancedDescription:'Hash files and analyze the local agent; enter one path per line.',
+    integrityPaths:'File Integrity paths', advancedRun:'Run Advanced Audit',
+    reportsTitle:'Reports and history', reportsDescription:'Latest job reports and history are available from the main panel.',
+    idsDescription:'Prototype/experimental. Alerts and rules; default mode is Detect-only and real blocking is disabled.',
+    ruleIdPh:'Rule ID', thresholdPh:'Threshold', saveRule:'Save rule', refreshAlerts:'Refresh alerts', noIdsAlerts:'No IDS alerts yet.',
+    agentDescription:'Prototype/experimental. Run snapshots, compare baselines and explicitly update OSV (CVE advisory matching is not yet end-to-end).',
+    baselineLabel:'Baseline file', integrityPaths2:'Integrity paths (one per line)', runSnapshot:'Run Agent Snapshot',
+    packagePh:'Package, e.g. requests', ecosystemPh:'Ecosystem', updateOsv:'Update OSV Database', noOperation:'No operation has been run yet.',
+    hosts:'Hosts and services', findings:'Security findings', activity:'Live activity', history:'Scan history',
+    allSeverities:'All severities', search:'Search title, host or evidence',
+    noReport:'No report yet.', noFindings:'No findings to display.', noHistory:'No scan history.', noActivity:'No activity yet.',
+    hostCount:'Hosts up', portCount:'Open ports', findingCount:'Findings', highCount:'High severity', riskScore:'Risk score', queue:'Scan queue',
+    noHosts:'No live hosts found.', noFilteredFindings:'No findings match this filter.',
+    vendor:'Vendor', os:'OS', services:'Services', fix:'Fix', confidence:'Confidence', evidence:'Evidence',
+    complete:'Complete', running:'Scanning', error:'Error', cancelled:'Cancelled', historical:'Historical report', historicalMessage:'Showing a saved report',
+    phaseDiscovery:'Discovering targets', phaseScanning:'Scanning hosts', phaseComplete:'Scan completed', phaseCancelled:'Scan cancelled', phaseError:'Scan stopped with an error'
+  }
 };
-function t(key) { return translations[language][key] || key; }
+function t(key) { return (translations[language] && translations[language][key]) || translations.en[key] || key; }
 async function changePassword() {
   $('passwordMessage').textContent='';
   try {
     const response = await apiFetch('/api/change-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({current_password:$('currentPassword').value,new_password:$('newPassword').value})});
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || 'Password change failed');
+    if (!response.ok) throw new Error(data.error || t('error'));
     $('passwordPanel').hidden=true; $('currentPassword').value=''; $('newPassword').value='';
   } catch (error) { $('passwordMessage').textContent=error.message; }
 }
@@ -247,12 +316,12 @@ function selectTool(sectionId, button) {
 }
 async function runEndpointAudit(advanced) {
   const output = advanced ? $('advancedOutput') : $('endpointOutput');
-  output.textContent = language === 'en' ? 'Collecting read-only endpoint evidence…' : 'در حال جمع‌آوری شواهد فقط‌خواندنی…';
+  output.dataset.filled = '1'; output.textContent = t('collecting');
   const paths = advanced ? $('integrityPaths').value.split(/\r?\n/).map(item => item.trim()).filter(Boolean) : [];
   try {
     const response = await apiFetch('/api/endpoint-audit', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({integrity_paths:paths})});
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || 'Audit failed');
+    if (!response.ok) throw new Error(data.error || t('error'));
     output.textContent = JSON.stringify(data.result, null, 2);
   } catch (error) { output.textContent = error.message; }
 }
@@ -260,39 +329,87 @@ async function loadIDS() {
   try {
     const alerts = await (await apiFetch('/api/ids/alerts')).json();
     const rules = await (await apiFetch('/api/ids/rules')).json();
+    $('idsOutput').dataset.filled = '1';
     $('idsOutput').textContent = JSON.stringify({alerts: alerts.alerts || [], rules: rules.rules || []}, null, 2);
-  } catch (error) { $('idsOutput').textContent = error.message; }
+  } catch (error) { $('idsOutput').dataset.filled = '1'; $('idsOutput').textContent = error.message; }
 }
 async function saveIDSRule() {
   try {
     const response = await apiFetch('/api/ids/rules',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rule_id:$('idsRuleId').value,threshold:Number($('idsThreshold').value),enabled:true,action:'alert'})});
-    const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Rule save failed');
+    const data = await response.json(); if (!response.ok) throw new Error(data.error || t('error'));
     await loadIDS();
   } catch (error) { $('idsOutput').textContent = error.message; }
 }
 async function runAgentSnapshot() {
   try {
     const response = await apiFetch('/api/agent/snapshot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({baseline:$('agentBaseline').value,paths:$('agentPaths').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean)})});
-    const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Agent snapshot failed');
-    $('agentOutput').textContent = JSON.stringify(data.result, null, 2);
-  } catch (error) { $('agentOutput').textContent = error.message; }
+    const data = await response.json(); if (!response.ok) throw new Error(data.error || t('error'));
+    $('agentOutput').dataset.filled = '1'; $('agentOutput').textContent = JSON.stringify(data.result, null, 2);
+  } catch (error) { $('agentOutput').dataset.filled = '1'; $('agentOutput').textContent = error.message; }
 }
 async function updateCVE() {
   try {
     const response = await apiFetch('/api/cve/update',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({package:$('cvePackage').value,ecosystem:$('cveEcosystem').value})});
-    const data = await response.json(); if (!response.ok) throw new Error(data.error || 'CVE update failed');
-    $('agentOutput').textContent = JSON.stringify(data, null, 2);
-  } catch (error) { $('agentOutput').textContent = error.message; }
+    const data = await response.json(); if (!response.ok) throw new Error(data.error || t('error'));
+    $('agentOutput').dataset.filled = '1'; $('agentOutput').textContent = JSON.stringify(data, null, 2);
+  } catch (error) { $('agentOutput').dataset.filled = '1'; $('agentOutput').textContent = error.message; }
 }
 function applyLanguage(selected) {
-  language = selected || 'en'; localStorage.setItem('netaudit-language', language); document.documentElement.lang = language; document.documentElement.dir = language === 'fa' ? 'rtl' : 'ltr'; $('language').value = language; $('authLanguage').value = language;
-  $('authSubtitle').textContent = language === 'en' ? 'Sign in to the local network monitoring dashboard' : 'ورود به داشبورد پایش شبکه'; $('password').placeholder = language === 'en' ? 'Password' : 'رمز عبور'; $('loginButton').textContent = language === 'en' ? 'Sign in' : 'ورود'; $('passwordTitle').textContent = language === 'en' ? 'Change your initial password' : 'رمز اولیه را تغییر دهید'; $('passwordHint').textContent = language === 'en' ? 'The initial password must be replaced before normal use.' : 'رمز اولیه باید قبل از استفاده عادی تغییر کند.'; $('currentPassword').placeholder = language === 'en' ? 'Current password' : 'رمز فعلی'; $('newPassword').placeholder = language === 'en' ? 'New password (8+ characters)' : 'رمز جدید (حداقل ۸ کاراکتر)';
-  const headerSubtitles = document.querySelectorAll('header .subtle'); if (headerSubtitles[0]) headerSubtitles[0].textContent = language === 'en' ? 'Local network security scanning dashboard' : 'داشبورد محلی اسکن و تحلیل امنیت شبکه'; if (headerSubtitles[1]) headerSubtitles[1].textContent = language === 'en' ? 'Default: this computer only' : 'پیش‌فرض: فقط روی همین کامپیوتر';
-  const labels = document.querySelectorAll('label'); ['targets','profile','ports','severity','timeout','retries','maxHosts'].forEach((id, index) => { if (labels[index]) labels[index].textContent = ({targets:language==='en'?'Targets':'هدف‌ها',profile:language==='en'?'Profile':'پروفایل',ports:language==='en'?'Ports':'پورت‌ها',severity:language==='en'?'Minimum severity':'حداقل شدت',timeout:'Timeout',retries:'Retries',maxHosts:language==='en'?'Host limit':'سقف Hostها'})[id]; });
-  const checkLabels = document.querySelectorAll('.check'); const checkText = language === 'en' ? ['UDP','Share discovery','UPnP','OS fingerprint','MAC lookup','Default credentials','History','Skip discovery','White-hat audit'] : ['UDP','Share discovery','UPnP','OS fingerprint','MAC lookup','Default creds','History','Skip discovery','White-hat audit']; checkLabels.forEach((element,index)=>{ const input=element.querySelector('input'); element.textContent=''; element.appendChild(input); element.append(` ${checkText[index]}`); });
-  document.querySelectorAll('.tab')[0].textContent=t('networkTab'); document.querySelectorAll('.tab')[1].textContent=t('endpointTab'); document.querySelectorAll('.tab')[2].textContent=t('advancedTab'); document.querySelectorAll('.tab')[3].textContent=t('reportsTab'); document.querySelectorAll('.tab')[4].textContent='IDS / IPS'; document.querySelectorAll('.tab')[5].textContent='Agent / CVE'; document.querySelector('#endpointSection button').textContent=t('endpointRun'); document.querySelector('#advancedSection button').textContent=t('advancedRun');
-  $('settingsTitle').textContent=t('settings'); $('hostsTitle').textContent=t('hosts'); $('findingsTitle').textContent=t('findings'); $('activityTitle').textContent=t('activity'); $('historyTitle').textContent=t('history'); $('start').textContent=t('start'); $('cancel').textContent=t('cancel'); $('findingSeverity').options[0].textContent=t('allSeverities'); $('findingSearch').placeholder=t('search'); document.querySelectorAll('.card')[0].childNodes[0].nodeValue=t('hostCount'); document.querySelectorAll('.card')[1].childNodes[0].nodeValue=t('portCount'); document.querySelectorAll('.card')[2].childNodes[0].nodeValue=t('findingCount'); document.querySelectorAll('.card')[3].childNodes[0].nodeValue=t('highCount'); document.querySelectorAll('.card')[4].childNodes[0].nodeValue=t('riskScore'); document.querySelectorAll('.card')[5].childNodes[0].nodeValue=t('queue');
-  const fa = language === 'fa'; $('endpointDescription').textContent = fa ? 'بررسی فقط‌خواندنی Listener، Process، Service و Persistence روی همین سیستم' : 'Read-only listeners, processes, services and persistence on this computer'; $('advancedDescription').textContent = fa ? 'Hash فایل‌ها و تحلیل Agent محلی؛ مسیرها را خط‌به‌خط وارد کنید.' : 'Hash files and analyze the local agent; enter one path per line.'; $('reportsTitle').textContent = fa ? 'گزارش‌ها و تاریخچه' : 'Reports and history'; $('reportsDescription').textContent = fa ? 'گزارش‌های آخرین Job و تاریخچه از پنل اصلی قابل دانلود و مشاهده هستند.' : 'Latest job reports and history are available from the main panel.'; $('idsDescription').textContent = fa ? 'آزمایشی: هشدارها و Ruleها؛ حالت پیش‌فرض فقط Detect است و Block واقعی فعال نیست.' : 'Prototype/experimental. Alerts and rules; default mode is Detect-only and real blocking is disabled.'; $('agentDescription').textContent = fa ? 'آزمایشی: اجرای Snapshot، مقایسه Baseline و به‌روزرسانی صریح OSV (مطابقت CVE هنوز کامل نیست)' : 'Prototype/experimental. Run snapshots, compare baselines and explicitly update OSV (CVE advisory matching is not yet end-to-end).'; $('saveRuleButton').textContent = fa ? 'ذخیره Rule' : 'Save rule'; $('refreshAlertsButton').textContent = fa ? 'به‌روزرسانی هشدارها' : 'Refresh alerts';
+  language = selected || 'fa';
+  localStorage.setItem('netaudit-language', language);
+  document.documentElement.lang = language;
+  document.documentElement.dir = language === 'fa' ? 'rtl' : 'ltr';
+  $('language').value = language; $('authLanguage').value = language;
+  // Brand + auth
+  $('authSubtitle').textContent = t('authSubtitle');
+  $('password').placeholder = t('passwordPh');
+  $('loginButton').textContent = t('signIn');
+  $('passwordTitle').textContent = t('passwordTitle');
+  $('passwordHint').textContent = t('passwordHint');
+  $('currentPassword').placeholder = t('currentPasswordPh');
+  $('newPassword').placeholder = t('newPasswordPh');
+  const changeBtn = $('passwordPanel').querySelector('button'); if (changeBtn) changeBtn.textContent = t('changePasswordBtn');
+  const subs = document.querySelectorAll('header .subtle');
+  if (subs[0]) subs[0].textContent = t('brandSubtitle');
+  if (subs[1]) subs[1].textContent = t('scopeSubtitle');
+  // Field labels (matched by their for= target, robust to DOM order)
+  const labelMap = {targets:'targets',profile:'profile',ports:'ports',severity:'severity',timeout:'timeout',retries:'retries',maxHosts:'maxHosts',integrityPaths:'integrityPaths',agentBaseline:'baselineLabel',agentPaths:'integrityPaths2'};
+  for (const [forId, key] of Object.entries(labelMap)) { const el = document.querySelector('label[for="'+forId+'"]'); if (el) el.textContent = t(key); }
+  $('targets').placeholder = t('targetsPh');
+  const prof = $('profile'); prof.options[0].textContent=t('profileQuick'); prof.options[1].textContent=t('profileStandard'); prof.options[2].textContent=t('profileDeep');
+  $('cvePackage').placeholder = t('packagePh'); $('cveEcosystem').placeholder = t('ecosystemPh');
+  // Checkbox labels (matched by input id)
+  const checkMap = {udp:'checkUdp',shares:'checkShares',upnp:'checkUpnp',os:'checkOs',mac:'checkMac',creds:'checkCreds',history:'checkHistory',skip:'checkSkip',audit:'checkAudit'};
+  document.querySelectorAll('.check').forEach(el => { const input = el.querySelector('input'); const key = input && checkMap[input.id]; el.textContent=''; if (input) el.appendChild(input); el.append(' ' + (key ? t(key) : '')); });
+  // Tabs
+  const tabKeys = ['networkTab','endpointTab','advancedTab','reportsTab','idsTab','agentTab'];
+  document.querySelectorAll('.tab').forEach((tab, i) => { if (tabKeys[i]) tab.textContent = t(tabKeys[i]); });
+  // Section titles + descriptions + buttons
+  $('settingsTitle').textContent = t('settings');
+  $('endpointTitle').textContent = t('endpointTitle'); $('endpointDescription').textContent = t('endpointDescription');
+  $('advancedTitle').textContent = t('advancedTitle'); $('advancedDescription').textContent = t('advancedDescription');
+  $('reportsTitle').textContent = t('reportsTitle'); $('reportsDescription').textContent = t('reportsDescription');
+  $('idsTitle').textContent = t('idsTab'); $('idsDescription').textContent = t('idsDescription');
+  $('agentTitle').textContent = t('agentTab'); $('agentDescription').textContent = t('agentDescription');
+  const epBtn = document.querySelector('#endpointSection button'); if (epBtn) epBtn.textContent = t('endpointRun');
+  const adBtn = document.querySelector('#advancedSection button'); if (adBtn) adBtn.textContent = t('advancedRun');
+  $('idsRuleId').placeholder = t('ruleIdPh'); $('idsThreshold').placeholder = t('thresholdPh');
+  $('saveRuleButton').textContent = t('saveRule'); $('refreshAlertsButton').textContent = t('refreshAlerts');
+  const agentButtons = document.querySelectorAll('#agentSection button');
+  if (agentButtons[0]) agentButtons[0].textContent = t('runSnapshot');
+  if (agentButtons[1]) agentButtons[1].textContent = t('updateOsv');
+  // Main panel
+  $('hostsTitle').textContent = t('hosts'); $('findingsTitle').textContent = t('findings');
+  $('activityTitle').textContent = t('activity'); $('historyTitle').textContent = t('history');
+  $('start').textContent = t('start'); $('cancel').textContent = t('cancel');
+  $('findingSeverity').options[0].textContent = t('allSeverities'); $('findingSearch').placeholder = t('search');
+  const cardKeys = ['hostCount','portCount','findingCount','highCount','riskScore','queue'];
+  document.querySelectorAll('.card').forEach((c, i) => { if (cardKeys[i] && c.childNodes[0]) c.childNodes[0].nodeValue = t(cardKeys[i]); });
+  // Empty-state outputs: only overwrite when no real result has been shown yet.
+  const fillOutput = (id, key) => { const el = $(id); if (el && el.dataset.filled !== '1') el.textContent = t(key); };
+  fillOutput('endpointOutput', 'noReportRun'); fillOutput('advancedOutput', 'noReportRun');
+  fillOutput('idsOutput', 'noIdsAlerts'); fillOutput('agentOutput', 'noOperation');
+  fillOutput('activity', 'noActivity');
   if (!currentReport) { $('hostsView').textContent=t('noReport'); $('findingsView').textContent=t('noFindings'); $('historyView').textContent=t('noHistory'); } else { render(currentReport); }
   loadStatusText(); loadHistory();
 }
@@ -325,9 +442,16 @@ async function cancelScan() { await apiFetch('/api/cancel',{method:'POST'}); }
 function poll() { clearInterval(timer); refresh(); timer = setInterval(refresh,800); }
 async function refresh() {
   const status = await (await apiFetch('/api/status')).json();
-  loadStatusText(status.status); $('queue').textContent = status.queue_size || 0; const phaseMessage = language === 'en' ? ({discovery:'Discovering targets',scanning:'Scanning hosts',complete:'Scan completed',cancelled:'Scan cancelled',error:'Scan stopped with an error'}[status.phase] || t('readyMessage')) : status.message; $('message').textContent = status.error || phaseMessage; $('bar').style.width = `${status.progress || 0}%`;
+  loadStatusText(status.status); $('queue').textContent = status.queue_size || 0;
+  // Backend already localizes message/error/log to the X-Netaudit-Lang header; fall
+  // back to a phase label from the dictionary when the server sent no prose.
+  const phaseKey = {discovery:'phaseDiscovery',scanning:'phaseScanning',complete:'phaseComplete',cancelled:'phaseCancelled',error:'phaseError'}[status.phase];
+  $('message').textContent = status.error || status.message || (phaseKey ? t(phaseKey) : t('readyMessage'));
+  $('bar').style.width = `${status.progress || 0}%`;
   $('dot').className = `dot ${status.status}`;
-  $('activity').textContent = (status.log || []).join('\n') || (language === 'en' ? 'No activity yet.' : 'هنوز فعالیتی ثبت نشده است.');
+  const logText = (status.log || []).join('\n');
+  $('activity').dataset.filled = logText ? '1' : '0';
+  $('activity').textContent = logText || t('noActivity');
   if (status.status === 'complete' || status.status === 'error' || status.status === 'cancelled') { clearInterval(timer); $('start').disabled = false; $('cancel').disabled = true; }
   if (status.status === 'complete') render((await (await apiFetch('/api/report')).json()).report);
 }
