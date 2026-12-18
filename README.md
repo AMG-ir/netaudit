@@ -39,7 +39,7 @@ netaudit 192.168.1.0/24 --all
 
 To remove it: `sudo ./uninstall.sh`.
 
-### Debian / Ubuntu / Mint: install the `.deb`
+### Debian and Debian-based systems: install the `.deb`
 
 ```bash
 packaging/build-deb.sh                      # builds dist/netaudit_<version>_all.deb
@@ -451,6 +451,24 @@ MAC/vendor, and OS guesses are attached to the per-host dict alongside
   `--auto-install-tools` can install them but needs sudo/pip and will modify
   your system environment (see the flag's `--help` text for the venv caveat
   around `reportlab`).
+- **Tested on Linux; Windows and macOS are not CI-verified.** The automated
+  suite runs on Linux (GitHub Actions). Windows/macOS code paths (netstat/tasklist,
+  `sc.exe`, route print, scheduled tasks) are exercised only by unit tests with
+  mocked output, not against a live host, so treat them as best-effort there.
+- **TCP scanning is a connect scan only** — it completes a full TCP handshake.
+  There is no SYN/half-open scanning, so results reflect what the OS stack can
+  actually connect to and are slower/noisier than a privileged SYN scan.
+- **The endpoint agent compares processes by identity set**, so a second instance
+  of the same process (same name/path/user) is not distinguished from the first;
+  a process that restarts without changing identity may not register as a change.
+- **IDS/IPS and CVE/advisory matching are experimental** (see those sections):
+  IDS detection is port/metadata heuristic and is kept on Detect by default; the
+  CVE path needs a versioned inventory to produce matches.
+- **Packet capture privacy:** when IDS capture is enabled, up to 512 bytes of raw
+  payload is attached to events **only** for the few ports that have a signature
+  rule (SSH/HTTP/DNS/SMB/RDP), and events are held in a bounded in-RAM buffer.
+  Capture is never enabled implicitly and requires Scapy plus raw-socket
+  privileges.
 
 ## Safety notes
 

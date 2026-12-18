@@ -1,26 +1,382 @@
-.TH NETAUDIT 1 "2026" "netaudit" "User Commands"
+.TH NETAUDIT 1 "2026" "netaudit 1.0.0" "User Commands"
 .SH NAME
-netaudit \- network scanner and weakness analyzer
+netaudit \- network scanner and weakness analyzer (detection only)
 .SH SYNOPSIS
 .B netaudit
 [\fIOPTIONS\fR] [\fITARGET\fR ...]
 .SH DESCRIPTION
-Scans hosts, CIDR ranges and host names for open ports, risky or outdated
-services, weak TLS, exposed shares and similar weaknesses, and writes a report
-(console, JSON, CSV, SARIF, PDF, HTML). It only detects and enumerates; it does
-not exploit anything.
+.B netaudit
+scans hosts, CIDR ranges and host names for open ports and then analyzes them
+for weaknesses: risky or backdoor-associated services, weak or expired TLS,
+outdated service banners, exposed shares, management-plane exposure and new
+services that appeared since the last run. It writes a report to the console
+and optionally to JSON, CSV, SARIF, PDF and HTML files.
 .PP
-Only scan networks and devices you own or are explicitly authorised to test.
-Without \fB\-y\fR the program asks for confirmation before scanning.
+NetAudit is a
+.B detection and enumeration
+tool. It completes TCP connections and reads banners, but it never exploits a
+service, never brute-forces a password, and never changes anything on a scanned
+host. The
+.B \-\-check\-default\-creds
+option tries a handful of common default credentials
+.B once
+each (it is not a brute-forcer) and must only be pointed at equipment you own.
+.SH TARGETS
+A
+.I TARGET
+is an IPv4/IPv6 address, a hostname, or a CIDR range (for example
+.BR 192.168.1.0/24 ).
+Pass several separated by spaces. If you pass
+.B no
+targets, NetAudit auto-detects your real local subnet from the operating system
+and scans that. The
+.B \-\-max\-hosts
+guard refuses to expand a target set that is larger than the limit, so an
+accidental
+.B /8
+does not turn into a million-address scan.
+.SS Authorization
+Only scan networks and devices that you own or are explicitly authorized to
+test. Unauthorized scanning may be illegal in your jurisdiction. Without
+.BR \-y ,
+NetAudit prints the exact scope and asks you to confirm before it starts.
 .SH OPTIONS
-Run \fBnetaudit \-\-help\fR for the complete, current list of options. Common
-ones: \fB\-\-all\fR, \fB\-\-profile\fR quick|standard|deep, \fB\-\-audit\fR,
-\fB\-\-history\fR, \fB\-\-endpoint\-audit\fR, \fB\-\-ignore\fR \fISPEC\fR,
-\fB\-\-install\-cron\fR \fISCHEDULE\fR, \fB\-y\fR, \fB\-q\fR.
-.SH EXIT STATUS
-0 no HIGH or CRITICAL finding (MEDIUM/LOW/INFO also exit 0); 2 at least one CRITICAL
-finding; 3 at least one HIGH finding (and no CRITICAL); 1 on errors.
-.SH SEE ALSO
-.BR netaudit\-web (1),
-.BR netaudit\-agent (1),
-/usr/share/doc/netaudit/README.md.gz
+Run
+.B netaudit \-\-help
+for the complete, current list. Options are grouped below.
+.SS "Target selection"
+.TP
+.BI \-\-prefix " N"
+Force this IPv4 subnet prefix instead of the OS-reported one (used only when
+exact detection fails or when you want to override it).
+.TP
+.BI \-\-max\-hosts " N"
+Refuse to expand targets into more than
+.I N
+addresses combined (default: 4096). Use
+.B 0
+to disable the limit.
+.SS "Port and protocol scanning"
+.TP
+.BI "\-p, \-\-ports" " SPEC"
+Ports to scan:
+.B common
+(~130 well-known ports, the default),
+.B all
+(the full 1\-65535 range), a range such as
+.BR 1\-1024 ,
+or a list such as
+.BR 22,80,443 .
+.TP
+.BI "\-t, \-\-threads" " N"
+Concurrent scan threads, 1\-\fB512\fR (default: 200).
+.TP
+.BI \-\-timeout " SEC"
+Per-port connect timeout in seconds, greater than 0 and at most 60
+(default: 0.8).
+.TP
+.BI \-\-retries " N"
+Retry timed-out probes, 0\-\fB3\fR (default: 1).
+.TP
+.B \-\-skip\-discovery
+Treat every target as alive and skip the host-discovery phase.
+.TP
+.BI \-\-discovery " MODE"
+Host discovery:
+.B tcp
+(connect probes only),
+.B hybrid
+(TCP + ICMP, the default), or
+.B thorough
+(TCP + ICMP + ARP).
+.TP
+.B \-\-udp
+Also probe common UDP services (DNS, NTP, SNMP, NetBIOS, SSDP, mDNS and
+similar) and report open/closed/filtered with protocol evidence. Slower and
+inherently less reliable than TCP.
+.TP
+.BI \-\-udp\-ports " LIST"
+Comma-separated UDP ports to probe with
+.B \-\-udp
+(default: the common UDP set).
+.SS "Detection checks"
+.TP
+.B \-\-check\-default\-creds
+Try a handful of common default credentials
+.B once
+each against HTTP Basic Auth and FTP. Not a brute-forcer; use only on your own
+gear.
+.TP
+.B \-\-check\-shares
+Discover SMB/NFS/FTP shares reachable without credentials and list their
+top-level names. Needs
+.B smbclient
+and
+.B showmount
+(from
+.BR nfs-common )
+installed.
+.TP
+.B \-\-check\-upnp
+Probe each host for UPnP/SSDP responses (UDP port 1900).
+.TP
+.B \-\-fingerprint\-os
+Rough OS guess from the ping TTL. Needs the system
+.B ping
+command.
+.TP
+.B \-\-mac\-lookup
+Resolve each host's MAC address and vendor from the local ARP/neighbor table.
+Works only for hosts on the same local link, not across routers.
+.TP
+.BI \-\-ignore " SPEC"
+Suppress findings you have already reviewed. Comma-separated entries, each
+either a bare port (
+.BR 4444 " \- ignored on any host)"
+or
+.B ip:port
+(
+.BR 192.168.1.10:4444 " \- ignored only on that host)."
+This is a one-shot CLI filter, not a persisted baseline; put it in
+.B \-\-config
+to make it stick across runs.
+.TP
+.B \-\-audit
+Run the white-hat audit layer: backdoor-associated port indicators,
+management-plane exposure, new-service anomalies and coverage evidence. It
+never exploits or brute-forces anything.
+.TP
+.B \-\-endpoint\-audit
+Collect read-only local endpoint evidence (listeners, processes, services and
+persistence) about the machine NetAudit runs on; it does not modify the
+computer.
+.TP
+.B \-\-advanced\-audit
+Run the full read-only local agent report, with optional file hashes.
+.TP
+.BI \-\-integrity\-path " PATH"
+File or directory to hash for
+.B \-\-advanced\-audit
+(repeatable).
+.TP
+.BI \-\-advisories " JSON"
+Local JSON advisory list used by
+.BR \-\-advanced\-audit .
+.TP
+.BI \-\-baseline " JSON"
+A previous
+.B \-\-advanced\-audit
+/ agent JSON report to diff the current file-integrity snapshot against
+(enables the
+.B file_integrity.diff
+section).
+.SS "Reporting and output"
+.TP
+.BI "\-o, \-\-output" " FILE"
+Save the full JSON report to
+.IR FILE .
+.TP
+.B \-\-csv
+Also write a flat CSV findings report.
+.TP
+.BI \-\-csv\-output " FILE"
+Path for the CSV report (default: netaudit-report.csv).
+.TP
+.B \-\-sarif
+Also write a SARIF 2.1.0 report for GitHub Code Scanning and CI.
+.TP
+.BI \-\-sarif\-output " FILE"
+Path for the SARIF report (default: netaudit.sarif).
+.TP
+.BI \-\-min\-severity " LEVEL"
+Report findings at or above
+.IR LEVEL :
+.BR CRITICAL ,
+.BR HIGH ,
+.BR MEDIUM ,
+.BR LOW ,
+.B INFO
+(default: INFO).
+.TP
+.B \-\-pdf
+Also render a PDF report. Needs
+.BR reportlab .
+.TP
+.BI \-\-pdf\-output " FILE"
+Path for the PDF report (default: netaudit-report.pdf).
+.TP
+.B \-\-map
+Also render an HTML host overview. This is a color-coded grid of hosts,
+.B not
+a network topology map (it does not draw links between devices).
+.TP
+.BI \-\-map\-output " FILE"
+Path for the HTML host overview (default: netaudit-hosts.html).
+.TP
+.B \-\-history
+Compare this scan's open ports and hosts against the last run of the
+.B same
+target scope (new/closed ports, new/returning/missing hosts).
+.TP
+.BI \-\-history\-file " FILE"
+Where scan history is stored (default: ~/.netaudit_history.json).
+.TP
+.B "\-q, \-\-quiet"
+Suppress progress and console report output, for scripted/cron use where you
+only want the exit code and/or the files written by
+.BR \-o / \-\-pdf / \-\-map .
+Does
+.B not
+suppress the permission prompt unless
+.B \-y
+is also given.
+.TP
+.BI \-\-color " WHEN"
+Colorize terminal output:
+.B auto
+(default),
+.B always
+or
+.BR never .
+.SS "Automation and integration"
+.TP
+.BI \-\-telegram\-token " TOKEN"
+Telegram bot token used to send a scan summary.
+.TP
+.BI \-\-telegram\-chat\-id " ID"
+Telegram chat ID to send the summary to.
+.TP
+.BI \-\-install\-cron " SCHEDULE"
+Install a crontab entry that re-runs this exact scan on a schedule, for example
+.B "'0 * * * *'"
+for hourly. Needs
+.BR crontab .
+Cannot be set through
+.BR \-\-config .
+.TP
+.BI \-\-config " FILE"
+JSON file of default options whose keys match the flag names without leading
+dashes, for example
+.BR "{"ports":\ "all",\ "check_shares":\ true} .
+Real command-line flags always override it.
+.B \-y
+, the positional
+.I targets
+and
+.B \-\-install\-cron
+can
+.B never
+be set from the config file, only on the command line.
+.TP
+.B \-\-auto\-install\-tools
+If
+.BR smbclient ,
+.B showmount
+or
+.B reportlab
+is missing, install it automatically (system package manager for the binaries,
+.B pip
+for reportlab). Needs root/sudo for system packages; you will be prompted.
+.SS Convenience
+.TP
+.BI \-\-profile " NAME"
+Scan preset:
+.BR quick ,
+.B standard
+(default) or
+.BR deep .
+.TP
+.B \-\-all
+Turn on every compatible check at once: the full port range (unless you pass
+your own
+.BR \-p ),
+.BR \-\-check\-default\-creds ,
+.BR \-\-check\-shares ,
+.BR \-\-udp ,
+.BR \-\-check\-upnp ,
+.BR \-\-fingerprint\-os ,
+.BR \-\-mac\-lookup ,
+.BR \-\-pdf ,
+.B \-\-map
+and
+.BR \-\-history .
+Thorough, not fast. It deliberately does
+.B not
+imply
+.BR \-\-auto\-install\-tools ,
+.B \-\-install\-cron
+or Telegram, because those need sudo/pip side effects or your own secrets.
+.SS Safety
+.TP
+.B "\-y, \-\-yes"
+Skip the permission prompt (for scripts and cron).
+.SH "EXIT STATUS"
+.TP
+.B 0
+Ran fine and produced no HIGH or CRITICAL finding. MEDIUM, LOW and INFO
+findings also exit 0.
+.TP
+.B 1
+Usage or runtime error (bad
+.B \-\-ports
+value, unreadable config, invalid threads/timeout, and so on).
+.TP
+.B 2
+At least one CRITICAL finding.
+.TP
+.B 3
+At least one HIGH finding and no CRITICAL.
+.SH FILES
+.TP
+.B ~/.netaudit_history.json
+Default scan-history file used by
+.B \-\-history
+(overridable with
+.BR \-\-history\-file ).
+.TP
+.B ~/.netaudit_telegram.json
+Where the Telegram token/chat ID is cached after a run that supplied them.
+.SH ENVIRONMENT
+.TP
+.B NO_COLOR
+When set to a non-empty value, disables color output regardless of
+.BR \-\-color .
+.SH EXAMPLES
+.TP
+Quick scan of your own LAN (subnet auto-detected):
+.nf
+      netaudit
+.fi
+.TP
+Thorough audit of a range, with PDF and HTML reports:
+.nf
+      netaudit 192.168.1.0/24 \-\-all
+.fi
+.TP
+Scripted / cron use: quiet, JSON only, branch on the exit code:
+.nf
+      netaudit 192.168.1.0/24 \-y \-q \-o report.json
+      echo $?   # 0 clean, 2 CRITICAL, 3 HIGH
+.fi
+.TP
+Suppress findings you already accepted:
+.nf
+      netaudit 192.168.1.0/24 \-\-ignore 4444,192.168.1.10:8080
+.fi
+.TP
+Compare against the last scan of this exact range:
+.nf
+      netaudit 192.168.1.0/24 \-\-history
+.fi
+.TP
+Read-only local endpoint audit:
+.nf
+      netaudit \-\-endpoint\-audit \-o endpoint-report.json
+.fi
+.SH "SEE ALSO"
+.BR netaudit-web (1),
+.BR netaudit-agent (1),
+and the packaged README at
+.IR /usr/share/doc/netaudit/README.md.gz .
+.PP
+Full documentation: https://github.com/AMG-ir/netaudit

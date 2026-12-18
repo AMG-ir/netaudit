@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 NetAudit - scan a network, then analyze the results and report weaknesses.
 Standard library only (Python 3.8+).
@@ -40,6 +40,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -64,9 +65,14 @@ QUIET = False  # set from --quiet in main(); every status/progress message below
                # you explicitly asked for via -o/--pdf/--map still get written).
 
 
+_LOG_LOCK = threading.Lock()
+
+
 def log(*a, **kw):
     if not QUIET:
-        print(*a, **kw)
+        # Serialise output so concurrent per-host scans don't interleave partial lines.
+        with _LOG_LOCK:
+            print(*a, **kw)
 
 
 def confirm(prompt):
@@ -83,6 +89,7 @@ def confirm(prompt):
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+VERSION = "1.0.0"
 HISTORY_FILE_DEFAULT = os.path.expanduser("~/.netaudit_history.json")
 
 # Small embedded OUI (MAC prefix -> vendor) table covering common consumer/
@@ -215,6 +222,11 @@ HTTP_PORTS = {80, 8000, 8008, 8080, 2375, 3000, 5000, 5601, 5984, 6443,
               8983, 9000, 9090, 9200, 10000, 10250, 15672, 32400}
 TLS_PORTS = {443, 465, 636, 993, 995, 2376, 3269, 4443, 5061, 5986,
              6697, 8443, 8883}
+# Plaintext-only protocols where an opportunistic TLS handshake is guaranteed to fail
+# (and previously wasted a probe per open port). Deliberately excludes ports that can
+# legitimately upgrade to TLS (ftp/imaps/smtp/mysql/postgres/redis/ldap/...), which are
+# left to opportunistic detection.
+NON_TLS_PORTS = {22, 21, 25, 23, 53, 69, 111, 137, 138, 139, 161, 162, 514, 1900}
 PROBE_PORTS = [80, 443, 22, 445, 135, 3389, 8080, 53]
 
 # Ports historically associated with well-known malware/RAT/backdoor families.
@@ -293,6 +305,9 @@ RISKY = {
 
 # ---------------------------------------------------------------- scanning
 MAX_SCAN_THREADS = 512
+# Upper bound on hosts scanned concurrently in the per-host phase. Combined with the
+# per-host thread scaling this keeps total socket usage near --threads.
+MAX_HOST_WORKERS = 16
 MAX_PROBE_RETRIES = 3
 
 
@@ -1102,8 +1117,11 @@ def analyze_host(ip, open_ports, timeout, check_creds=False, check_shares=False,
         http_over_tls = False
 
         # Opportunistic TLS detection on ports we don't already treat as TLS -
-        # catches HTTPS/other TLS services running on nonstandard ports.
-        if port not in TLS_PORTS and port not in (22, 21, 25) and port_speaks_tls(ip, port, timeout):
+        # catches HTTPS/other TLS services running on nonstandard ports. Skip well-known
+        # plaintext-only protocols (telnet/DNS/TFTP/RPC/NetBIOS/SNMP/syslog/SSDP): a TLS
+        # handshake there always fails and just wastes time per open port.
+        if (port not in TLS_PORTS and port not in NON_TLS_PORTS
+                and port_speaks_tls(ip, port, timeout)):
             tls_detected = check_tls(ip, port, timeout, add)
             if port in HTTP_PORTS or port not in COMMON_PORTS:
                 http_detected = check_http(ip, port, True, timeout, add) is not None
@@ -1126,7 +1144,10 @@ def analyze_host(ip, open_ports, timeout, check_creds=False, check_shares=False,
                 check_default_creds_ftp(ip, port, timeout, add)
         if port == 6379:
             check_redis(ip, port, timeout, add)
-        if port in HTTP_PORTS:
+        if port in HTTP_PORTS and not tls_detected:
+            # A port that already answered the opportunistic TLS probe above (e.g. HTTPS
+            # on 8080/6443) must NOT be re-probed as plain HTTP here - that overwrote the
+            # TLS result and the server banner, silently downgrading https to http.
             banner = check_http(ip, port, False, timeout, add)
             http_detected = banner is not None
             http_over_tls = False
@@ -1658,7 +1679,7 @@ def build_pdf_report(report, path):
     for h in report["hosts"]:
         host_title = f"Host: {esc(h['ip'])}"
         if h.get("mac"):
-            host_title += f"  —  {esc(h.get('vendor', mac_vendor(h['mac'])))} ({esc(h['mac'])})"
+            host_title += f"  â€”  {esc(h.get('vendor', mac_vendor(h['mac'])))} ({esc(h['mac'])})"
         story.append(Paragraph(host_title, h2))
         if h.get("os_guess"):
             story.append(Paragraph(
@@ -1718,7 +1739,7 @@ def build_pdf_report(report, path):
             for sh in h["shares"]:
                 files_preview = esc(", ".join(sh["files"][:12])) if sh["files"] else "(listing not captured)"
                 more = f" (+{len(sh['files']) - 12} more)" if len(sh["files"]) > 12 else ""
-                txt = (f"<b>{esc(sh['type'].upper())}</b> — {esc(sh['address'])}<br/>"
+                txt = (f"<b>{esc(sh['type'].upper())}</b> â€” {esc(sh['address'])}<br/>"
                        f"Auth: {esc(sh['auth'])}<br/>Files: {files_preview}{more}")
                 p = Paragraph(txt, body)
                 t = Table([[p]], colWidths=[160 * mm])
@@ -2049,7 +2070,7 @@ def build_html_map(report, path):
   .count {{ font-size: 12px; color: #9ca3af; }}
 </style></head>
 <body>
-  <h1>🛡 NetAudit Host Overview</h1>
+  <h1>ðŸ›¡ NetAudit Host Overview</h1>
   <div class="meta">Target: {esc(report['target'])} &nbsp;|&nbsp; Generated: {esc(report['started'])} &nbsp;|&nbsp;
   Hosts up: {len(report['hosts'])}/{report['scanned']}</div>
   <div class="grid">{''.join(nodes_html)}</div>
@@ -2305,8 +2326,19 @@ def load_validated_config(path):
 
 
 def _option_was_supplied(*names):
-    supplied = {token.split("=", 1)[0] for token in sys.argv[1:]}
-    return any(name in supplied for name in names)
+    # Detect a flag as supplied in all three real forms: "--ports 80", "--ports=80",
+    # and the glued short form "-p80" / "-t200". The previous split("=") only caught
+    # the first two, so "-p80" was treated as "not supplied" and the profile/config
+    # silently overrode the user's explicit choice.
+    for token in sys.argv[1:]:
+        head = token.split("=", 1)[0]
+        if head in names:
+            return True
+        for name in names:
+            if (len(name) == 2 and name.startswith("-") and not name.startswith("--")
+                    and token.startswith(name) and len(token) > len(name)):
+                return True
+    return False
 
 
 def apply_scan_profile(args):
@@ -2350,69 +2382,112 @@ def main():
     config_defaults = load_validated_config(pre_args.config) if pre_args.config else {}
 
     class NetAuditHelpFormatter(argparse.RawDescriptionHelpFormatter):
-        """Colorizes section headings (when the terminal supports it) and widens
-        the help column a bit - purely cosmetic, changes nothing about parsing."""
+        """Polished help layout: a clean fixed synopsis instead of the sprawling
+        auto-generated usage line, colorized (bold cyan) section headings when
+        the terminal supports it, and a wider help column. Purely cosmetic -
+        it changes nothing about parsing."""
         def __init__(self, prog):
-            super().__init__(prog, max_help_position=32, width=100)
+            super().__init__(prog, max_help_position=30, width=96)
+
+        def _format_usage(self, usage, actions, groups, prefix):
+            # argparse would wrap ~40 flags into a wall of text; show a tidy
+            # synopsis and let the grouped sections below carry the detail.
+            return ("usage: %(prog)s [OPTIONS] [TARGET ...]\n"
+                    "       %(prog)s {-h, --help} | --version\n\n" % {"prog": self._prog})
 
         def start_section(self, heading):
             if USE_COLOR and heading:
                 heading = f"\033[1;36m{heading}\033[0m"
             super().start_section(heading)
 
+    DESCRIPTION = """\
+NetAudit - scan a network, then analyze it and report weaknesses.
+
+WHAT IT DOES
+  Scans hosts, CIDR ranges and host names for open ports and then analyzes
+  them: risky or backdoor-associated services, weak/expired TLS, outdated
+  service banners, exposed shares, management-plane exposure and services that
+  appeared since your last run. Prints a report and can write JSON, CSV,
+  SARIF, PDF and HTML.
+
+WHAT IT NEVER DOES
+  Detection and enumeration only. It completes TCP handshakes and reads
+  banners, but it does not exploit anything and is not a brute-forcer.
+  --check-default-creds tries a handful of common defaults ONCE each, and
+  --check-shares only lists shares reachable without a password: use those
+  two on equipment you own.
+
+QUICK START
+  netaudit                     scan your auto-detected local LAN
+  netaudit 192.168.1.0/24      scan one range
+  netaudit 192.168.1.0/24 --all   thorough audit, PDF + HTML report
+  netaudit -h                  the full option reference below
+
+Only scan networks and devices you own or are explicitly authorized to test.
+"""
+
     EXAMPLES = """\
-examples:
-  Quick scan of your own LAN (auto-detected):
+EXAMPLES
+  LAN scan (subnet auto-detected)
       netaudit
 
-  Thorough audit - every compatible check, PDF + HTML report:
+  Thorough audit - every compatible check, PDF + HTML report
       netaudit 192.168.1.0/24 --all
 
-  Scripted/cron use - quiet, JSON only, branch on exit code:
+  Scripted / cron use - quiet, JSON only, branch on the exit code
       netaudit 192.168.1.0/24 -y -q -o report.json
-      echo $?   # 0 = clean, 2 = CRITICAL found, 3 = HIGH found
+      echo $?   # 0 clean, 2 CRITICAL, 3 HIGH
 
-  Suppress findings you've already reviewed and accepted:
+  Suppress findings you have already reviewed and accepted
       netaudit 192.168.1.0/24 --ignore 4444,192.168.1.10:8080
 
-  Compare against the last scan of this exact range:
+  Compare against the last scan of this exact range
       netaudit 192.168.1.0/24 --history
 
-  Hourly scan with a Telegram alert on findings:
+  Hourly scan with a Telegram alert on findings
       netaudit 192.168.1.0/24 --all \\
           --telegram-token <BOT_TOKEN> --telegram-chat-id <CHAT_ID> \\
           --install-cron '0 * * * *'
 
-  Safe white-hat network audit with baseline indicators:
+  Safe white-hat network audit with baseline indicators
       netaudit 192.168.1.0/24 --audit --history -y
 
-  Read-only local endpoint audit:
+  Read-only local endpoint audit (this machine)
       netaudit --endpoint-audit -o endpoint-report.json
 
-  Advanced local audit with file integrity:
+  Advanced local audit with file integrity
       netaudit --advanced-audit --integrity-path ./app -o advanced-report.json
 
-  exit codes:
-    0  ran fine, no HIGH or CRITICAL finding (MEDIUM/LOW/INFO also exit 0)
-  1  usage/runtime error (bad --ports value, unreadable config, etc.)
+EXIT CODES
+  0  ran fine, no HIGH or CRITICAL finding (MEDIUM/LOW/INFO also exit 0)
+  1  usage or runtime error (bad --ports value, unreadable config, ...)
   2  at least one CRITICAL finding
-  3  at least one HIGH finding (no CRITICAL)
+  3  at least one HIGH finding and no CRITICAL
 
-Full documentation: https://github.com/AMG-ir/netaudit
+SEE ALSO
+  netaudit-web(1)   the local web dashboard
+  netaudit-agent(1) the read-only endpoint agent
+  Full documentation: https://github.com/AMG-ir/netaudit
 """
 
     ap = argparse.ArgumentParser(
         prog="netaudit",
-        description="NetAudit - scan a network, then analyze it and report weaknesses.\n"
-                     "Detection/enumeration only - this tool does not attempt to exploit anything.",
+        description=DESCRIPTION,
         epilog=EXAMPLES,
         formatter_class=NetAuditHelpFormatter,
+        add_help=False,
     )
+    g_help = ap.add_argument_group("Help & version")
+    g_help.add_argument("-h", "--help", action="help",
+                        help="show this complete help and exit")
+    g_help.add_argument("--version", action="version",
+                        version=f"%(prog)s {VERSION}",
+                        help="show the version and exit")
     ap.add_argument("targets", nargs="*", default=None, metavar="TARGET",
                      help="One or more IPs, hostnames or CIDRs (e.g. 192.168.1.0/24 10.0.0.0/24). "
                           "Omit to auto-detect your real local subnet from the OS.")
 
-    g_target = ap.add_argument_group("target selection")
+    g_target = ap.add_argument_group("Target selection")
     g_target.add_argument("--prefix", type=int, default=None, metavar="N",
                      help="force this subnet prefix instead of the OS-reported one "
                           "(only used if exact detection fails or you want to override it)")
@@ -2421,7 +2496,7 @@ Full documentation: https://github.com/AMG-ir/netaudit
                           "(safety limit against accidental huge scans, e.g. a /8). "
                           "Default: 4096. Use 0 to disable the limit entirely.")
 
-    g_scan = ap.add_argument_group("port & protocol scanning")
+    g_scan = ap.add_argument_group("Port & protocol scanning")
     g_scan.add_argument("-p", "--ports", default="common", metavar="SPEC",
                      help="'common' (~130 ports, default), 'all' (full 1-65535), "
                           "'1-1024' or '22,80,443'")
@@ -2442,7 +2517,7 @@ Full documentation: https://github.com/AMG-ir/netaudit
     g_scan.add_argument("--udp-ports", default=",".join(str(p) for p in UDP_NAMES), metavar="LIST",
                      help="comma-separated UDP ports to probe with --udp (default: common UDP services)")
 
-    g_check = ap.add_argument_group("detection checks")
+    g_check = ap.add_argument_group("Detection checks")
     g_check.add_argument("--check-default-creds", action="store_true",
                      help="try a handful of common default credentials ONCE each against "
                           "HTTP Basic Auth / FTP. Not a brute forcer. Use only on your own gear.")
@@ -2482,7 +2557,7 @@ Full documentation: https://github.com/AMG-ir/netaudit
                       help="a previous --advanced-audit / agent JSON report to diff the "
                            "current file-integrity snapshot against (enables file_integrity.diff)")
 
-    g_report = ap.add_argument_group("reporting & output")
+    g_report = ap.add_argument_group("Reporting & output")
     g_report.add_argument("-o", "--output", metavar="FILE", help="save JSON report to this file")
     g_report.add_argument("--csv", action="store_true", help="save a flat CSV findings report")
     g_report.add_argument("--csv-output", default="netaudit-report.csv", metavar="FILE",
@@ -2515,7 +2590,7 @@ Full documentation: https://github.com/AMG-ir/netaudit
     g_report.add_argument("--color", choices=("auto", "always", "never"), default="auto",
                      help="colorize terminal output: auto (default), always, or never")
 
-    g_auto = ap.add_argument_group("automation & integration")
+    g_auto = ap.add_argument_group("Automation & integration")
     g_auto.add_argument("--telegram-token", metavar="TOKEN",
                      help="Telegram bot token to send a scan summary to")
     g_auto.add_argument("--telegram-chat-id", metavar="ID",
@@ -2533,7 +2608,7 @@ Full documentation: https://github.com/AMG-ir/netaudit
                           "automatically (system package manager for binaries, pip for reportlab). "
                           "Needs root/sudo for system packages; you'll be prompted if required")
 
-    g_conv = ap.add_argument_group("convenience")
+    g_conv = ap.add_argument_group("Convenience presets")
     g_conv.add_argument("--profile", choices=("quick", "standard", "deep"), default="standard",
                      help="scan preset: quick, standard (default), or deep")
     g_conv.add_argument("--all", action="store_true",
@@ -2545,7 +2620,7 @@ Full documentation: https://github.com/AMG-ir/netaudit
                           "(those need sudo/pip side effects or secrets only you can provide) - "
                           "add them yourself alongside --all if you want them too")
 
-    g_safety = ap.add_argument_group("safety")
+    g_safety = ap.add_argument_group("Safety")
     g_safety.add_argument("-y", "--yes", action="store_true", help="skip the permission prompt")
 
     if config_defaults:
@@ -2769,12 +2844,17 @@ Full documentation: https://github.com/AMG-ir/netaudit
         discovery_evidence = {ip: result[1] for ip, result in zip(all_targets, discovery_results) if result[0]}
     log(paint("SUCCESS", f"    {len(alive)} host(s) up"))
 
-    hosts = []
-    for ip in alive:
+    # Per-host scan+analyse was fully sequential: with 100+ live hosts the whole run
+    # serialised even though scan_ports parallelises within a single host. Parallelise
+    # across hosts. Each host is independent; ex.map preserves input order so the report
+    # is identical to the sequential version. To avoid socket oversubscription (hosts x
+    # per-host threads), scale the per-host thread count down when several hosts run at
+    # once, keeping the total probe concurrency roughly at the requested --threads.
+    def build_host_entry(ip, per_host_threads):
         log(paint("ACCENT", f"[*] Phase 2: scanning {ip} ({len(ports)} TCP ports" +
               (f" + {len(udp_ports)} UDP" if udp_ports else "") + ")..."))
-        open_ports = scan_ports(ip, ports, args.timeout, args.threads, args.retries)
-        udp_results = (scan_udp_results(ip, udp_ports, args.timeout, args.threads, args.retries)
+        open_ports = scan_ports(ip, ports, args.timeout, per_host_threads, args.retries)
+        udp_results = (scan_udp_results(ip, udp_ports, args.timeout, per_host_threads, args.retries)
                        if udp_ports else {})
         udp_details = {port: result["evidence"] for port, result in udp_results.items()
                        if result["state"] == "open"}
@@ -2810,7 +2890,17 @@ Full documentation: https://github.com/AMG-ir/netaudit
             guess = os_fingerprint_ttl(ip, args.timeout)
             if guess:
                 host_entry["os_guess"] = guess
-        hosts.append(host_entry)
+        return host_entry
+
+    hosts = []
+    if alive:
+        host_workers = min(len(alive), MAX_HOST_WORKERS)
+        per_host_threads = max(10, args.threads // host_workers) if host_workers > 1 else args.threads
+        if host_workers <= 1:
+            hosts = [build_host_entry(ip, per_host_threads) for ip in alive]
+        else:
+            with ThreadPoolExecutor(max_workers=host_workers) as ex:
+                hosts = list(ex.map(lambda ip: build_host_entry(ip, per_host_threads), alive))
 
     report = {"started": started, "target": target_display, "scanned": len(all_targets), "hosts": hosts}
 

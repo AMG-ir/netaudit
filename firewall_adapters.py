@@ -49,6 +49,46 @@ def _local_ip():
         s.close()
 
 
+_GATEWAYS = None
+
+
+def _default_gateways():
+    """Best-effort set of default-gateway IPs so we never block the router. A
+    port-sweep rule firing against the gateway would cut the host off from its own
+    network, so treat it like loopback/own-IP. Cached; empty on any failure."""
+    global _GATEWAYS
+    if _GATEWAYS is not None:
+        return _GATEWAYS
+    gateways = set()
+    try:
+        if platform.system().lower() == "windows":
+            out = subprocess.run(["route", "print", "0.0.0.0"], capture_output=True,
+                                 text=True, timeout=COMMAND_TIMEOUT).stdout
+            for line in out.splitlines():
+                if "0.0.0.0" in line:
+                    for token in line.split():
+                        try:
+                            addr = ipaddress.ip_address(token)
+                            if addr.version == 4 and not addr.is_loopback:
+                                gateways.add(str(addr))
+                        except ValueError:
+                            pass
+        else:
+            out = subprocess.run(["ip", "route", "show", "default"], capture_output=True,
+                                 text=True, timeout=COMMAND_TIMEOUT).stdout
+            tokens = out.split()
+            for i, token in enumerate(tokens):
+                if token == "via" and i + 1 < len(tokens):
+                    try:
+                        gateways.add(str(ipaddress.ip_address(tokens[i + 1])))
+                    except ValueError:
+                        pass
+    except (OSError, subprocess.SubprocessError):
+        gateways = set()
+    _GATEWAYS = gateways
+    return _GATEWAYS
+
+
 def is_protected_address(address):
     """Addresses this module will never block, regardless of enforce=True."""
     try:
@@ -57,8 +97,11 @@ def is_protected_address(address):
         return False
     if ip.is_loopback:
         return True
+    text = str(ip)
+    if text in _default_gateways():
+        return True
     local = _local_ip()
-    return local is not None and str(ip) == local
+    return local is not None and text == local
 
 
 def block_command(address, rule_name="NetAudit-IDS-Temporary"):

@@ -710,5 +710,298 @@ class DaemonOrderTests(unittest.TestCase):
         self.assertEqual(calls, ["wait"])
 
 
+# Round 6: performance / concurrency / behavior items ---------------------
+import inspect
+import packet_capture
+
+
+class NonTlsProbeSkipTests(unittest.TestCase):
+    def test_plaintext_ports_skip_tls_probe(self):
+        calls = []
+
+        def recorder(ip, port, timeout):
+            calls.append(port)
+            return False
+        with patch.object(netaudit, "grab_banner", return_value=""), \
+             patch.object(netaudit, "probe_service_signature", return_value=""), \
+             patch.object(netaudit, "port_speaks_tls", side_effect=recorder):
+            netaudit.analyze_host("10.0.0.1", [23, 53], 1)
+        self.assertEqual(calls, [])  # telnet/DNS are known non-TLS -> never probed
+        calls.clear()
+        with patch.object(netaudit, "grab_banner", return_value=""), \
+             patch.object(netaudit, "probe_service_signature", return_value=""), \
+             patch.object(netaudit, "port_speaks_tls", side_effect=recorder):
+            netaudit.analyze_host("10.0.0.1", [9999], 1)
+        self.assertEqual(calls, [9999])  # unknown port still gets opportunistic TLS
+
+
+class SuspiciousPortsUnifiedTests(unittest.TestCase):
+    def test_ids_engine_matches_security_audit(self):
+        self.assertEqual(set(ids_engine.SUSPICIOUS_PORT_SET),
+                         set(security_audit.SUSPICIOUS_PORTS))
+
+
+class IterFilesSymlinkTests(unittest.TestCase):
+    def test_symlink_not_hashed_but_recorded(self):
+        with tempfile.TemporaryDirectory() as d:
+            real = Path(d) / "real.txt"
+            real.write_text("hello", encoding="utf-8")
+            link = Path(d) / "link.txt"
+            try:
+                link.symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlink creation needs privileges on this platform")
+            info = {}
+            yielded = list(advanced_audit._iter_files(Path(d), info))
+            self.assertEqual([p.name for p in yielded], ["real.txt"])
+            self.assertTrue(any(s["path"].endswith("link.txt")
+                                for s in info.get("symlinks_skipped", [])))
+
+
+class Sha256RegularFileTests(unittest.TestCase):
+    def test_directory_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises((OSError, ValueError)):
+                advanced_audit.sha256_file(d)
+
+
+class SourcesLruEvictionTests(unittest.TestCase):
+    def test_least_recently_seen_evicted(self):
+        engine = ids_engine.IDSEngine()
+        engine.max_sources = 2
+        for i, src in enumerate(("10.0.0.1", "10.0.0.2", "10.0.0.3"), start=1):
+            engine.ingest({"timestamp": i, "src_ip": src, "dst_ip": "10.0.0.254",
+                           "dst_port": 80, "protocol": "tcp"})
+        self.assertNotIn("10.0.0.1", engine.sources)
+        self.assertIn("10.0.0.3", engine.sources)
+
+
+class ActiveJobGuardTests(unittest.TestCase):
+    def test_set_get_round_trip(self):
+        web_monitor.set_active_job_id("job-xyz")
+        self.assertEqual(web_monitor.get_active_job_id(), "job-xyz")
+        web_monitor.set_active_job_id(None)
+        self.assertIsNone(web_monitor.get_active_job_id())
+
+
+class QuarantineCorruptBaselineTests(unittest.TestCase):
+    def test_corrupt_baseline_quarantined_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "baseline.json"
+            path.write_text("{ this is not valid json", encoding="utf-8")
+            with patch.object(agent_service, "snapshot",
+                              return_value={"endpoint": {"findings": []}, "files": []}):
+                result = agent_service.run_once(str(path))
+            quarantined = [p for p in os.listdir(d) if ".corrupt-" in p]
+            self.assertEqual(len(quarantined), 1)
+            # the corrupt bytes are preserved, and a fresh valid baseline now exists
+            self.assertIn("not valid json", (Path(d) / quarantined[0]).read_text(encoding="utf-8"))
+            json.loads(path.read_text(encoding="utf-8"))
+            self.assertIn("quarantined", " ".join(result["comparison"]["indicators"]))
+
+
+class CaptureBpfParamTests(unittest.TestCase):
+    def test_capture_events_has_default_bpf(self):
+        params = inspect.signature(packet_capture.capture_events).parameters
+        self.assertIn("bpf", params)
+        self.assertEqual(params["bpf"].default, "ip")
+
+
+class GatewayProtectTests(unittest.TestCase):
+    def test_gateway_never_blocked(self):
+        with patch.object(firewall_adapters, "_default_gateways", return_value={"198.51.100.1"}):
+            self.assertTrue(firewall_adapters.is_protected_address("198.51.100.1"))
+            self.assertFalse(firewall_adapters.is_protected_address("203.0.113.9"))
+
+
+class UnixStartupTests(unittest.TestCase):
+    def test_returns_list_without_crash(self):
+        self.assertIsInstance(endpoint_audit.collect_unix_startup(timeout=2), list)
+
+
+# Round 7: fifth reviewer (essential bugs) --------------------------------
+import sqlite3
+
+
+class ScanPortsValidationTests(unittest.TestCase):
+    def _opts(self, ports):
+        return {"targets": "10.0.0.0/24", "profile": "standard", "ports": ports,
+                "timeout": 0.8, "retries": 1, "min_severity": "INFO", "udp_ports": ""}
+
+    def test_named_presets_and_lists_accepted(self):
+        for ports in ("common", "all", "22,80", "1-1024"):
+            web_monitor.validate_scan_options(self._opts(ports))  # must not raise
+
+    def test_bad_ports_rejected(self):
+        for ports in ("abc", "70000"):
+            with self.assertRaises(ValueError):
+                web_monitor.validate_scan_options(self._opts(ports))
+
+
+class BaselineNameReTests(unittest.TestCase):
+    def test_trailing_newline_rejected(self):
+        with self.assertRaises(ValueError):
+            web_monitor.resolve_baseline_path("a.json\n")
+
+    def test_plain_name_accepted(self):
+        # a valid name must not raise (returns a path under WEB_DATA_DIR)
+        self.assertTrue(str(web_monitor.resolve_baseline_path("a.json")))
+
+
+class HttpsNoDowngradeTests(unittest.TestCase):
+    def test_tls_on_http_port_not_reprobed_plain(self):
+        tls_modes = []
+        def fake_check_http(ip, port, use_tls, timeout, add):
+            tls_modes.append(use_tls)
+            return "Server: nginx"
+        with patch.object(netaudit, "grab_banner", return_value=""), \
+             patch.object(netaudit, "probe_service_signature", return_value=""), \
+             patch.object(netaudit, "port_speaks_tls", return_value=True), \
+             patch.object(netaudit, "check_tls", return_value=True), \
+             patch.object(netaudit, "check_http", side_effect=fake_check_http):
+            netaudit.analyze_host("10.0.0.1", [8080], 1)
+        # opportunistic TLS check happens with use_tls=True; the plain re-check (False)
+        # must NOT run, otherwise the https result is downgraded.
+        self.assertIn(True, tls_modes)
+        self.assertNotIn(False, tls_modes)
+
+
+class OptionSuppliedTests(unittest.TestCase):
+    def test_glued_and_equals_forms(self):
+        for argv in (["netaudit", "-p80"], ["netaudit", "--ports=80"], ["netaudit", "-t200"]):
+            with patch.object(sys, "argv", argv):
+                self.assertTrue(netaudit._option_was_supplied("-p", "--ports", "-t", "--threads"),
+                                argv)
+        with patch.object(sys, "argv", ["netaudit", "10.0.0.0/24"]):
+            self.assertFalse(netaudit._option_was_supplied("-p", "--ports"))
+
+
+class IdsStorageAlertFieldsTests(unittest.TestCase):
+    def test_confidence_risk_status_round_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = ids_storage.open_store(Path(d) / "ids.sqlite3")
+            ids_storage.save_alert(db, {"id": "a1", "created": 1.0, "severity": "HIGH",
+                                        "rule_id": "R", "source": "10.0.0.1", "title": "t",
+                                        "evidence": {}, "action": "alert-only",
+                                        "confidence": "HIGH", "risk_score": 88.0, "status": "Needs Review"})
+            got = ids_storage.list_alerts(db)[0]
+            db.close()
+            self.assertEqual(got["confidence"], "HIGH")
+            self.assertEqual(got["risk_score"], 88.0)
+            self.assertEqual(got["status"], "Needs Review")
+
+    def test_migration_adds_columns_to_old_db(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "old.sqlite3")
+            old = sqlite3.connect(path)
+            old.execute("CREATE TABLE ids_alerts (id TEXT PRIMARY KEY, created REAL, severity TEXT, rule_id TEXT, source TEXT, title TEXT, evidence_json TEXT, action TEXT)")
+            old.execute("INSERT INTO ids_alerts VALUES ('x',1,'LOW','R','1.1.1.1','t','{}','none')")
+            old.commit(); old.close()
+            db = ids_storage.open_store(path)  # must ALTER, not crash
+            rows = ids_storage.list_alerts(db)
+            db.close()
+            self.assertEqual(len(rows), 1)
+            self.assertIn("confidence", rows[0])
+
+
+class SnapshotSymlinkContainmentTests(unittest.TestCase):
+    def test_symlink_to_outside_not_hashed(self):
+        with tempfile.TemporaryDirectory() as d:
+            outside = Path(d) / "secret.txt"
+            outside.write_text("top secret", encoding="utf-8")
+            root = Path(d) / "root"
+            root.mkdir()
+            link = root / "escape.txt"
+            try:
+                link.symlink_to(outside)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlink creation needs privileges on this platform")
+            info = {}
+            records = advanced_audit.snapshot_files([str(root)], info=info)
+            self.assertEqual(records, [])  # the symlink target was not hashed
+            self.assertTrue(info.get("symlinks_skipped"))
+
+
+class HelpStructureTests(unittest.TestCase):
+    """The --help / --version output must be a clean, structured reference."""
+
+    def _run(self, argv):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with patch.object(sys, "argv", argv):
+            with self.assertRaises(SystemExit) as ctx:
+                with redirect_stdout(buf):
+                    netaudit.main()
+        self.assertEqual(ctx.exception.code, 0)
+        return buf.getvalue()
+
+    def test_version_flag(self):
+        out = self._run(["netaudit", "--version"])
+        self.assertIn("netaudit 1.0.0", out)
+
+    def test_help_has_clean_synopsis_not_the_sprawling_usage(self):
+        out = self._run(["netaudit", "--help"])
+        self.assertIn("usage: netaudit [OPTIONS] [TARGET ...]", out)
+        # argparse's auto usage would list every flag on the usage line; it must not.
+        self.assertNotIn("[-h] [--version] [--prefix", out)
+
+    def test_help_sections_present(self):
+        out = self._run(["netaudit", "--help"])
+        for heading in ("WHAT IT DOES", "WHAT IT NEVER DOES", "QUICK START",
+                        "Help & version:", "Target selection:",
+                        "Port & protocol scanning:", "Detection checks:",
+                        "Reporting & output:", "Automation & integration:",
+                        "Convenience presets:", "Safety:",
+                        "EXAMPLES", "EXIT CODES", "SEE ALSO"):
+            self.assertIn(heading, out)
+
+    def test_help_documents_detection_only_and_exit_codes(self):
+        out = self._run(["netaudit", "--help"])
+        self.assertIn("Detection and enumeration only", out)
+        self.assertIn("2  at least one CRITICAL finding", out)
+        self.assertIn("3  at least one HIGH finding", out)
+
+
+class CliHelpConsistencyTests(unittest.TestCase):
+    """All three CLIs must expose --version/--help and agree on the version."""
+
+    def _run(self, module, argv):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with patch.object(sys, "argv", argv):
+            with self.assertRaises(SystemExit) as ctx:
+                with redirect_stdout(buf):
+                    module.main()
+        self.assertEqual(ctx.exception.code, 0)
+        return buf.getvalue()
+
+    def test_version_matches_pyproject(self):
+        toml = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+        import re
+        m = re.search(r'^version\s*=\s*"([^"]+)"', toml, re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(netaudit.VERSION, m.group(1))
+
+    def test_all_entrypoints_report_the_same_version(self):
+        import agent_service
+        for module, prefix in ((netaudit, "netaudit"), (web_monitor, "netaudit-web"),
+                               (agent_service, "netaudit-agent")):
+            out = self._run(module, [prefix, "--version"])
+            self.assertIn(f"{prefix} {netaudit.VERSION}", out)
+
+    def test_web_and_agent_help_have_structured_sections(self):
+        import agent_service
+        web = self._run(web_monitor, ["netaudit-web", "--help"])
+        self.assertIn("WHAT IT IS", web)
+        self.assertIn("QUICK START", web)
+        self.assertIn("SECURITY", web)
+        agent = self._run(agent_service, ["netaudit-agent", "--help"])
+        self.assertIn("WHAT IT DOES", agent)
+        self.assertIn("COMPARISON", agent)
+        self.assertIn("QUICK START", agent)
+
+
 if __name__ == "__main__":
     unittest.main()

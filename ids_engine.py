@@ -16,8 +16,13 @@ import math
 from collections import defaultdict, deque
 from dataclasses import dataclass
 
+import security_audit
 
 MODES = ("detect", "recommend", "temporary-block", "enforce")
+
+# Single source of truth for "suspicious service ports" - reuse the scanner's table
+# instead of a diverging hardcoded tuple, so the IDS and the endpoint audit agree.
+SUSPICIOUS_PORT_SET = frozenset(security_audit.SUSPICIOUS_PORTS)
 
 # Strings that mean "not set" when a normalized event carries auth_failed as text.
 # bool("false") is True in Python, so a raw bool() cast turned the literal string
@@ -97,6 +102,9 @@ class IDSEngine:
         # dedupe key) previously had no ceiling at all.
         self.max_sources = 10000
         self.max_last_alert = 10000
+        # Track the last event time per source so the cap evicts the LEAST-recently-seen
+        # source (LRU), not the one that merely happened to be inserted first.
+        self._source_last = {}
         self.lock = threading.Lock()
 
     def ingest(self, event):
@@ -129,6 +137,7 @@ class IDSEngine:
         with self.lock:
             self.events.append(dict(event))
             history = self.sources[src]
+            self._source_last[src] = now
             # (timestamp, dst_port, dst_ip, auth_failed) - the destination and the
             # auth-failure flag are needed so sweep/brute-force are computed per
             # destination and by real failures, not by total event count.
@@ -156,8 +165,10 @@ class IDSEngine:
         """Cap the per-source history and the dedupe cache so long-running use
         cannot grow them without limit. Caller must hold self.lock."""
         while len(self.sources) > self.max_sources:
-            oldest = next(iter(self.sources))
-            del self.sources[oldest]
+            # Evict the least-recently-seen source, not the first-inserted one.
+            lru = min(self._source_last, key=self._source_last.get) if self._source_last else next(iter(self.sources))
+            self.sources.pop(lru, None)
+            self._source_last.pop(lru, None)
         if len(self.last_alert) > self.max_last_alert:
             stale = [key for key, stamp in self.last_alert.items()
                      if now - stamp > self.cooldown_seconds * 2]
@@ -205,7 +216,7 @@ class IDSEngine:
         if auth_failed and failures >= 5:
             alerts.append(Alert("AUTH-BRUTE-FORCE", "HIGH", src, "Repeated authentication failures",
                                 {"failures": failures, "destination": f"{dst}:{port}"}, "HIGH"))
-        if int(event["dst_port"]) in (23, 2323, 4444, 5555, 31337):
+        if int(event["dst_port"]) in SUSPICIOUS_PORT_SET:
             alerts.append(Alert("NET-SUSPICIOUS-PORT", "MEDIUM", src, "Connection to suspicious service port",
                                 {"destination": f"{dst}:{event['dst_port']}", "protocol": event["protocol"]}, "MEDIUM"))
         if self.disabled_rules:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a .deb for Debian / Ubuntu / Mint (architecture-independent).
+# Builds a .deb for Debian and Debian-based systems (architecture-independent).
 #
 #   packaging/build-deb.sh                 -> dist/netaudit_<version>_all.deb
 #   DEB_MAINTAINER='Name <you@example.org>' packaging/build-deb.sh
@@ -14,7 +14,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 DEB="$HERE/debian"
 
-command -v dpkg-deb >/dev/null || { echo "[!] dpkg-deb not found (run this on Debian/Ubuntu)"; exit 1; }
+command -v dpkg-deb >/dev/null || { echo "[!] dpkg-deb not found (run this on a Debian-based system)"; exit 1; }
 
 VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/pyproject.toml" | head -1)}"
 [ -n "$VERSION" ] || { echo "[!] could not read the version from pyproject.toml"; exit 1; }

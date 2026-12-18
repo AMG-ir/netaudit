@@ -116,6 +116,10 @@ SCAN_OPTION_KEYS = frozenset({
 })
 STATE_LOCK = threading.Lock()
 SESSION_LOCK = threading.Lock()
+# Serialises SQLite history writes on their own lock, so a slow disk write no longer
+# holds STATE_LOCK (which /api/status and other reads need). The in-memory HISTORY is
+# mutated under STATE_LOCK; only the persisted snapshot is written under this lock.
+HISTORY_DB_LOCK = threading.Lock()
 HISTORY_FILE = STATE_DIR / "web_history.json"
 HISTORY_DB = STATE_DIR / "web_history.sqlite3"
 IDS_DB = STATE_DIR / "ids.sqlite3"
@@ -156,6 +160,17 @@ JOBS = {}
 MAX_JOBS = 50
 ACTIVE_JOB_ID = None
 JOB_LOCK = threading.Lock()
+
+
+def set_active_job_id(job_id):
+    global ACTIVE_JOB_ID
+    with JOB_LOCK:
+        ACTIVE_JOB_ID = job_id
+
+
+def get_active_job_id():
+    with JOB_LOCK:
+        return ACTIVE_JOB_ID
 # OSV ecosystems the dashboard will query. Bounding this prevents an arbitrary
 # client string from reaching the advisory-fetch logic / outbound request.
 CVE_ECOSYSTEMS = {"PyPI", "npm", "Go", "crates.io", "RubyGems", "Maven", "Hex",
@@ -385,21 +400,28 @@ def load_web_history():
         connection.close()
 
 
-def save_web_history():
-    connection = open_history_db()
-    try:
-        connection.execute("DELETE FROM scan_history")
-        connection.executemany(
-            "INSERT INTO scan_history "
-            "(id, created, target, scanned, hosts, findings, options_json, report_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [(entry["id"], entry["created"], entry["target"], entry["scanned"],
-              entry["hosts"], entry["findings"], json.dumps(entry["options"], ensure_ascii=False),
-              json.dumps(entry["report"], ensure_ascii=False)) for entry in HISTORY[:20]],
-        )
-        connection.commit()
-    finally:
-        connection.close()
+def save_web_history(rows=None):
+    # rows defaults to a snapshot of the current in-memory history taken under
+    # STATE_LOCK; callers that already hold a snapshot (record_history) pass it in so
+    # the disk write never happens while STATE_LOCK is held.
+    if rows is None:
+        with STATE_LOCK:
+            rows = list(HISTORY[:20])
+    with HISTORY_DB_LOCK:
+        connection = open_history_db()
+        try:
+            connection.execute("DELETE FROM scan_history")
+            connection.executemany(
+                "INSERT INTO scan_history "
+                "(id, created, target, scanned, hosts, findings, options_json, report_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [(entry["id"], entry["created"], entry["target"], entry["scanned"],
+                  entry["hosts"], entry["findings"], json.dumps(entry["options"], ensure_ascii=False),
+                  json.dumps(entry["report"], ensure_ascii=False)) for entry in rows[:20]],
+            )
+            connection.commit()
+        finally:
+            connection.close()
 
 
 def record_history(report, options):
@@ -416,7 +438,10 @@ def record_history(report, options):
     }
     with STATE_LOCK:
         HISTORY.insert(0, entry)
-        save_web_history()
+        del HISTORY[20:]
+        snapshot = list(HISTORY)
+    # Persist OUTSIDE STATE_LOCK so /api/status and other reads are not blocked on disk.
+    save_web_history(snapshot)
     return entry
 
 
@@ -642,7 +667,6 @@ def job_view(job):
 
 
 def job_worker():
-    global ACTIVE_JOB_ID
     while True:
         job_id, options, cancel_event = JOB_QUEUE.get()
         with JOB_LOCK:
@@ -651,7 +675,11 @@ def job_worker():
                 JOB_QUEUE.task_done()
                 continue
             job["status"] = "running"
-        ACTIVE_JOB_ID = job_id
+        set_active_job_id(job_id)
+        # Reset the module-level fallback cancel flag at job start so a previously-set
+        # (never-cleared) CANCEL_EVENT cannot instantly abort a fresh scan that runs via
+        # the global default. Per-job cancel uses its own event.
+        CANCEL_EVENT.clear()
         update_state(status="running", job_id=job_id, phase="starting", progress=0,
                      message="اسکن در حال آماده‌سازی است", report=None, error=None, log=[])
         try:
@@ -680,7 +708,7 @@ def job_worker():
             update_state(status="error", phase="error", message="اسکن با خطا متوقف شد",
                          error=str(error), report=None, job_id=job_id)
         finally:
-            ACTIVE_JOB_ID = None
+            set_active_job_id(None)
             JOB_QUEUE.task_done()
 
 
@@ -740,7 +768,7 @@ def _is_within(target, root):
 def resolve_baseline_path(name):
     """Map a requested baseline *file name* to a path inside WEB_DATA_DIR."""
     name = DEFAULT_AGENT_BASELINE if name in (None, "") else name
-    if not isinstance(name, str) or not BASELINE_NAME_RE.match(name):
+    if not isinstance(name, str) or not BASELINE_NAME_RE.fullmatch(name):
         raise ValueError(
             "baseline must be a plain file name ending in .json (letters, digits, '.', '_' "
             "and '-' only, no folders). It is stored in the dashboard data directory.")
@@ -868,27 +896,19 @@ def validate_scan_options(options):
         value = options.get(key, "")
         if not isinstance(value, str) or len(value) > limit:
             raise ValueError(f"{key} is too long or invalid")
-    # ports/udp_ports are comma lists of single ports or a-b ranges; validate each so a
-    # bad or out-of-range token is rejected here, not silently dropped in the worker.
+    # Validate ports/udp_ports through the scanner's own parser so named presets
+    # ("common", "all") and ranges ("1-1024") are accepted exactly as the CLI accepts
+    # them. A hand-rolled numeric-only check here previously rejected the form's default
+    # ports=common with a 400. PortSpecError (a ValueError subclass) is surfaced as a
+    # clean 400 message.
     for key in ("ports", "udp_ports"):
-        for token in str(options.get(key, "")).split(","):
-            token = token.strip()
-            if not token:
-                continue
-            bounds = token.split("-")
-            if len(bounds) == 1:
-                numbers = bounds
-            elif len(bounds) == 2:
-                numbers = bounds
-            else:
-                raise ValueError(f"{key} has an invalid range: {token!r}")
-            for number in numbers:
-                try:
-                    port = int(number)
-                except ValueError:
-                    raise ValueError(f"{key} must be ports/ranges, got {token!r}")
-                if not 1 <= port <= 65535:
-                    raise ValueError(f"{key} port out of range: {port}")
+        spec = options.get(key, "")
+        if not spec:
+            continue
+        try:
+            netaudit.parse_ports(str(spec))
+        except netaudit.PortSpecError as exc:
+            raise ValueError(f"{key}: {exc}")
     for key in ("udp", "check_shares", "check_upnp", "fingerprint_os", "mac_lookup",
                 "check_default_creds", "history", "skip_discovery", "audit"):
         if key in options and not isinstance(options[key], bool):
@@ -1238,7 +1258,12 @@ class MonitorHandler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
-        if self.path == "/api/login":
+        # Parse once and compare on parsed.path everywhere. Previously the first few
+        # POST routes matched the RAW self.path (which still carries the query string),
+        # so e.g. POST /api/login?x=1 fell through to 404 while other routes used
+        # parsed.path - an inconsistent, overlapping matching.
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/login":
             try:
                 client_ip = self.client_address[0]
                 if not login_allowed(client_ip):
@@ -1265,7 +1290,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
             except Exception:
                 self.send_json({"error": "Invalid request"}, 400)
             return
-        if self.path == "/api/change-password":
+        if parsed.path == "/api/change-password":
             if not self.require_auth(write=True, role="admin", allow_pending_change=True):
                 return
             try:
@@ -1280,7 +1305,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 audit_log("password-change", ip=self.client_address[0], result="failure")
                 self.client_error(error)
             return
-        if self.path == "/api/logout":
+        if parsed.path == "/api/logout":
             token = session_from_request(self)
             if token:
                 with SESSION_LOCK:
@@ -1292,10 +1317,9 @@ class MonitorHandler(BaseHTTPRequestHandler):
             return
         if not self.require_auth(write=True):
             return
-        parsed = urlparse(self.path)
         if parsed.path == "/api/cancel":
             requested_id = parse_qs(parsed.query).get("id", [""])[0]
-            target_id = requested_id or ACTIVE_JOB_ID
+            target_id = requested_id or get_active_job_id()
             with JOB_LOCK:
                 job = JOBS.get(target_id)
                 if not job or job["status"] not in ("queued", "running"):
@@ -1306,7 +1330,9 @@ class MonitorHandler(BaseHTTPRequestHandler):
                     job["status"] = "cancelled"
                     job["phase"] = "cancelled"
                     job["message"] = "اسکن قبل از اجرا لغو شد"
-            if target_id == ACTIVE_JOB_ID:
+            # Re-read under the lock rather than trusting the earlier value, which the
+            # worker may have changed while the cancel was being processed.
+            if target_id == get_active_job_id():
                 update_state(message="درخواست لغو اسکن ثبت شد", job_id=target_id)
             self.send_json({"ok": True, "job_id": target_id})
             return
@@ -1445,9 +1471,26 @@ def main():
     global SECURE_COOKIES, INTEGRITY_ROOTS, IDS_AGENT
     parser = argparse.ArgumentParser(
         prog="netaudit-web",
-        description="NetAudit authenticated local web monitor",
-        epilog="Run --set-password once before starting. The dashboard provides Network Scan, White-Hat Audit, Endpoint/Advanced Audit, IDS/IPS alerts and rules, live progress, history, filters, and JSON/CSV/SARIF/PDF/HTML exports. HTTPS is available with --certfile and --keyfile."
+        description=(
+            "NetAudit - authenticated local web dashboard.\n\n"
+            "WHAT IT IS\n"
+            "  A single-file, password-protected web UI for running scans and\n"
+            "  audits, browsing history, exporting reports and (optionally) the\n"
+            "  experimental IDS capture. Binds to 127.0.0.1 by default.\n\n"
+            "QUICK START\n"
+            "  netaudit-web --set-password    set the login password, then exit\n"
+            "  netaudit-web                   start the dashboard on :8765\n\n"
+            "SECURITY\n"
+            "  Credentials are PBKDF2-hashed; changing the password invalidates\n"
+            "  all sessions. For anything beyond localhost, put a reverse proxy\n"
+            "  (TLS) in front, or pass --certfile/--keyfile for direct HTTPS."
+        ),
+        epilog="Exports: JSON/CSV/SARIF/PDF/HTML. Full docs: https://github.com/AMG-ir/netaudit",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--version", action="version",
+                        version=f"%(prog)s {netaudit.VERSION}",
+                        help="show the version and exit")
     parser.add_argument("--host", default="127.0.0.1",
                         help="bind address; keep 127.0.0.1 for local-only access, or use 0.0.0.0 on a trusted LAN")
     parser.add_argument("--port", type=int, default=8765,

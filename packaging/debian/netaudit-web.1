@@ -1,27 +1,80 @@
-.TH NETAUDIT-WEB 1 "2026" "netaudit" "User Commands"
+.TH NETAUDIT-WEB 1 "2026" "netaudit 1.0.0" "User Commands"
 .SH NAME
 netaudit\-web \- local web dashboard for netaudit
 .SH SYNOPSIS
 .B netaudit\-web
-[\fB\-\-host\fR \fIADDR\fR] [\fB\-\-port\fR \fIN\fR] [\fB\-\-certfile\fR \fIPEM\fR \fB\-\-keyfile\fR \fIPEM\fR]
+[\fB\-\-host\fR \fIADDR\fR] [\fB\-\-port\fR \fIN\fR]
+.br
+.B netaudit\-web
+[\fB\-\-certfile\fR \fIPEM\fR \fB\-\-keyfile\fR \fIPEM\fR] [\fB\-\-secure\-cookies\fR]
 .br
 .B netaudit\-web \-\-set\-password
 .SH DESCRIPTION
-Password-protected dashboard for running scans and audits and browsing their
-history. It listens on 127.0.0.1:8765 by default.
+Password-protected web dashboard for starting network scans and local audits,
+browsing their history, exporting reports and (optionally) running the
+experimental IDS capture. It is a single-file HTTP server with a nonce-based
+Content-Security-Policy and PBKDF2-hashed credentials.
+.SS "Security notes"
+.TP
+It listens on
+.B 127.0.0.1:8765
+by default. Bind to anything else only behind a reverse proxy that adds TLS.
+.TP
+The first run prints a random bootstrap password to the terminal; change it
+with
+.B \-\-set\-password
+or from the dashboard. Changing the password invalidates all existing sessions.
+.TP
+When
+.B \-\-certfile
+and
+.B \-\-keyfile
+are given, the dashboard serves HTTPS and enforces TLS 1.2 or newer.
+.SH OPTIONS
+.TP
+.BI \-\-host " ADDR"
+Address to bind (default: 127.0.0.1).
+.TP
+.BI \-\-port " N"
+Port to listen on (default: 8765).
+.TP
+.B \-\-set\-password
+Interactively set or change the dashboard password, then exit.
+.TP
+.BI \-\-certfile " PEM"
+TLS certificate PEM file. Enables HTTPS when combined with
+.BR \-\-keyfile .
+.TP
+.BI \-\-keyfile " PEM"
+TLS private-key PEM file. Required with
+.BR \-\-certfile .
+.TP
+.B \-\-secure\-cookies
+Mark session cookies
+.B Secure
+(send only over HTTPS). Use this when serving TLS.
+.TP
+.BI \-\-integrity\-root " DIR"
+Directory the dashboard is allowed to hash for file-integrity checks
+(repeatable).
 .SH FILES
 .TP
-.I ~/.local/state/netaudit/
-State (password record, history) for a normal user. Honours $XDG_STATE_HOME.
+.B ~/.local/state/netaudit/
+State (password record, history, audit log) for a normal user. Honours
+.BR $XDG_STATE_HOME .
 .TP
-.I /var/lib/netaudit/
+.B /var/lib/netaudit/
 State when run as root.
 .SH ENVIRONMENT
 .TP
 .B NETAUDIT_STATE_DIR
-Use this directory for state instead.
+Use this directory for state instead of the default location.
 .TP
 .B NETAUDIT_INTEGRITY_ROOTS
-Directories the dashboard may hash for file-integrity checks (path-separated).
-.SH SEE ALSO
-.BR netaudit (1)
+Directories the dashboard may hash for file-integrity checks (path-separated),
+as an alternative to repeated
+.B \-\-integrity\-root
+flags.
+.SH "SEE ALSO"
+.BR netaudit (1),
+.BR netaudit-agent (1)

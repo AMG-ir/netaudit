@@ -13,6 +13,7 @@ import ipaddress
 import json
 import os
 import re
+import stat
 from pathlib import Path
 
 
@@ -21,26 +22,52 @@ MAX_HASH_BYTES = 64 * 1024 * 1024
 
 def sha256_file(path, max_bytes=MAX_HASH_BYTES):
     path = Path(path)
-    size = path.stat().st_size
-    if size > max_bytes:
-        raise ValueError(f"refusing to hash oversized file: {path}")
-    digest = hashlib.sha256()
+    # Open once, then fstat the SAME descriptor and read through it. The previous
+    # path.stat() + separate open() was a TOCTOU window: the file (or a symlink) could
+    # be swapped between the size check and the read. Using the fd for both closes it,
+    # and S_ISREG refuses to hash directories/FIFOs/sockets reached via the name.
     with path.open("rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"refusing to hash non-regular file: {path}")
+        if info.st_size > max_bytes:
+            raise ValueError(f"refusing to hash oversized file: {path}")
+        digest = hashlib.sha256()
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
-    return {"path": str(path), "size": size, "sha256": digest.hexdigest()}
+    return {"path": str(path), "size": info.st_size, "sha256": digest.hexdigest()}
 
 
-def _iter_files(path):
-    """Yield the regular files under path, in a stable order, without loading the whole tree."""
-    if path.is_file():
+def _record_symlink(info, candidate):
+    """Note a symlink instead of hashing through it (which would follow an arbitrary
+    target the operator did not intend and reintroduce a TOCTOU)."""
+    if info is None or len(info.setdefault("symlinks_skipped", [])) >= 1000:
+        return
+    try:
+        target = os.readlink(str(candidate))
+    except OSError:
+        target = None
+    info["symlinks_skipped"].append({"path": str(candidate), "target": target})
+
+
+def _iter_files(path, info=None):
+    """Yield the regular files under path, in a stable order, without loading the whole tree.
+
+    Symlinks are NOT followed or hashed - they are recorded in info so a tampered
+    link is visible to the operator rather than silently hashing whatever it points at.
+    """
+    if path.is_symlink():
+        _record_symlink(info, path)
+    elif path.is_file():
         yield path
     elif path.is_dir():
         for root, directories, names in os.walk(str(path), followlinks=False):
             directories.sort()
             for name in sorted(names):
                 candidate = Path(root) / name
-                if candidate.is_file():  # skips sockets, FIFOs and broken links
+                if candidate.is_symlink():
+                    _record_symlink(info, candidate)
+                elif candidate.is_file():  # skips sockets, FIFOs and broken links
                     yield candidate
 
 
@@ -55,7 +82,7 @@ def snapshot_files(paths, max_files=5000, info=None):
     records = []
     truncated = False
     for raw in paths:
-        for candidate in _iter_files(Path(raw)):
+        for candidate in _iter_files(Path(raw), info):
             if len(records) >= max_files:
                 truncated = True
                 break

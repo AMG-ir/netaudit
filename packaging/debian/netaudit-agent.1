@@ -1,15 +1,61 @@
-.TH NETAUDIT-AGENT 1 "2026" "netaudit" "User Commands"
+.TH NETAUDIT-AGENT 1 "2026" "netaudit 1.0.0" "User Commands"
 .SH NAME
 netaudit\-agent \- read-only endpoint snapshot and change agent
 .SH SYNOPSIS
 .B netaudit\-agent
-[\fB\-\-baseline\fR \fIFILE\fR] [\fB\-\-interval\fR \fISECONDS\fR] [\fB\-\-path\fR \fIDIR\fR ...] [\fB\-\-once\fR]
+[\fB\-\-baseline\fR \fIFILE\fR] [\fB\-\-interval\fR \fISECONDS\fR]
+.br
+.B netaudit\-agent
+[\fB\-\-path\fR \fIDIR\fR]... [\fB\-\-once\fR] [\fB\-\-include\-process\-args\fR]
 .SH DESCRIPTION
-Collects listening ports, processes and (optionally) file hashes, compares them
-with a stored baseline and reports changes. It only reads; it never changes the
-system. The package ships a systemd unit, \fBnetaudit\-agent.service\fR, that is
-not enabled automatically:
+Collects listening ports, processes and (optionally) file hashes on the local
+machine, compares them with a stored baseline and reports changes: new or
+removed listeners, changed services and modified files. It only reads; it never
+changes the system.
+.SS "How comparison works"
+Listeners are matched by
+.B address:port
+(a service restart that only changes its PID is not reported as a change), and
+processes are matched as an
+.B identity set
+, so a second instance of the same program is not counted as a new one.
+File-integrity hashing skips symlinks (they are recorded, not followed) so a
+tampered link does not silently hash an out-of-tree file.
+.SH OPTIONS
+.TP
+.BI \-\-baseline " FILE"
+Baseline file to store and compare against (default:
+netaudit-agent-baseline.json). A corrupt baseline is quarantined to a
+.B .corrupt-*
+copy and reported rather than silently overwritten.
+.TP
+.BI \-\-interval " SECONDS"
+Seconds between snapshots when running as a daemon (default: 300).
+.TP
+.BI \-\-path " DIR"
+File or directory to include in the integrity baseline (repeatable).
+.TP
+.B \-\-once
+Collect a single snapshot, print the result and exit.
+.TP
+.B \-\-include\-process\-args
+Include full process command-line arguments in the snapshot. More detail, but
+these can contain secrets, so it is off by default.
+.SH "SYSTEMD SERVICE"
+The package ships a
+.B netaudit\-agent.service
+unit that is
+.B not
+enabled automatically. To start it:
 .PP
 .B systemctl enable \-\-now netaudit\-agent
-.SH SEE ALSO
-.BR netaudit (1)
+.SH FILES
+.TP
+.B /var/lib/netaudit/
+Baseline location when run as the packaged service (root).
+.TP
+.B ~/.local/state/netaudit/
+Baseline location for a normal user.
+.SH "SEE ALSO"
+.BR netaudit (1),
+.BR netaudit-web (1)

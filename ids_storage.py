@@ -41,10 +41,24 @@ def normalize_rule(rule):
             "action": action, "threshold": threshold, "allowlist": allowlist}
 
 
+_ALERT_COLUMNS = ("id", "created", "severity", "rule_id", "source", "title",
+                  "evidence_json", "action", "confidence", "risk_score", "status")
+
+
+def _ensure_alert_columns(db):
+    """Add the confidence/risk_score/status columns to an ids_alerts table created by an
+    older version, so upgrading an existing DB keeps its rows instead of losing them."""
+    existing = {row[1] for row in db.execute("PRAGMA table_info(ids_alerts)").fetchall()}
+    for column in ("confidence", "risk_score", "status"):
+        if column not in existing:
+            db.execute(f"ALTER TABLE ids_alerts ADD COLUMN {column}")
+
+
 def open_store(path, check_same_thread=True):
     db = sqlite3.connect(path, timeout=5, check_same_thread=check_same_thread)
     db.execute("PRAGMA journal_mode=WAL")
-    db.execute("CREATE TABLE IF NOT EXISTS ids_alerts (id TEXT PRIMARY KEY, created REAL, severity TEXT, rule_id TEXT, source TEXT, title TEXT, evidence_json TEXT, action TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS ids_alerts (id TEXT PRIMARY KEY, created REAL, severity TEXT, rule_id TEXT, source TEXT, title TEXT, evidence_json TEXT, action TEXT, confidence TEXT, risk_score REAL, status TEXT)")
+    _ensure_alert_columns(db)
     db.execute("CREATE TABLE IF NOT EXISTS ids_rules (rule_id TEXT PRIMARY KEY, enabled INTEGER, action TEXT, threshold INTEGER, allowlist_json TEXT, updated REAL)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_ids_alerts_created ON ids_alerts(created)")
     db.commit()
@@ -64,18 +78,25 @@ def prune_alerts(db, keep=MAX_ALERTS):
 
 
 def save_alert(db, alert, keep=MAX_ALERTS):
-    db.execute("INSERT OR REPLACE INTO ids_alerts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-               (alert["id"], alert.get("created", time.time()), alert.get("severity"),
-                alert.get("rule_id"), alert.get("source"), alert.get("title"),
-                json.dumps(alert.get("evidence", {}), ensure_ascii=False), alert.get("action")))
+    db.execute(
+        "INSERT OR REPLACE INTO ids_alerts "
+        "(id, created, severity, rule_id, source, title, evidence_json, action, confidence, risk_score, status) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (alert["id"], alert.get("created", time.time()), alert.get("severity"),
+         alert.get("rule_id"), alert.get("source"), alert.get("title"),
+         json.dumps(alert.get("evidence", {}), ensure_ascii=False), alert.get("action"),
+         alert.get("confidence"), alert.get("risk_score"), alert.get("status")))
     db.commit()
     prune_alerts(db, keep)
 
 
 def list_alerts(db, limit=100):
-    rows = db.execute("SELECT id,created,severity,rule_id,source,title,evidence_json,action FROM ids_alerts ORDER BY created DESC LIMIT ?", (max(1, min(int(limit), 1000)),)).fetchall()
+    rows = db.execute(
+        "SELECT id,created,severity,rule_id,source,title,evidence_json,action,confidence,risk_score,status "
+        "FROM ids_alerts ORDER BY created DESC LIMIT ?", (max(1, min(int(limit), 1000)),)).fetchall()
     return [{"id": row[0], "created": row[1], "severity": row[2], "rule_id": row[3],
-             "source": row[4], "title": row[5], "evidence": json.loads(row[6]), "action": row[7]} for row in rows]
+             "source": row[4], "title": row[5], "evidence": json.loads(row[6]), "action": row[7],
+             "confidence": row[8], "risk_score": row[9], "status": row[10]} for row in rows]
 
 
 def upsert_rule(db, rule):

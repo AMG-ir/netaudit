@@ -98,6 +98,7 @@ def collect_snapshot(timeout=8, include_args=False):
         if _available("systemctl"):
             snapshot["services"] = run_readonly_command(["systemctl", "list-units", "--type=service", "--all", "--no-pager"], timeout).splitlines()
         snapshot["scheduled_tasks"] = collect_unix_persistence()
+        snapshot["startup"] = collect_unix_startup(timeout)
     return snapshot
 
 
@@ -147,6 +148,40 @@ def collect_unix_persistence():
         elif item.is_dir():
             records.extend(str(child) for child in item.iterdir() if child.is_file())
     return records
+
+
+def collect_unix_startup(timeout=8):
+    """Enumerate common Linux persistence/autostart locations (read-only).
+
+    Previously snapshot["startup"] stayed empty on Linux, so the persistence check was
+    effectively a no-op there. This collects enabled systemd units, init.d scripts,
+    /etc/rc.local, and per-user autostart .desktop entries. Bounded and best-effort."""
+    items = []
+    if _available("systemctl"):
+        enabled = run_readonly_command(
+            ["systemctl", "list-unit-files", "--type=service", "--state=enabled", "--no-legend"], timeout)
+        for line in enabled.splitlines():
+            name = line.split()[0].strip() if line.split() else ""
+            if name:
+                items.append({"type": "systemd-enabled", "target": name})
+    initd = Path("/etc/init.d")
+    if initd.is_dir():
+        try:
+            items.extend({"type": "init.d", "target": str(child)}
+                         for child in sorted(initd.iterdir()) if child.is_file())
+        except OSError:
+            pass
+    rc_local = Path("/etc/rc.local")
+    if rc_local.exists():
+        items.append({"type": "rc.local", "target": str(rc_local)})
+    autostart = Path.home() / ".config" / "autostart"
+    if autostart.is_dir():
+        try:
+            items.extend({"type": "autostart", "target": str(child)}
+                         for child in sorted(autostart.glob("*.desktop")))
+        except OSError:
+            pass
+    return items[:500]
 
 
 def analyze_snapshot(snapshot):
