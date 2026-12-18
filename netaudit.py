@@ -67,6 +67,19 @@ QUIET = False  # set from --quiet in main(); every status/progress message below
 def log(*a, **kw):
     if not QUIET:
         print(*a, **kw)
+
+
+def confirm(prompt):
+    """Ask a yes/no confirmation. In a non-interactive context (cron, CI, piped
+    stdin) input() raises EOFError, which previously produced a raw traceback. Exit
+    with a clear instruction to pass -y instead."""
+    try:
+        return input(prompt).strip().lower() == "y"
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("\n[!] No interactive terminal available for the confirmation prompt. "
+                 "Re-run with -y/--yes to proceed non-interactively (only for networks you "
+                 "are authorized to test).")
+
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -166,8 +179,8 @@ COMMON_PORTS = {
     1723: "pptp", 3306: "mysql", 3389: "rdp", 5432: "postgres", 5900: "vnc",
     6379: "redis", 8080: "http-alt", 8443: "https-alt", 9200: "elasticsearch",
     27017: "mongodb",
-    # Expanded beyond the original ~25-port list (still far short of nmap's
-    # top-1000, but covers a meaningfully wider slice of commonly-seen services
+    # Expanded beyond the original ~25-port list (still far short of a full
+    # scanner's top-1000, but covers a meaningfully wider slice of commonly-seen services
     # - web/dev servers, directory/identity services, containers, message
     # queues, monitoring, databases, and a few frequently-targeted misc ports.
     20: "ftp-data", 79: "finger", 88: "kerberos", 119: "nntp", 179: "bgp",
@@ -553,10 +566,10 @@ def os_fingerprint_ttl(ip, timeout):
     Linux/Unix commonly starts at TTL 64, Windows at 128, many routers at 255.
     Needs the system 'ping' binary; returns None if unavailable or no reply.
     """
-    ping_cmd = ["ping", "-n" if sys.platform.startswith("win") else "-c", "1",
-                "-w" if sys.platform.startswith("win") else "-W",
-                str(int(timeout * 1000)) if sys.platform.startswith("win") else str(max(1, int(timeout) + 1)),
-                ip]
+    # Reuse ping_command() so the reply-wait flag is correct per platform. The old
+    # inline command passed `-W <seconds>` on macOS/BSD, where `-W` is milliseconds,
+    # so the wait was ~1 ms and the fingerprint always returned None there.
+    ping_cmd = ping_command(ip, timeout)
     try:
         r = subprocess.run(ping_cmd, capture_output=True, text=True, timeout=timeout + 3)
     except Exception:
@@ -1730,7 +1743,18 @@ def load_history(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        # Corrupt (not merely missing) history: save a copy before returning {},
+        # otherwise the next save_history() overwrites it and the user's data is
+        # lost with no trace. Warn so it is not silent.
+        try:
+            backup = f"{path}.corrupt-{int(time.time())}"
+            shutil.copy2(path, backup)
+            log(f"[!] History file {path} is corrupt; kept a copy at {backup} and starting fresh.")
+        except OSError:
+            log(f"[!] History file {path} is corrupt and could not be backed up; starting fresh.")
+        return {}
+    except OSError:
         return {}
 
 
@@ -1796,24 +1820,30 @@ def diff_against_history(report, history, scope):
         prev = scope_hist.get(h["ip"])
         cur_ports = set(h["services"].keys())
         if prev is None:
+            # No baseline yet: old_ports is empty so security_audit treats this as
+            # "first observation" rather than flagging every port as newly opened.
             changes.append({"ip": h["ip"], "new_ports": sorted(cur_ports), "closed_ports": [],
-                             "first_seen": True, "host_down": False, "back_online": False})
+                            "old_ports": [], "first_seen": True, "host_down": False, "back_online": False})
             continue
         prev_ports = set(prev.get("ports", []))
         new_ports = sorted(cur_ports - prev_ports)
         closed_ports = sorted(prev_ports - cur_ports)
+        # old_ports is the baseline the change-detection pass needs; without it the
+        # "Newly observed network service" finding could never fire from a real scan.
         was_down = prev.get("down", False)
         if was_down:
             changes.append({"ip": h["ip"], "new_ports": new_ports, "closed_ports": [],
-                             "first_seen": False, "host_down": False, "back_online": True})
+                            "old_ports": sorted(prev_ports),
+                            "first_seen": False, "host_down": False, "back_online": True})
         elif new_ports or closed_ports:
             changes.append({"ip": h["ip"], "new_ports": new_ports, "closed_ports": closed_ports,
-                             "first_seen": False, "host_down": False, "back_online": False})
+                            "old_ports": sorted(prev_ports),
+                            "first_seen": False, "host_down": False, "back_online": False})
 
     for ip, prev in scope_hist.items():
         if ip not in seen_ips and not prev.get("down"):
-            changes.append({"ip": ip, "new_ports": [], "closed_ports": [],
-                             "first_seen": False, "host_down": True, "back_online": False})
+            changes.append({"ip": ip, "new_ports": [], "closed_ports": [], "old_ports": [],
+                            "first_seen": False, "host_down": True, "back_online": False})
     return changes
 
 
@@ -2339,8 +2369,8 @@ examples:
   Advanced local audit with file integrity:
       netaudit --advanced-audit --integrity-path ./app -o advanced-report.json
 
-exit codes:
-  0  ran fine, nothing above INFO severity found
+  exit codes:
+    0  ran fine, no HIGH or CRITICAL finding (MEDIUM/LOW/INFO also exit 0)
   1  usage/runtime error (bad --ports value, unreadable config, etc.)
   2  at least one CRITICAL finding
   3  at least one HIGH finding (no CRITICAL)
@@ -2424,7 +2454,10 @@ Full documentation: https://github.com/AMG-ir/netaudit
     g_check.add_argument("--integrity-path", action="append", default=[], metavar="PATH",
                      help="file or directory to hash for --advanced-audit; repeatable")
     g_check.add_argument("--advisories", metavar="JSON",
-                     help="local JSON advisory list for --advanced-audit")
+                      help="local JSON advisory list for --advanced-audit")
+    g_check.add_argument("--baseline", metavar="JSON",
+                      help="a previous --advanced-audit / agent JSON report to diff the "
+                           "current file-integrity snapshot against (enables file_integrity.diff)")
 
     g_report = ap.add_argument_group("reporting & output")
     g_report.add_argument("-o", "--output", metavar="FILE", help="save JSON report to this file")
@@ -2509,8 +2542,20 @@ Full documentation: https://github.com/AMG-ir/netaudit
             if args.advisories:
                 with open(args.advisories, "r", encoding="utf-8") as handle:
                     advisories = json.load(handle)
+            # Build advisory-matchable service records from what was actually detected
+            # (previously hardcoded to [], so --advisories never matched anything).
+            services = advanced_audit.services_from_listeners(
+                result.get("snapshot", {}).get("listeners", []))
+            # Load the prior snapshot's file list so file_integrity.diff is computed
+            # (previously never passed, so diff was always None).
+            previous_files = None
+            if args.baseline:
+                with open(args.baseline, "r", encoding="utf-8") as handle:
+                    prior = json.load(handle)
+                previous_files = (prior.get("file_integrity", {}) or {}).get("current")
             result = advanced_audit.build_agent_report(
-                result, files=files, services=[], advisories=advisories,
+                result, files=files, previous_files=previous_files,
+                services=services, advisories=advisories,
             )
         if args.output:
             with open(args.output, "w", encoding="utf-8") as handle:
@@ -2603,19 +2648,19 @@ Full documentation: https://github.com/AMG-ir/netaudit
         # visible even under --quiet - only -y skips it, never -q by itself.
         print("This tool must only be run against networks/devices you own or are")
         print("explicitly authorized to test. Scanning others without permission is illegal.")
-        if input(f"Scan {target_display} - is this YOUR OWN network (or do you have written "
-                 f"permission)? [y/N] ").lower() != "y":
+        if not confirm(f"Scan {target_display} - is this YOUR OWN network (or do you have written "
+                       f"permission)? [y/N] "):
             sys.exit("Aborted.")
     if args.check_default_creds and not args.yes:
-        if input("Confirm: only test default credentials on YOUR OWN devices? [y/N] ").lower() != "y":
+        if not confirm("Confirm: only test default credentials on YOUR OWN devices? [y/N] "):
             sys.exit("Aborted.")
     if args.auto_install_tools and not args.yes:
-        if input("This may run 'sudo apt/dnf/...' and/or 'pip install' to add missing tools. "
-                  "Proceed? [y/N] ").lower() != "y":
+        if not confirm("This may run 'sudo apt/dnf/...' and/or 'pip install' to add missing tools. "
+                       "Proceed? [y/N] "):
             sys.exit("Aborted.")
     if args.install_cron and not args.yes:
-        if input(f"This will add a crontab entry running this scan on schedule "
-                 f"'{args.install_cron}'. Proceed? [y/N] ").lower() != "y":
+        if not confirm(f"This will add a crontab entry running this scan on schedule "
+                       f"'{args.install_cron}'. Proceed? [y/N] "):
             sys.exit("Aborted.")
 
     max_hosts = None if args.max_hosts == 0 else args.max_hosts
@@ -2815,10 +2860,9 @@ Full documentation: https://github.com/AMG-ir/netaudit
                       f"to the cron job to avoid putting the token in crontab as plaintext.")
         install_cron(args.install_cron, cron_args)
 
-    # Exit code reflects the worst finding severity, so NetAudit can be used
-    # in cron/CI/monitoring contexts that branch on the result instead of
-    # always getting exit 0 regardless of what was found:
-    #   0 = ran fine, nothing above INFO found
+    # Exit code reflects the worst HIGH-or-above finding, so NetAudit can be used
+    # in cron/CI/monitoring contexts that branch on the result:
+    #   0 = ran fine, no HIGH or CRITICAL finding (MEDIUM/LOW/INFO still exit 0)
     #   2 = at least one CRITICAL finding
     #   3 = at least one HIGH finding (no CRITICAL)
     # (plain errors like a bad --ports value already exit 1 via sys.exit(str) above)

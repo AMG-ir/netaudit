@@ -7,21 +7,38 @@ import sqlite3
 import time
 
 
-def open_store(path):
-    db = sqlite3.connect(path, timeout=5)
+MAX_ALERTS = 5000
+
+
+def open_store(path, check_same_thread=True):
+    db = sqlite3.connect(path, timeout=5, check_same_thread=check_same_thread)
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("CREATE TABLE IF NOT EXISTS ids_alerts (id TEXT PRIMARY KEY, created REAL, severity TEXT, rule_id TEXT, source TEXT, title TEXT, evidence_json TEXT, action TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS ids_rules (rule_id TEXT PRIMARY KEY, enabled INTEGER, action TEXT, threshold INTEGER, allowlist_json TEXT, updated REAL)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_ids_alerts_created ON ids_alerts(created)")
     db.commit()
     return db
 
 
-def save_alert(db, alert):
+def prune_alerts(db, keep=MAX_ALERTS):
+    """Delete the oldest alerts beyond `keep` so a long-running agent cannot grow
+    the ids_alerts table without limit. Keeps the newest `keep` rows: the boundary
+    is the keep-th newest (OFFSET keep-1), and older rows are removed."""
+    db.execute(
+        "DELETE FROM ids_alerts WHERE created < "
+        "(SELECT created FROM ids_alerts ORDER BY created DESC LIMIT 1 OFFSET ?)",
+        (max(0, int(keep) - 1),),
+    )
+    db.commit()
+
+
+def save_alert(db, alert, keep=MAX_ALERTS):
     db.execute("INSERT OR REPLACE INTO ids_alerts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                (alert["id"], alert.get("created", time.time()), alert.get("severity"),
                 alert.get("rule_id"), alert.get("source"), alert.get("title"),
                 json.dumps(alert.get("evidence", {}), ensure_ascii=False), alert.get("action")))
     db.commit()
+    prune_alerts(db, keep)
 
 
 def list_alerts(db, limit=100):

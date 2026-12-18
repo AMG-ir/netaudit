@@ -99,12 +99,39 @@ def collect_snapshot(timeout=8, include_args=False):
 
 
 def parse_unix_listeners(text):
+    """Parse `ss -lntup` / `netstat -lntup` output into local listener records.
+
+    The previous regex only matched wildcard bind addresses (`*`, `0.0.0.0`,
+    `[::]`), so a service bound to loopback - exactly the Redis/Memcached/DB
+    cases this agent is meant to surface - was silently dropped, and the real
+    address and owning PID were thrown away. This version keeps the actual
+    bind address (including 127.0.0.1 / ::1) and the PID when `ss` reports it.
+    """
     listeners = []
-    pattern = re.compile(r"(?:LISTEN|UNCONN).*?\s(?:\*|0\.0\.0\.0|\[::\]|::):([0-9]+)")
+    seen = set()
+    # Local "address:port" token. IPv6 is bracketed by ss (`[::1]:6379`); IPv4
+    # and wildcards are bare. The peer column uses `*` for the port, so the
+    # `\d+` requirement keeps this anchored on the local address (first match).
+    local_re = re.compile(
+        r"(?:^|\s)(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<v4>[0-9.]+)|(?P<wild>\*|::)):(?P<port>\d+)")
+    pid_re = re.compile(r"pid=(\d+)")
     for line in str(text).splitlines():
-        match = pattern.search(line)
-        if match:
-            listeners.append({"address": "*", "port": int(match.group(1)), "pid": None})
+        if "LISTEN" not in line and "UNCONN" not in line:
+            continue
+        match = local_re.search(line)
+        if not match:
+            continue
+        address = match.group("v6") or match.group("v4") or match.group("wild") or "*"
+        if address in ("*", "0.0.0.0", "::", "[::]"):
+            address = "*"
+        port = int(match.group("port"))
+        pid_match = pid_re.search(line)
+        pid = int(pid_match.group(1)) if pid_match else None
+        key = (address, port, pid)
+        if key in seen:
+            continue
+        seen.add(key)
+        listeners.append({"address": address, "port": port, "pid": pid})
     return listeners
 
 

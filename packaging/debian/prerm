@@ -1,9 +1,14 @@
 #!/bin/sh
 set -e
-# Stop (but never touch the enablement of) the optional agent service.
+# Stop the optional agent service. On full removal also disable it, otherwise the
+# enablement symlink (multi-user.target.wants/netaudit-agent.service) is left
+# pointing at a unit file that no longer exists.
 if [ "$1" = "remove" ] || [ "$1" = "upgrade" ]; then
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl stop netaudit-agent.service >/dev/null 2>&1 || true
+        if [ "$1" = "remove" ]; then
+            systemctl disable netaudit-agent.service >/dev/null 2>&1 || true
+        fi
     fi
 fi
 exit 0

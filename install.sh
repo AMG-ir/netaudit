@@ -4,7 +4,7 @@
 # Installs NetAudit into its own isolated virtual environment (so it never
 # fights your system Python's packages, and uninstalling is just deleting a
 # folder), then symlinks the `netaudit` command into /usr/local/bin so you
-# can run it from anywhere - the same experience as installing nmap with
+# can run it from anywhere - the same experience as installing any tool with
 # your package manager.
 #
 # To UPDATE an existing install: pull the latest code, then just re-run this
@@ -41,23 +41,44 @@ if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; 
     exit 1
 fi
 
-if [ -d "$INSTALL_DIR" ]; then
+# A directory existing - or even a bin/pip symlink being present - does NOT mean
+# there is a usable venv: a previous failed/partial install can leave /opt/netaudit
+# without a working pip, and the next step would fail with "bin/pip: No such file
+# or directory" (seen on Arch). Probe the venv the only way that matters - can its
+# python import pip?
+if [ -x "$INSTALL_DIR/bin/python" ] && "$INSTALL_DIR/bin/python" -c 'import pip' >/dev/null 2>&1; then
     echo "[*] Existing install found at $INSTALL_DIR - updating in place ..."
 else
-    echo "[*] Creating a virtual environment at $INSTALL_DIR ..."
-    python3 -m venv "$INSTALL_DIR"
+    if [ -d "$INSTALL_DIR" ]; then
+        echo "[!] $INSTALL_DIR exists but has no usable virtual environment - recreating it ..."
+        # `python3 -m venv <dir>` on an EXISTING directory does not repair it: it
+        # skips components that are already there, so a missing bin/pip stays
+        # missing. --clear forces a clean rebuild of the environment.
+        python3 -m venv --clear "$INSTALL_DIR"
+    else
+        python3 -m venv "$INSTALL_DIR"
+    fi
+    # Some distros ship venv without pip (no ensurepip / missing python3-venv).
+    # Bootstrap pip explicitly so the installs below have something to run.
+    if ! "$INSTALL_DIR/bin/python" -m pip --version >/dev/null 2>&1; then
+        "$INSTALL_DIR/bin/python" -m ensurepip --upgrade
+    fi
 fi
 
 echo "[*] Installing NetAudit (with PDF report support) ..."
-"$INSTALL_DIR/bin/pip" install --upgrade pip -q
+# Use `python -m pip`, not the bin/pip entry-point: the module form always targets
+# this venv's interpreter and survives a broken/absent bin/pip script.
+"$INSTALL_DIR/bin/python" -m pip install --upgrade pip -q
 # --upgrade --force-reinstall matters for updates: pip's default behavior is
 # to skip reinstalling a local package if the installed version string hasn't
 # changed, even if the actual code has - which would silently make this
 # script a no-op on update if nobody remembered to bump the version in
 # pyproject.toml. Forcing it means re-running this script always picks up
 # whatever is in the working tree right now, version bump or not.
-"$INSTALL_DIR/bin/pip" install --upgrade --force-reinstall --no-deps -q "$SCRIPT_DIR"
-"$INSTALL_DIR/bin/pip" install -q "$SCRIPT_DIR"[pdf]
+"$INSTALL_DIR/bin/python" -m pip install --upgrade --force-reinstall --no-deps -q "$SCRIPT_DIR"
+# Quote the whole path+extra: unquoted "$SCRIPT_DIR"[pdf] would be glob-expanded
+# (a path containing [ ] or * would break, and the extra must reach pip verbatim).
+"$INSTALL_DIR/bin/python" -m pip install -q "${SCRIPT_DIR}[pdf]"
 
 echo "[*] Linking $BIN_LINK -> $INSTALL_DIR/bin/netaudit ..."
 ln -sf "$INSTALL_DIR/bin/netaudit" "$BIN_LINK"

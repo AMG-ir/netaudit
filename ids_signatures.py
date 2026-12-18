@@ -12,7 +12,11 @@ def inspect_metadata(event):
     alerts = []
     if port in (22, 2222) and re.search(r"SSH-1\.\d", text, re.I):
         alerts.append({"rule_id": "SSH-LEGACY-PROTOCOL", "severity": "HIGH", "title": "Legacy SSH protocol", "confidence": "HIGH"})
-    if port in (80, 8080, 8000, 443) and re.search(r"(?:union\s+select|\.\./|<script|cmd=|powershell)", text, re.I):
+    # Only plaintext HTTP ports. 443 carries TLS: its ciphertext is effectively
+    # random bytes and would occasionally match the pattern by chance (a HIGH false
+    # positive roughly once per ~10k packets). Inspecting encrypted traffic as text
+    # is meaningless, so 443 is excluded here.
+    if port in (80, 8080, 8000) and re.search(r"(?:union\s+select|\.\./|<script|cmd=|powershell)", text, re.I):
         alerts.append({"rule_id": "HTTP-SUSPICIOUS-PATTERN", "severity": "HIGH", "title": "Suspicious HTTP request pattern", "confidence": "MEDIUM"})
     if port == 53 and len(text) > 180:
         alerts.append({"rule_id": "DNS-LONG-QUERY", "severity": "MEDIUM", "title": "Potential DNS tunneling indicator", "confidence": "LOW"})

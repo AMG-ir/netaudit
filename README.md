@@ -1,9 +1,11 @@
 # NetAudit
 
-A single-file Python network scanner and weakness analyzer. Standard library
-only (plus optional `reportlab` for PDF reports). Scans a network, identifies
-what's open, flags common misconfigurations, and reports findings by severity
-with a plain-language fix for each one.
+A Python network scanner and weakness analyzer. Standard library only (plus
+optional `reportlab` for PDF reports). The scanner core is `netaudit.py`; it is
+joined by focused modules for the security/endpoint/advanced audit layers, the
+IDS/IPS engine, firewall adapters, the read-only agent, and the web dashboard.
+Scans a network, identifies what's open, flags common misconfigurations, and
+reports findings by severity with a plain-language fix for each one.
 
 **This is a detection/enumeration tool, not an exploitation tool.** It reports
 what is reachable and misconfigured; it does not attempt to break into
@@ -18,7 +20,7 @@ through wordlists.
 > illegal in most jurisdictions. The tool asks for confirmation before running
 > unless you pass `-y`.
 
-## Installing (system-wide, like `nmap`)
+## Installing (system-wide command)
 
 ```bash
 git clone https://github.com/AMG-ir/netaudit.git && cd netaudit
@@ -28,8 +30,7 @@ sudo ./install.sh
 This builds an isolated virtual environment under `/opt/netaudit` (so it never
 touches your system Python packages) and symlinks the `netaudit` command into
 `/usr/local/bin` (plus a `netaudit-web` command for the dashboard), the same way
-installing `nmap` from a package manager gives you an `nmap` command from
-anywhere. After that:
+a package-manager install gives you a command available from anywhere. After that:
 
 ```bash
 netaudit --help
@@ -38,14 +39,14 @@ netaudit 192.168.1.0/24 --all
 
 To remove it: `sudo ./uninstall.sh`.
 
-### Debian / Ubuntu / Kali: install the `.deb`
+### Debian / Ubuntu / Mint: install the `.deb`
 
 ```bash
 packaging/build-deb.sh                      # builds dist/netaudit_<version>_all.deb
 sudo apt install ./dist/netaudit_*_all.deb  # apt pulls in python3 and the recommended tools
 ```
 
-This is the nmap-style install: `netaudit`, `netaudit-web` and `netaudit-agent`
+This is the package-manager-style install: `netaudit`, `netaudit-web` and `netaudit-agent`
 land in `/usr/bin`, man pages are installed (`man netaudit`), and `apt remove
 netaudit` / `apt purge netaudit` cleans up (purge also deletes root's dashboard
 state in `/var/lib/netaudit`; per-user state under `~/.local/state/netaudit`
@@ -331,6 +332,15 @@ persistent service.
 
 ### IDS/IPS operation
 
+> **Status: prototype / experimental.** The IDS pipeline (capture → engine →
+> storage → dashboard) is wired and tested, but detection is port- and
+> metadata-heuristic based, not a tuned production ruleset, and packet capture
+> needs Scapy plus raw-socket privileges. Treat alerts as leads to review, not
+> verdicts. `enforce`/`temporary-block` are best-effort: the nftables rule is
+> inserted before `ct state established accept`, but blocking an already-open
+> flow, IPv6 paths, and your own gateway/DNS/management IPs are **not** fully
+> handled — keep an allowlist and stay on Detect until you have validated it.
+
 `ids_engine.py` supports `detect`, `recommend`, `temporary-block`, and
 `enforce` modes. `ids_agent.py` connects normalized capture events to the
 engine and SQLite alert storage. `packet_capture.py` requires Scapy plus the
@@ -346,6 +356,15 @@ built-in protection - it does **not** know your gateway, DNS server, or any
 other address you rely on, so add those to your own allowlist before enabling
 `enforce` mode on a live network.
 
+### CVE / advisory matching
+
+> **Status: prototype / experimental.** `cve_database.py` fetches OSV data and
+`advanced_audit.match_cve_advisories` matches caller-supplied advisories of the
+shape `{"product","below","cve"}`, but the OSV cache uses a different schema and
+port-derived services carry **no version**, so end-to-end advisory matching does
+not yet produce results on its own. Supply versioned software inventory and a
+versioned advisory list yourself, or treat this path as not-yet-functional.
+
 Run `netaudit --help` for the full categorized list, with examples and exit codes.
 
 ## Exit codes
@@ -355,7 +374,7 @@ of always getting exit `0`:
 
 | Code | Meaning |
 |---|---|
-| `0` | Ran fine, nothing above INFO severity found |
+| `0` | Ran fine, no HIGH or CRITICAL finding (MEDIUM/LOW/INFO also exit `0`) |
 | `1` | A usage/runtime error (bad `--ports` value, can't read config, etc.) |
 | `2` | At least one CRITICAL finding |
 | `3` | At least one HIGH finding (no CRITICAL) |

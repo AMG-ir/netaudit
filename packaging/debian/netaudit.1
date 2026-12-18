@@ -18,8 +18,8 @@ ones: \fB\-\-all\fR, \fB\-\-profile\fR quick|standard|deep, \fB\-\-audit\fR,
 \fB\-\-history\fR, \fB\-\-endpoint\-audit\fR, \fB\-\-ignore\fR \fISPEC\fR,
 \fB\-\-install\-cron\fR \fISCHEDULE\fR, \fB\-y\fR, \fB\-q\fR.
 .SH EXIT STATUS
-0 nothing above INFO was found; 2 at least one CRITICAL finding; 3 at least one
-HIGH finding (and no CRITICAL); 1 on errors.
+0 no HIGH or CRITICAL finding (MEDIUM/LOW/INFO also exit 0); 2 at least one CRITICAL
+finding; 3 at least one HIGH finding (and no CRITICAL); 1 on errors.
 .SH SEE ALSO
 .BR netaudit\-web (1),
 .BR netaudit\-agent (1),

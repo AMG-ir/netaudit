@@ -1,0 +1,474 @@
+﻿"""Regression tests for the 19 review fixes.
+
+Each test targets a specific bug that was found in review and confirms it is now
+closed. Run with the rest of the suite via unittest.
+"""
+
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+# Point web_monitor's writable state at a temp dir BEFORE importing it so the
+# tests never touch the source tree or a real install.
+_TMP_STATE = tempfile.mkdtemp(prefix="netaudit-bugfix-state-")
+import os
+os.environ["NETAUDIT_STATE_DIR"] = _TMP_STATE
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import firewall_adapters
+import endpoint_audit
+import ids_engine
+import ids_storage
+import ids_agent
+import ids_signatures
+import advanced_audit
+import security_audit
+import netaudit
+import web_monitor
+
+
+class _FakeResult:
+    def __init__(self, stdout):
+        self.stdout = stdout
+        self.stderr = ""
+        self.returncode = 0
+
+
+# Bug 1 -------------------------------------------------------------------
+class FirewallHandleMatchTests(unittest.TestCase):
+    def test_exact_address_not_substring(self):
+        out = ("chain input {\n"
+               "  ip saddr 10.0.0.10 drop handle 7\n"
+               "  ip saddr 10.0.0.1 drop handle 9\n"
+               "}\n")
+        runner = lambda cmd, **kw: _FakeResult(out)
+        # 10.0.0.1 must return its OWN handle (9), not 10.0.0.10's (7).
+        self.assertEqual(firewall_adapters.find_rule_handle("10.0.0.1", runner=runner), "9")
+        self.assertEqual(firewall_adapters.find_rule_handle("10.0.0.10", runner=runner), "7")
+
+    def test_cidr_prefix_is_not_matched(self):
+        out = "ip saddr 10.0.0.128/25 drop handle 3\n"
+        runner = lambda cmd, **kw: _FakeResult(out)
+        self.assertIsNone(firewall_adapters.find_rule_handle("10.0.0.1", runner=runner))
+
+
+# Bug 5 -------------------------------------------------------------------
+class UnixListenerTests(unittest.TestCase):
+    def test_loopback_pid_and_address_captured(self):
+        sample = (
+            "Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
+            "tcp LISTEN 0 128 127.0.0.1:6379 0.0.0.0:* users:((\"redis\",pid=1234,fd=6))\n"
+            "tcp LISTEN 0 128 [::1]:11211 [::]:* users:((\"memcached\",pid=2345,fd=3))\n"
+            "tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=3456,fd=3))\n"
+        )
+        by_port = {l["port"]: l for l in endpoint_audit.parse_unix_listeners(sample)}
+        self.assertEqual(by_port[6379]["address"], "127.0.0.1")
+        self.assertEqual(by_port[6379]["pid"], 1234)
+        self.assertEqual(by_port[11211]["address"], "::1")
+        self.assertEqual(by_port[11211]["pid"], 2345)
+        self.assertEqual(by_port[22]["address"], "*")  # 0.0.0.0 normalised to wildcard
+
+
+# Bug 9 -------------------------------------------------------------------
+class EngineHonestActionTests(unittest.TestCase):
+    def test_temporary_block_without_enforcer_does_not_claim_a_block(self):
+        engine = ids_engine.IDSEngine(mode="temporary-block", threshold=3)  # enforcer=None
+        alerts = []
+        for port in (80, 81, 82):
+            alerts = engine.ingest({"timestamp": 10, "src_ip": "10.0.0.5",
+                                    "dst_ip": "10.0.0.1", "dst_port": port, "protocol": "tcp"})
+        sweep = next(a for a in alerts if a["rule_id"] == "NET-PORT-SWEEP")
+        self.assertEqual(sweep["action"], "temporary-block-skipped:no-adapter")
+
+
+# Bug 3 -------------------------------------------------------------------
+class EngineSavedRuleTests(unittest.TestCase):
+    def test_apply_rules_disables_rule_and_merges_allowlist(self):
+        engine = ids_engine.IDSEngine(mode="detect")
+        engine.apply_rules([
+            {"rule_id": "NET-SUSPICIOUS-PORT", "enabled": False},
+            {"rule_id": "OTHER", "enabled": True, "allowlist": ["10.9.9.9"]},
+        ])
+        self.assertIn("NET-SUSPICIOUS-PORT", engine.disabled_rules)
+        self.assertIn("10.9.9.9", engine.allowlist)
+        alerts = engine.ingest({"timestamp": 1, "src_ip": "10.0.0.5",
+                                "dst_ip": "10.0.0.1", "dst_port": 4444, "protocol": "tcp"})
+        self.assertEqual(alerts, [])  # the only matching rule is disabled
+
+
+# Bug 16 ------------------------------------------------------------------
+class StorageRetentionTests(unittest.TestCase):
+    def test_save_alert_prunes_oldest_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = ids_storage.open_store(Path(d) / "ids.sqlite3")
+            try:
+                for i in range(30):
+                    ids_storage.save_alert(
+                        db, {"id": str(i), "created": i, "severity": "LOW", "rule_id": "R",
+                             "source": "s", "title": "t", "evidence": {}, "action": "a"}, keep=10)
+                alerts = ids_storage.list_alerts(db, 1000)
+                self.assertEqual({a["id"] for a in alerts}, {str(i) for i in range(20, 30)})
+            finally:
+                db.close()
+
+
+# Bug 6 -------------------------------------------------------------------
+class AdvancedAuditWiringTests(unittest.TestCase):
+    def test_services_and_previous_files_flow_through(self):
+        files = [{"path": "a", "sha256": "1"}, {"path": "b", "sha256": "2"}]
+        prev = [{"path": "a", "sha256": "9"}, {"path": "c", "sha256": "4"}]
+        services = advanced_audit.services_from_listeners(
+            [{"port": 22, "address": "*"}, {"port": 6379, "address": "127.0.0.1"}])
+        self.assertEqual([s["product"] for s in services], ["openssh", "redis"])
+        versioned = [{"service": "openssh", "product": "openssh", "version": "7.2"}]
+        advisories = [{"product": "openssh", "below": "9.0", "cve": "CVE-TEST"}]
+        result = advanced_audit.build_agent_report(
+            {"snapshot": {}, "findings": []}, files=files, previous_files=prev,
+            services=versioned, advisories=advisories)
+        self.assertIsNotNone(result["file_integrity"]["diff"])
+        self.assertIn("a", result["file_integrity"]["diff"]["changed"])
+        self.assertEqual(result["cve_matches"][0]["cve"], "CVE-TEST")
+
+
+# Bug 2 -------------------------------------------------------------------
+class ChangeDetectionIntegrationTests(unittest.TestCase):
+    def test_old_ports_enables_newly_observed_finding(self):
+        report = {"hosts": [{"ip": "10.0.0.1", "services": {80: {}, 443: {}}}], "changes": []}
+        changes = netaudit.diff_against_history(
+            {"hosts": [{"ip": "10.0.0.1", "services": {80: {}, 443: {}}}]},
+            {"scope": {"10.0.0.1": {"ports": [80], "down": False}}}, "scope")
+        with_old_ports = [c for c in changes if c.get("new_ports")]
+        self.assertTrue(with_old_ports and "old_ports" in with_old_ports[0])
+        security_audit.audit_report(report, changes)
+        titles = [f["title"] for f in report["hosts"][0]["findings"]]
+        self.assertIn("Newly observed network service", titles)
+
+
+# Bug 12 ------------------------------------------------------------------
+class JobBoundsTests(unittest.TestCase):
+    def test_prune_bounds_jobs_and_releases_reports(self):
+        web_monitor.JOBS.clear()
+        for i in range(web_monitor.MAX_JOBS + 20):
+            web_monitor.JOBS[f"j{i}"] = {"id": f"j{i}", "status": "complete",
+                                         "created": i, "completed": i, "report": {"big": True}}
+        with web_monitor.JOB_LOCK:
+            web_monitor._prune_jobs_locked()
+        self.assertLessEqual(len(web_monitor.JOBS), web_monitor.MAX_JOBS)
+        web_monitor.JOBS.clear()
+
+
+# Bug 11 ------------------------------------------------------------------
+class PasswordSessionTests(unittest.TestCase):
+    def test_change_password_invalidates_sessions(self):
+        web_monitor.write_auth_record("oldpassword123", must_change=False)
+        web_monitor.SESSIONS["tok"] = {"created": time.time(), "csrf": "x", "role": "admin"}
+        web_monitor.change_web_password("oldpassword123", "newpassword123")
+        self.assertEqual(web_monitor.SESSIONS, {})
+
+
+# Bug 14 ------------------------------------------------------------------
+class AuditLogTests(unittest.TestCase):
+    def test_audit_log_records_events_without_secrets(self):
+        web_monitor.audit_log("login", ip="127.0.0.1", result="success")
+        line = Path(web_monitor.AUDIT_LOG).read_text(encoding="utf-8").strip().splitlines()[-1]
+        record = json.loads(line)
+        self.assertEqual(record["event"], "login")
+        self.assertEqual(record["result"], "success")
+        self.assertNotIn("password", record)
+
+
+# Bug 8 -------------------------------------------------------------------
+class ConfirmNonInteractiveTests(unittest.TestCase):
+    def test_confirm_exits_cleanly_without_tty(self):
+        real_input, real_argv = __builtins__["input"] if isinstance(__builtins__, dict) else __builtins__.input, list(sys.argv)
+        try:
+            import builtins
+            builtins.input = lambda *a, **k: (_ for _ in ()).throw(EOFError())
+            with self.assertRaises(SystemExit) as ctx:
+                netaudit.confirm("proceed? ")
+            self.assertIn("-y", str(ctx.exception))
+        finally:
+            import builtins
+            builtins.input = real_input
+
+
+# Follow-up review fixes (round 2) --------------------------------------
+class IdsRestartTests(unittest.TestCase):
+    def test_agent_survives_stop_then_reuse(self):
+        # Bug: stop() closed the DB, so a second start/handle_event hit a closed
+        # connection (sqlite ProgrammingError). stop() must not close the store.
+        with tempfile.TemporaryDirectory() as d:
+            agent = ids_agent.IDSAgent(Path(d) / "ids.sqlite3", mode="detect")
+            try:
+                self.assertTrue(agent.handle_event(
+                    {"timestamp": 1, "src_ip": "10.0.0.2", "dst_ip": "10.0.0.1",
+                     "dst_port": 4444, "protocol": "tcp"}))
+                agent.stop()
+                # Must not raise; returns a list (possibly deduped to empty).
+                self.assertIsInstance(agent.handle_event(
+                    {"timestamp": 2, "src_ip": "10.0.0.3", "dst_ip": "10.0.0.1",
+                     "dst_port": 4444, "protocol": "tcp"}), list)
+            finally:
+                agent.close()
+
+
+class ApplyRulesRevertTests(unittest.TestCase):
+    def test_removed_rule_reverts_threshold_and_allowlist(self):
+        engine = ids_engine.IDSEngine(mode="detect", threshold=20)
+        base = engine.threshold
+        engine.apply_rules([{"rule_id": "NET-PORT-SWEEP", "enabled": True,
+                             "threshold": 5, "allowlist": ["10.1.1.1"]}])
+        self.assertEqual(engine.threshold, 5)
+        self.assertIn("10.1.1.1", engine.allowlist)
+        engine.apply_rules([])  # rule removed -> effects must revert
+        self.assertEqual(engine.threshold, base)
+        self.assertNotIn("10.1.1.1", engine.allowlist)
+
+    def test_unrelated_rule_threshold_does_not_change_sweep(self):
+        engine = ids_engine.IDSEngine(mode="detect", threshold=20)
+        engine.apply_rules([{"rule_id": "AUTH-BRUTE-FORCE", "enabled": True, "threshold": 5}])
+        self.assertEqual(engine.threshold, 20)
+
+
+class ListenerIdentityTests(unittest.TestCase):
+    def test_restart_only_changes_pid_is_not_a_diff(self):
+        old = [{"address": "127.0.0.1", "port": 6379, "pid": 1}]
+        new = [{"address": "127.0.0.1", "port": 6379, "pid": 2}]
+        self.assertEqual(advanced_audit.compare_identity_sets(
+            old, new, advanced_audit.listener_identity), {})
+        # a genuinely new listener is still detected
+        new2 = old + [{"address": "127.0.0.1", "port": 11211, "pid": 3}]
+        diff = advanced_audit.compare_identity_sets(old, new2, advanced_audit.listener_identity)
+        self.assertEqual(diff.get("added"), ["127.0.0.1:11211"])
+
+
+class SignatureTlsTests(unittest.TestCase):
+    def test_tls_payload_not_parsed_as_http(self):
+        self.assertEqual([h["rule_id"] for h in ids_signatures.inspect_metadata(
+            {"dst_port": 443, "metadata": "cmd=whoami"})], [])
+        self.assertIn("HTTP-SUSPICIOUS-PATTERN", [h["rule_id"] for h in ids_signatures.inspect_metadata(
+            {"dst_port": 80, "metadata": "cmd=whoami"})])
+
+
+class AuditLogSafetyTests(unittest.TestCase):
+    def test_audit_log_never_raises_when_target_unwritable(self):
+        real = web_monitor.AUDIT_LOG
+        try:
+            web_monitor.AUDIT_LOG = Path(_TMP_STATE) / "missing-sub" / "audit.log"
+            web_monitor.audit_log("login", ip="1.2.3.4", result="success")  # must not raise
+        finally:
+            web_monitor.AUDIT_LOG = real
+
+
+# Round 3: second reviewer's confirmed findings --------------------------
+from unittest.mock import patch
+
+
+class ArpDuplicateTests(unittest.TestCase):
+    def test_identical_rows_are_not_a_duplicate_ip(self):
+        rows = [{"ip": "10.0.0.5", "mac": "aa:bb"}, {"ip": "10.0.0.5", "mac": "aa:bb"}]
+        self.assertEqual(advanced_audit.analyze_arp_dhcp_observations(rows, [])["duplicate_ips"], [])
+
+    def test_two_macs_on_one_ip_is_a_duplicate(self):
+        rows = [{"ip": "10.0.0.5", "mac": "aa:bb"}, {"ip": "10.0.0.5", "mac": "cc:dd"}]
+        self.assertEqual(advanced_audit.analyze_arp_dhcp_observations(rows, [])["duplicate_ips"], ["10.0.0.5"])
+
+
+class NetstatUdpTests(unittest.TestCase):
+    def test_udp_socket_parsed_with_pid(self):
+        out = ("  Proto Local Address\n"
+               "  UDP    0.0.0.0:5353    *:*                          1234\n"
+               "  TCP    0.0.0.0:4444    0.0.0.0:0    LISTENING      99\n")
+        got = security_audit.parse_netstat_listeners(out)
+        self.assertEqual({g["port"] for g in got}, {5353, 4444})
+        self.assertEqual(next(g for g in got if g["port"] == 5353)["pid"], 1234)
+
+
+class FirewallBlockCommandTests(unittest.TestCase):
+    def test_insert_before_established_and_ipv6_family(self):
+        with patch("firewall_adapters.platform.system", return_value="Linux"):
+            v4 = firewall_adapters.block_command("198.51.100.7")
+            v6 = firewall_adapters.block_command("2001:db8::5")
+        self.assertEqual(v4[:2], ["nft", "insert"])
+        self.assertIn("ip", v4)
+        self.assertIn("ip6", v6)
+        self.assertNotIn("ip", v6)  # must use ip6, not ip, for IPv6
+
+
+class HistoryCorruptBackupTests(unittest.TestCase):
+    def test_corrupt_history_is_backed_up_not_silently_dropped(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "hist.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{ not valid json ")
+            self.assertEqual(netaudit.load_history(path), {})
+            backups = [p for p in os.listdir(d) if ".corrupt-" in p]
+            self.assertEqual(len(backups), 1)
+
+
+# Round 4: third reviewer's confirmed IDS findings ----------------------
+class PortSweepPerDestinationTests(unittest.TestCase):
+    def test_fanout_to_different_destinations_is_not_a_sweep(self):
+        engine = ids_engine.IDSEngine(mode="detect", threshold=3)
+        for i, dst in enumerate(("10.0.0.1", "10.0.0.2", "10.0.0.3")):
+            alerts = engine.ingest({"timestamp": 10 + i, "src_ip": "10.0.0.5",
+                                    "dst_ip": dst, "dst_port": 80 + i, "protocol": "tcp"})
+            self.assertNotIn("NET-PORT-SWEEP", [a["rule_id"] for a in alerts])
+
+    def test_many_ports_on_one_destination_is_a_sweep(self):
+        engine = ids_engine.IDSEngine(mode="detect", threshold=3)
+        result = []
+        for i, port in enumerate((80, 81, 82)):
+            result = engine.ingest({"timestamp": 10 + i, "src_ip": "10.0.0.6",
+                                    "dst_ip": "10.0.0.1", "dst_port": port, "protocol": "tcp"})
+        self.assertIn("NET-PORT-SWEEP", [a["rule_id"] for a in result])
+
+
+class BruteForceCountsFailuresTests(unittest.TestCase):
+    def test_normal_traffic_plus_one_failure_is_not_bruteforce(self):
+        engine = ids_engine.IDSEngine(mode="detect")
+        result = []
+        for i in range(4):
+            result = engine.ingest({"timestamp": 1 + i, "src_ip": "10.0.0.9",
+                                    "dst_ip": "10.0.0.1", "dst_port": 22, "protocol": "tcp"})
+        result = engine.ingest({"timestamp": 5, "src_ip": "10.0.0.9", "dst_ip": "10.0.0.1",
+                                "dst_port": 22, "protocol": "tcp", "auth_failed": True})
+        self.assertNotIn("AUTH-BRUTE-FORCE", [a["rule_id"] for a in result])
+
+    def test_five_actual_failures_trigger_bruteforce(self):
+        engine = ids_engine.IDSEngine(mode="detect")
+        result = []
+        for i in range(5):
+            result = engine.ingest({"timestamp": 1 + i, "src_ip": "10.0.0.10",
+                                    "dst_ip": "10.0.0.1", "dst_port": 22, "protocol": "tcp",
+                                    "auth_failed": True})
+        self.assertIn("AUTH-BRUTE-FORCE", [a["rule_id"] for a in result])
+        self.assertEqual(next(a for a in result if a["rule_id"] == "AUTH-BRUTE-FORCE")["evidence"]["failures"], 5)
+
+
+class LastAlertHardCapTests(unittest.TestCase):
+    def test_last_alert_is_capped_even_when_nothing_is_expired(self):
+        engine = ids_engine.IDSEngine(mode="detect", cooldown_seconds=1000)
+        engine.max_last_alert = 2
+        for i in range(8):
+            engine.ingest({"timestamp": 1 + i, "src_ip": f"10.0.0.{i}", "dst_ip": "10.0.0.1",
+                           "dst_port": 4444, "protocol": "tcp"})
+        self.assertLessEqual(len(engine.last_alert), 2)
+
+
+class EventValidationTests(unittest.TestCase):
+    def test_bad_fields_are_rejected(self):
+        engine = ids_engine.IDSEngine(mode="detect")
+        base = {"timestamp": 1, "src_ip": "10.0.0.5", "dst_ip": "10.0.0.1", "dst_port": 80, "protocol": "tcp"}
+        bad = [
+            {**base, "dst_ip": "999.999.999.999"},   # invalid destination
+            {**base, "dst_port": 0},                 # out of range
+            {**base, "dst_port": 70000},             # out of range
+            {**base, "protocol": "icmp"},            # unsupported
+            {**base, "timestamp": -5},               # non-positive
+            {**base, "timestamp": float("nan")},     # non-finite
+        ]
+        for event in bad:
+            with self.assertRaises(ValueError):
+                engine.ingest(event)
+
+
+class BlockResultReportedTests(unittest.TestCase):
+    def test_failed_block_is_not_reported_as_blocked(self):
+        class FailingEnforcer:
+            def block(self, address, ttl):
+                return False
+            def unblock(self, address):
+                return True
+        engine = ids_engine.IDSEngine(mode="enforce", enforcer=FailingEnforcer())
+        alerts = engine.ingest({"timestamp": 1, "src_ip": "10.0.0.5", "dst_ip": "10.0.0.1",
+                                "dst_port": 4444, "protocol": "tcp"})
+        self.assertTrue(alerts)
+        self.assertEqual(alerts[0]["action"], "enforce-failed")
+
+
+class AuthFailedStringTests(unittest.TestCase):
+    def test_false_string_is_not_a_failure(self):
+        engine = ids_engine.IDSEngine()
+        fired = []
+        for i in range(6):
+            alerts = engine.ingest({"timestamp": i + 1, "src_ip": "10.0.0.5", "dst_ip": "10.0.0.1",
+                                    "dst_port": 22, "protocol": "tcp", "auth_failed": "false"})
+            fired += [a["rule_id"] for a in alerts]
+        self.assertNotIn("AUTH-BRUTE-FORCE", fired)
+
+    def test_true_string_is_a_failure(self):
+        engine = ids_engine.IDSEngine()
+        fired = []
+        for i in range(6):
+            alerts = engine.ingest({"timestamp": i + 1, "src_ip": "10.0.0.5", "dst_ip": "10.0.0.1",
+                                    "dst_port": 22, "protocol": "tcp", "auth_failed": "true"})
+            fired += [a["rule_id"] for a in alerts]
+        self.assertIn("AUTH-BRUTE-FORCE", fired)
+
+
+class BeaconingPerDestinationTests(unittest.TestCase):
+    def test_fanout_to_different_destinations_is_not_a_beacon(self):
+        # Regular cadence but split across two destinations: neither destination
+        # alone reaches the 8-event periodicity threshold, so no beacon.
+        engine = ids_engine.IDSEngine()
+        fired = []
+        for i in range(8):
+            dst = "10.0.0.9" if i % 2 == 0 else "10.0.0.10"
+            alerts = engine.ingest({"timestamp": i + 1, "src_ip": "10.0.0.1", "dst_ip": dst,
+                                    "dst_port": 8080, "protocol": "tcp"})
+            fired += [a["rule_id"] for a in alerts]
+        self.assertNotIn("NET-BEACONING", fired)
+
+    def test_periodic_to_single_destination_is_a_beacon(self):
+        engine = ids_engine.IDSEngine()
+        fired = []
+        for i in range(1, 9):
+            alerts = engine.ingest({"timestamp": i + 1, "src_ip": "10.0.0.1", "dst_ip": "10.0.0.9",
+                                    "dst_port": 8080, "protocol": "tcp"})
+            fired += [a["rule_id"] for a in alerts]
+        self.assertIn("NET-BEACONING", fired)
+
+
+class BruteForcePerServiceTests(unittest.TestCase):
+    def test_failures_across_ports_do_not_aggregate(self):
+        # Four failures on SSH + four on HTTP = eight total, but no single service
+        # hit five, so this is not a brute force against one service.
+        engine = ids_engine.IDSEngine()
+        fired = []
+        for i in range(4):
+            a = engine.ingest({"timestamp": i + 1, "src_ip": "10.0.0.5", "dst_ip": "10.0.0.1",
+                               "dst_port": 22, "protocol": "tcp", "auth_failed": True})
+            fired += [x["rule_id"] for x in a]
+        for i in range(4, 8):
+            a = engine.ingest({"timestamp": i + 1, "src_ip": "10.0.0.5", "dst_ip": "10.0.0.1",
+                               "dst_port": 80, "protocol": "tcp", "auth_failed": True})
+            fired += [x["rule_id"] for x in a]
+        self.assertNotIn("AUTH-BRUTE-FORCE", fired)
+
+    def test_five_failures_on_one_service_is_a_brute_force(self):
+        engine = ids_engine.IDSEngine()
+        fired = []
+        for i in range(5):
+            a = engine.ingest({"timestamp": i + 1, "src_ip": "10.0.0.5", "dst_ip": "10.0.0.1",
+                               "dst_port": 22, "protocol": "tcp", "auth_failed": True})
+            fired += [x["rule_id"] for x in a]
+        self.assertIn("AUTH-BRUTE-FORCE", fired)
+
+
+class AsBoolHelperTests(unittest.TestCase):
+    def test_coercion(self):
+        for value in ("false", "FALSE", "0", "no", "off", "none", "", "  False  "):
+            self.assertFalse(ids_engine._as_bool(value), value)
+        for value in (True, "true", "1", "yes", "on", 1, "anything"):
+            self.assertTrue(ids_engine._as_bool(value), value)
+        self.assertFalse(ids_engine._as_bool(False))
+        self.assertFalse(ids_engine._as_bool(None))
+
+
+if __name__ == "__main__":
+    unittest.main()

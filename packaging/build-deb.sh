@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a .deb for Debian / Ubuntu / Kali / Mint (architecture-independent).
+# Builds a .deb for Debian / Ubuntu / Mint (architecture-independent).
 #
 #   packaging/build-deb.sh                 -> dist/netaudit_<version>_all.deb
 #   DEB_MAINTAINER='Name <you@example.org>' packaging/build-deb.sh
@@ -18,7 +18,25 @@ command -v dpkg-deb >/dev/null || { echo "[!] dpkg-deb not found (run this on De
 
 VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/pyproject.toml" | head -1)}"
 [ -n "$VERSION" ] || { echo "[!] could not read the version from pyproject.toml"; exit 1; }
-MAINTAINER="${DEB_MAINTAINER:-Matin Ghorbani <netaudit@users.noreply.github.com>}"
+# Maintainer must be a real contact. Order of preference:
+#   1. DEB_MAINTAINER env var (recommended for reproducible/official builds)
+#   2. the git identity of this checkout
+#   3. a reserved, obviously-placeholder address (example.invalid never resolves)
+# The old hardcoded "netaudit@users.noreply.github.com" looked like a real contact
+# but was fabricated, so it is no longer used as a silent default.
+if [ -n "${DEB_MAINTAINER:-}" ]; then
+    MAINTAINER="$DEB_MAINTAINER"
+else
+    _git_name="$(git -C "$REPO" config user.name 2>/dev/null || true)"
+    _git_email="$(git -C "$REPO" config user.email 2>/dev/null || true)"
+    if [ -n "$_git_name" ] && [ -n "$_git_email" ]; then
+        MAINTAINER="$_git_name <$_git_email>"
+    else
+        echo "[!] DEB_MAINTAINER not set and no git identity found; using a placeholder." >&2
+        echo "    For a real package: DEB_MAINTAINER='Your Name <you@example.org>' packaging/build-deb.sh" >&2
+        MAINTAINER="NetAudit Maintainer <maintainer@example.invalid>"
+    fi
+fi
 EPOCH="${SOURCE_DATE_EPOCH:-$(date +%s)}"      # set it for reproducible output
 PKG="netaudit_${VERSION}_all"
 DIST_DIR="${DIST_DIR:-$REPO/dist}"

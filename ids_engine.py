@@ -19,6 +19,18 @@ from dataclasses import dataclass
 
 MODES = ("detect", "recommend", "temporary-block", "enforce")
 
+# Strings that mean "not set" when a normalized event carries auth_failed as text.
+# bool("false") is True in Python, so a raw bool() cast turned the literal string
+# "false" into a counted authentication failure.
+_FALSE_STRINGS = {"", "false", "0", "no", "off", "none", "null"}
+
+
+def _as_bool(value):
+    """Coerce a flag to a real boolean, treating common false-y *strings* as False."""
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE_STRINGS
+    return bool(value)
+
 
 @dataclass
 class Alert:
@@ -62,15 +74,29 @@ class IDSEngine:
             raise ValueError(f"mode must be one of {MODES}")
         self.mode = mode
         self.allowlist = {str(item) for item in (allowlist or [])}
+        # Baseline (constructor) values kept separately so apply_rules() can rebuild
+        # the effective state from scratch each call - otherwise removing/disabling a
+        # saved rule would leave its allowlist/threshold behind until restart.
+        self.base_allowlist = set(self.allowlist)
         self.enforcer = enforcer
         self.window_seconds = max(10, int(window_seconds))
         self.threshold = max(3, int(threshold))
+        self.base_threshold = self.threshold
         self.block_ttl = max(10, int(block_ttl))
         self.cooldown_seconds = max(1, int(cooldown_seconds))
         self.events = deque(maxlen=10000)
         self.sources = defaultdict(deque)
         self.alerts = deque(maxlen=5000)
         self.last_alert = {}
+        # Rules the operator disabled through the dashboard (rule_id set). Loaded
+        # via apply_rules() so saved rules actually influence detection instead of
+        # being write-only.
+        self.disabled_rules = set()
+        # Hard caps so a long-running agent cannot grow these unbounded:
+        # `sources` (one deque per distinct src) and `last_alert` (one entry per
+        # dedupe key) previously had no ceiling at all.
+        self.max_sources = 10000
+        self.max_last_alert = 10000
         self.lock = threading.Lock()
 
     def ingest(self, event):
@@ -79,24 +105,39 @@ class IDSEngine:
         if not isinstance(event, dict) or any(key not in event for key in required):
             raise ValueError("event requires timestamp, src_ip, dst_ip, dst_port and protocol")
         src = str(event["src_ip"])
+        dst = str(event["dst_ip"])
+        protocol = str(event["protocol"]).lower()
         try:
             ipaddress.ip_address(src)
+            ipaddress.ip_address(dst)
             port = int(event["dst_port"])
+            now = float(event["timestamp"])
         except (ValueError, TypeError):
-            raise ValueError("invalid source IP or destination port")
+            raise ValueError("invalid source/destination IP, port or timestamp")
+        # Validate the fields that detection logic depends on, not just the source.
+        if not 1 <= port <= 65535:
+            raise ValueError("destination port must be between 1 and 65535")
+        if protocol not in ("tcp", "udp"):
+            raise ValueError("protocol must be tcp or udp")
+        if not math.isfinite(now) or now <= 0:
+            raise ValueError("timestamp must be a finite positive number")
         if src in self.allowlist:
             return []
         now = float(event.get("timestamp", time.time()))
+        auth_failed = _as_bool(event.get("auth_failed"))
         with self.lock:
             self.events.append(dict(event))
             history = self.sources[src]
-            history.append((now, port))
+            # (timestamp, dst_port, dst_ip, auth_failed) - the destination and the
+            # auth-failure flag are needed so sweep/brute-force are computed per
+            # destination and by real failures, not by total event count.
+            history.append((now, port, dst, auth_failed))
             while history and now - history[0][0] > self.window_seconds:
                 history.popleft()
-            alerts = self._rules(src, event, history)
+            alerts = self._rules(src, dst, event, history)
             new_records = []
             for alert in alerts:
-                dedupe_key = (src, alert.rule_id, str(event.get("dst_ip")), int(event.get("dst_port", 0)))
+                dedupe_key = (src, alert.rule_id, dst, port)
                 previous_alert = self.last_alert.get(dedupe_key)
                 if previous_alert is not None and now - previous_alert < self.cooldown_seconds:
                     continue
@@ -107,35 +148,98 @@ class IDSEngine:
                 record["action"] = self._action(src, record)
                 self.alerts.append(record)
                 new_records.append(record)
+            self._enforce_bounds(now)
             return new_records
 
-    def _rules(self, src, event, history):
-        unique_ports = {port for _, port in history}
+    def _enforce_bounds(self, now):
+        """Cap the per-source history and the dedupe cache so long-running use
+        cannot grow them without limit. Caller must hold self.lock."""
+        while len(self.sources) > self.max_sources:
+            oldest = next(iter(self.sources))
+            del self.sources[oldest]
+        if len(self.last_alert) > self.max_last_alert:
+            stale = [key for key, stamp in self.last_alert.items()
+                     if now - stamp > self.cooldown_seconds * 2]
+            for key in stale:
+                del self.last_alert[key]
+            # Expired-only pruning is not enough: with a burst of fresh keys none
+            # would be expired yet the dict could still exceed the cap. Enforce a
+            # hard ceiling by dropping the oldest remaining entries.
+            if len(self.last_alert) > self.max_last_alert:
+                overflow = len(self.last_alert) - self.max_last_alert
+                for key, _stamp in sorted(self.last_alert.items(), key=lambda kv: kv[1])[:overflow]:
+                    del self.last_alert[key]
+
+    def _rules(self, src, dst, event, history):
         alerts = []
-        if len(unique_ports) >= self.threshold:
+        port = int(event["dst_port"])
+        auth_failed = _as_bool(event.get("auth_failed"))
+        # Port sweep = many DISTINCT ports against the SAME destination in the window.
+        # Counting unique ports across all destinations flagged ordinary fan-out traffic
+        # (one host reaching several servers on several ports) as a scan.
+        dst_ports = {port for _t, port, d, _f in history if d == dst}
+        if len(dst_ports) >= self.threshold:
             alerts.append(Alert("NET-PORT-SWEEP", "HIGH", src, "Possible port sweep",
-                                {"unique_destination_ports": len(unique_ports), "window_seconds": self.window_seconds}, "HIGH"))
-        if len(history) >= self.threshold * 2 and len(unique_ports) <= 2:
+                                {"unique_ports_on_destination": len(dst_ports), "destination": dst,
+                                 "window_seconds": self.window_seconds}, "HIGH"))
+        all_ports = {port for _t, port, _d, _f in history}
+        if len(history) >= self.threshold * 2 and len(all_ports) <= 2:
             alerts.append(Alert("NET-CONNECTION-BURST", "MEDIUM", src, "Connection burst",
-                                {"events": len(history), "ports": sorted(unique_ports)}, "MEDIUM"))
-        if len(history) >= 8 and self._is_periodic(history):
+                                {"events": len(history), "ports": sorted(all_ports)}, "MEDIUM"))
+        # Beaconing must be periodicity to a SINGLE destination. Using the whole
+        # per-source history let a host talking to several servers on a normal
+        # cadence look like one periodic beacon.
+        dst_history = [entry for entry in history if entry[2] == dst]
+        if len(dst_history) >= 8 and self._is_periodic(dst_history):
             alerts.append(Alert("NET-BEACONING", "MEDIUM", src, "Periodic outbound connection pattern",
-                                {"events": len(history), "destination": event["dst_ip"]}, "MEDIUM"))
+                                {"events": len(dst_history), "destination": dst}, "MEDIUM"))
         metadata = str(event.get("metadata", ""))[:4096]
         if int(event["dst_port"]) == 53 and len(metadata) >= 180:
             alerts.append(Alert("DNS-TUNNEL-INDICATOR", "HIGH", src, "Potential DNS tunneling",
-                                {"metadata_length": len(metadata), "destination": event["dst_ip"]}, "LOW"))
-        if event.get("auth_failed") and len(history) >= 5:
+                                {"metadata_length": len(metadata), "destination": dst}, "LOW"))
+        # Brute force = repeated AUTH FAILURES against one destination AND service
+        # (dst:port). Aggregating across ports let unrelated failures add up into a
+        # false brute-force on a single service.
+        failures = sum(1 for _t, p, d, af in history if af and d == dst and p == port)
+        if auth_failed and failures >= 5:
             alerts.append(Alert("AUTH-BRUTE-FORCE", "HIGH", src, "Repeated authentication failures",
-                                {"failures": len(history), "destination": event["dst_ip"]}, "HIGH"))
+                                {"failures": failures, "destination": f"{dst}:{port}"}, "HIGH"))
         if int(event["dst_port"]) in (23, 2323, 4444, 5555, 31337):
             alerts.append(Alert("NET-SUSPICIOUS-PORT", "MEDIUM", src, "Connection to suspicious service port",
-                                {"destination": f"{event['dst_ip']}:{event['dst_port']}", "protocol": event["protocol"]}, "MEDIUM"))
+                                {"destination": f"{dst}:{event['dst_port']}", "protocol": event["protocol"]}, "MEDIUM"))
+        if self.disabled_rules:
+            alerts = [a for a in alerts if a.rule_id not in self.disabled_rules]
         return alerts
+
+    def apply_rules(self, rules):
+        """Load operator-saved dashboard rules into the live engine.
+
+        Rebuilt from the baseline every call, so a rule that is removed or
+        disabled stops taking effect immediately (no restart needed). A rule's
+        ``threshold`` only influences the sweep/burst detection it belongs to;
+        unrelated rules cannot silently change overall sensitivity."""
+        with self.lock:
+            disabled = set()
+            allowlist = set(self.base_allowlist)
+            threshold = self.base_threshold
+            for rule in rules or []:
+                rule_id = rule.get("rule_id")
+                if rule_id and not rule.get("enabled", True):
+                    disabled.add(rule_id)
+                for address in rule.get("allowlist", []) or []:
+                    allowlist.add(str(address))
+                if rule_id in ("NET-PORT-SWEEP", "NET-CONNECTION-BURST") and rule.get("threshold"):
+                    try:
+                        threshold = min(threshold, max(3, int(rule["threshold"])))
+                    except (TypeError, ValueError):
+                        pass
+            self.disabled_rules = disabled
+            self.allowlist = allowlist
+            self.threshold = threshold
 
     @staticmethod
     def _is_periodic(history):
-        times = [stamp for stamp, _ in list(history)[-8:]]
+        times = [entry[0] for entry in list(history)[-8:]]
         intervals = [b - a for a, b in zip(times, times[1:])]
         if not intervals:
             return False
@@ -157,13 +261,20 @@ class IDSEngine:
             return "block-recommended"
         if self.mode == "temporary-block":
             if self.enforcer:
-                self.enforcer.block(src, self.block_ttl)
-            return f"temporary-block:{self.block_ttl}s"
+                # Report the ACTUAL result: if the adapter's block() returns False
+                # (e.g. nft failed), do not claim a block that did not happen.
+                if self.enforcer.block(src, self.block_ttl):
+                    return f"temporary-block:{self.block_ttl}s"
+                return "temporary-block-failed"
+            # Nothing was actually blocked - report that honestly instead of
+            # claiming a temporary block the caller can never roll back.
+            return "temporary-block-skipped:no-adapter"
         if self.mode == "enforce":
             if not self.enforcer:
                 return "enforce-skipped:no-adapter"
-            self.enforcer.block(src, self.block_ttl)
-            return f"enforced-block:{self.block_ttl}s"
+            if self.enforcer.block(src, self.block_ttl):
+                return f"enforced-block:{self.block_ttl}s"
+            return "enforce-failed"
         return "none"
 
     def rollback(self, address):

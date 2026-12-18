@@ -18,14 +18,16 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-if [ ! -d .git ]; then
-    echo "[!] This doesn't look like a git clone (no .git directory here)."
-    echo "    Pull the latest files yourself, then run: sudo ./install.sh"
+if ! command -v git >/dev/null 2>&1; then
+    echo "[!] 'git' not found. Install it, or update manually and re-run: sudo ./install.sh"
     exit 1
 fi
 
-if ! command -v git >/dev/null 2>&1; then
-    echo "[!] 'git' not found. Install it, or update manually and re-run: sudo ./install.sh"
+# A plain `! -d .git` check wrongly rejects valid git worktrees and submodules,
+# where .git is a FILE (a gitdir pointer) rather than a directory. Ask git itself.
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "[!] This doesn't look like a git clone (not inside a git work tree here)."
+    echo "    Pull the latest files yourself, then run: sudo ./install.sh"
     exit 1
 fi
 

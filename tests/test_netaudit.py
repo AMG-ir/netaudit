@@ -184,6 +184,7 @@ class HistoryTests(unittest.TestCase):
                 "ip": "192.168.1.10",
                 "new_ports": [443],
                 "closed_ports": [80],
+                "old_ports": [22, 80],
                 "first_seen": False,
                 "host_down": False,
                 "back_online": False,
@@ -195,6 +196,7 @@ class HistoryTests(unittest.TestCase):
                 "ip": "192.168.1.20",
                 "new_ports": [],
                 "closed_ports": [],
+                "old_ports": [],
                 "first_seen": False,
                 "host_down": True,
                 "back_online": False,
@@ -206,6 +208,7 @@ class HistoryTests(unittest.TestCase):
                 "ip": "192.168.1.30",
                 "new_ports": [80],
                 "closed_ports": [],
+                "old_ports": [],
                 "first_seen": True,
                 "host_down": False,
                 "back_online": False,
@@ -733,7 +736,7 @@ class IDSIntegrationTests(unittest.TestCase):
         # Reproduces the exact gap found in review: unblock() used to be
         # hardcoded to `return False` unconditionally, so a block could never
         # be programmatically reversed. This drives a fake nft to prove a
-        # real add -> lookup handle -> delete round trip now works.
+        # real insert -> lookup handle -> delete round trip now works.
         address = "198.51.100.7"
         calls = []
 
@@ -744,7 +747,7 @@ class IDSIntegrationTests(unittest.TestCase):
                 class Result:
                     pass
                 result = Result()
-                if command[:2] == ["nft", "add"]:
+                if command[:2] == ["nft", "insert"]:
                     result.returncode = 0
                     result.stdout = ""
                     result.stderr = ""
@@ -810,10 +813,10 @@ class IDSIntegrationTests(unittest.TestCase):
 
     def test_agent_persists_engine_alerts_to_sqlite(self):
         with tempfile.TemporaryDirectory() as directory:
-            agent = ids_agent.IDSAgent(Path(directory) / "ids.sqlite3", mode="detect")
-            alerts = agent.handle_event({"timestamp": 1, "src_ip": "10.0.0.2", "dst_ip": "10.0.0.1", "dst_port": 4444, "protocol": "tcp"})
-            self.assertTrue(alerts)
-            self.assertEqual(agent.summary()["alerts"], 1)
+            with ids_agent.IDSAgent(Path(directory) / "ids.sqlite3", mode="detect") as agent:
+                alerts = agent.handle_event({"timestamp": 1, "src_ip": "10.0.0.2", "dst_ip": "10.0.0.1", "dst_port": 4444, "protocol": "tcp"})
+                self.assertTrue(alerts)
+                self.assertEqual(agent.summary()["alerts"], 1)
 
     def test_protocol_signatures_are_bounded_and_non_executing(self):
         self.assertEqual(ids_signatures.inspect_metadata({"dst_port": 53, "metadata": "x" * 200})[0]["rule_id"], "DNS-LONG-QUERY")

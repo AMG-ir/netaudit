@@ -18,6 +18,7 @@ import urllib.parse
 import urllib.request
 import ssl
 import sys
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -29,6 +30,8 @@ import endpoint_audit
 import advanced_audit
 import ids_storage
 import ids_engine
+import ids_agent
+import packet_capture
 import agent_service
 import cve_database
 
@@ -117,6 +120,9 @@ HISTORY_FILE = STATE_DIR / "web_history.json"
 HISTORY_DB = STATE_DIR / "web_history.sqlite3"
 IDS_DB = STATE_DIR / "ids.sqlite3"
 AUTH_FILE = STATE_DIR / ".netaudit_web_auth.json"
+# Append-only security audit trail: logins, password changes, scans, IDS actions.
+# Never stores the password or token itself, only who/what/when and the outcome.
+AUDIT_LOG = STATE_DIR / "web_audit.log"
 # No fixed default password: a known universal default ("1234" in the
 # previous version) is itself a vulnerability the moment this dashboard is
 # reachable from more than localhost. ensure_default_web_password() below
@@ -144,9 +150,15 @@ STATE = {
 }
 JOB_QUEUE = queue.Queue()
 JOBS = {}
+# Bounded job history: every job used to be kept forever with its full report,
+# so a long-running dashboard grew without limit. Keep the most recent N; older
+# finished jobs are dropped (their report lives in scan history, not here).
+MAX_JOBS = 50
 ACTIVE_JOB_ID = None
 JOB_LOCK = threading.Lock()
 IDS_ENGINE = ids_engine.IDSEngine(mode="detect")
+IDS_AGENT = None          # ids_agent.IDSAgent, created in main() after ensure_state_dir()
+IDS_LOCK = threading.Lock()
 
 
 class ScanCancelled(Exception):
@@ -181,6 +193,9 @@ def write_auth_record(password, must_change=False):
         AUTH_FILE.chmod(0o600)
     except OSError:
         pass
+    # NOTE: 0o600 is only enforced on POSIX. On Windows os.chmod is a no-op for
+    # access control - the file inherits the parent directory's ACL. Protect the
+    # state directory at the filesystem level there; this call is best-effort.
 
 
 def ensure_default_web_password():
@@ -244,6 +259,33 @@ def change_web_password(current, new_password):
     if len(new_password) < 8:
         raise ValueError("New password must be at least 8 characters long")
     write_auth_record(new_password, must_change=False)
+    # Changing the password must not leave any previously issued session alive -
+    # otherwise a stolen session survives the very action taken to lock out an
+    # attacker. Invalidate every session; the operator logs back in with the new
+    # password.
+    with SESSION_LOCK:
+        SESSIONS.clear()
+
+
+def audit_log(event, ip=None, result=None, detail=None):
+    """Append one structured line to the security audit trail.
+
+    Never writes the password, the session token or the CSRF token - only the
+    event type, source IP, outcome and a short non-secret detail."""
+    record = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": event,
+              "ip": ip, "result": result}
+    if detail:
+        record["detail"] = str(detail)[:200]
+    try:
+        line = json.dumps(record, ensure_ascii=False)
+        descriptor = os.open(str(AUDIT_LOG), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except (OSError, SystemExit):
+        # ensure_state_dir() can raise SystemExit (not an OSError) if the state dir
+        # became unwritable mid-run; catching only OSError here would let it escape
+        # and drop the connection without a response. Audit logging must never do that.
+        pass
 
 
 def open_history_db():
@@ -627,6 +669,20 @@ def job_worker():
             JOB_QUEUE.task_done()
 
 
+def _prune_jobs_locked():
+    """Drop the oldest finished jobs so JOBS cannot grow without bound. Caller
+    must hold JOB_LOCK. Running/queued jobs are never removed. Each dropped job
+    also releases its full report, which is the memory-heavy part."""
+    if len(JOBS) <= MAX_JOBS:
+        return
+    finished = sorted((job for job in JOBS.values()
+                       if job["status"] in ("complete", "cancelled", "error")),
+                      key=lambda job: job.get("completed", job.get("created", 0)))
+    for job in finished[: max(0, len(JOBS) - MAX_JOBS)]:
+        job.pop("report", None)
+        JOBS.pop(job["id"], None)
+
+
 def start_scan(options):
     validate_scan_options(options)
     job_id = uuid.uuid4().hex
@@ -640,6 +696,7 @@ def start_scan(options):
         JOBS[job_id] = record
         queue_position = sum(1 for item in JOBS.values() if item["status"] == "queued")
         record["queue_position"] = queue_position
+        _prune_jobs_locked()
     JOB_QUEUE.put((job_id, options, record["cancel_event"]))
     with STATE_LOCK:
         if STATE["status"] not in ("running",):
@@ -706,6 +763,46 @@ def resolve_integrity_paths(paths):
     return resolved
 
 
+# Port -> product name mapping lives in advanced_audit.LISTENER_PRODUCT (shared with
+# the CLI path so both feed advisory matching the same way).
+
+
+def services_from_endpoint(endpoint):
+    """Build advisory-matchable service records from an endpoint audit snapshot."""
+    snapshot = (endpoint or {}).get("snapshot", {}) if isinstance(endpoint, dict) else {}
+    return advanced_audit.services_from_listeners(snapshot.get("listeners", []))
+
+
+def previous_files_from_baseline(baseline_path):
+    """Load the prior file-integrity snapshot so build_agent_report can diff.
+
+    Reads the agent baseline JSON (written by agent_service) and returns its
+    stored file list, or None when no baseline exists yet."""
+    try:
+        record = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    files = record.get("last_snapshot", {}).get("files")
+    if files is None:
+        files = record.get("file_integrity", {}).get("current")
+    return files if isinstance(files, list) else None
+
+
+def ids_apply_saved_rules():
+    """Load rules saved through the dashboard into the live engine (Bug 3)."""
+    try:
+        db = ids_storage.open_store(IDS_DB)
+        try:
+            rules = ids_storage.list_rules(db)
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return
+    IDS_ENGINE.apply_rules(rules)
+
+
 def build_csp(script_nonce=None):
     script_src = "script-src 'self'" + (f" 'nonce-{script_nonce}'" if script_nonce else "")
     return "; ".join([
@@ -770,6 +867,12 @@ def validate_scan_options(options):
 # interrupts a long-running scan, only idle sockets.
 REQUEST_TIMEOUT = 15
 TLS_HANDSHAKE_TIMEOUT = 10
+# Upper bound on simultaneously handled connections. A slowloris-style client that
+# dribbles bytes keeps its worker thread alive up to REQUEST_TIMEOUT regardless of
+# the socket timeout; capping concurrency stops that from exhausting the whole
+# server. This is a backstop, not a substitute for a TLS-terminating reverse proxy
+# (nginx/Caddy) in front of the dashboard on any network you do not fully trust.
+MAX_CONCURRENT_CONNECTIONS = 128
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -783,10 +886,37 @@ class DashboardServer(ThreadingHTTPServer):
     thread, under a timeout.
     """
     daemon_threads = True
+    # Listen backlog: how many completed-but-not-yet-accepted connections the OS
+    # queues. Kept modest so a flood cannot pile up unbounded before the cap rejects.
+    request_queue_size = 64
 
     def __init__(self, server_address, handler_class, ssl_context=None):
         self.ssl_context = ssl_context
+        self._active_connections = 0
+        self._conn_lock = threading.Lock()
         super().__init__(server_address, handler_class)
+
+    def verify_request(self, request, client_address):
+        # Reject (and immediately close) beyond the cap instead of spawning a thread.
+        with self._conn_lock:
+            if self._active_connections >= MAX_CONCURRENT_CONNECTIONS:
+                return False
+            self._active_connections += 1
+        try:
+            request._netaudit_counted = True
+        except (AttributeError, TypeError):
+            pass  # a socket type that rejects attributes: fall back to no per-conn release
+        return True
+
+    def shutdown_request(self, request):
+        if getattr(request, "_netaudit_counted", False):
+            with self._conn_lock:
+                self._active_connections -= 1
+            try:
+                request._netaudit_counted = False
+            except (AttributeError, TypeError):
+                pass
+        super().shutdown_request(request)
 
     def finish_request(self, request, client_address):
         if self.ssl_context is None:
@@ -868,6 +998,20 @@ class MonitorHandler(BaseHTTPRequestHandler):
             raise ValueError("Request body is too large")
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
+    def client_error(self, error, status=400):
+        """Send a client-safe error response.
+
+        Deliberate ValueError messages (input validation) are returned as written
+        so the UI can show them; any other exception is logged in full to stderr
+        and a generic message is returned, so internal paths and tracebacks never
+        reach the browser."""
+        if isinstance(error, ValueError):
+            message = str(error)
+        else:
+            traceback.print_exc()
+            message = "Internal error processing the request"
+        self.send_json({"error": message}, status)
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/":
@@ -882,8 +1026,16 @@ class MonitorHandler(BaseHTTPRequestHandler):
             self.wfile.write(content)
             return
         if parsed.path == "/api/me":
-            self.send_json({"authenticated": self.authenticated(),
-                            "must_change_password": auth_requires_change()})
+            token = session_from_request(self)
+            # Return the CSRF token for the active session so the dashboard can
+            # restore it after a page reload. Without this, csrfToken was only set
+            # by login() and every write endpoint 403'd after a refresh until the
+            # user logged in again.
+            payload = {"authenticated": token is not None,
+                       "must_change_password": auth_requires_change()}
+            if token is not None:
+                payload["csrf_token"] = session_csrf_token(token)
+            self.send_json(payload)
             return
         if not self.require_auth():
             return
@@ -939,7 +1091,10 @@ class MonitorHandler(BaseHTTPRequestHandler):
             severity = {}
             for alert in alerts:
                 severity[alert["severity"]] = severity.get(alert["severity"], 0) + 1
+            with IDS_LOCK:
+                capture_running = bool(IDS_AGENT and IDS_AGENT.thread and IDS_AGENT.thread.is_alive())
             self.send_json({"alerts": len(alerts), "severity": severity,
+                            "capture_running": capture_running,
                             "engine": IDS_ENGINE.export_state()})
             return
         if parsed.path == "/api/report":
@@ -1011,6 +1166,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
             try:
                 client_ip = self.client_address[0]
                 if not login_allowed(client_ip):
+                    audit_log("login", ip=client_ip, result="rate-limited")
                     self.send_json({"error": "Too many login attempts"}, 429,
                                    headers={"Retry-After": str(LOGIN_WINDOW)})
                     return
@@ -1018,12 +1174,14 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 password = str(payload.get("password", ""))
                 if not verify_web_password(password):
                     record_login_attempt(client_ip)
+                    audit_log("login", ip=client_ip, result="failure")
                     self.send_json({"error": "Invalid password"}, 401)
                     return
                 record_login_attempt(client_ip, success=True)
                 token = uuid.uuid4().hex + uuid.uuid4().hex
                 with SESSION_LOCK:
                     SESSIONS[token] = {"created": time.time(), "csrf": secrets.token_urlsafe(24), "role": "admin"}
+                audit_log("login", ip=client_ip, result="success")
                 self.send_json({"ok": True, "must_change_password": auth_requires_change(),
                                 "csrf_token": session_csrf_token(token), "role": "admin"}, headers={
                     "Set-Cookie": session_cookie(token, SESSION_TTL)
@@ -1039,15 +1197,19 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 current = str(payload.get("current_password", ""))
                 new_password = str(payload.get("new_password", ""))
                 change_web_password(current, new_password)
+                audit_log("password-change", ip=self.client_address[0], result="success",
+                          detail="all sessions invalidated")
                 self.send_json({"ok": True, "must_change_password": False})
             except Exception as error:
-                self.send_json({"error": str(error)}, 400)
+                audit_log("password-change", ip=self.client_address[0], result="failure")
+                self.client_error(error)
             return
         if self.path == "/api/logout":
             token = session_from_request(self)
             if token:
                 with SESSION_LOCK:
                     SESSIONS.pop(token, None)
+            audit_log("logout", ip=self.client_address[0], result="success")
             self.send_json({"ok": True}, headers={
                 "Set-Cookie": session_cookie("", 0)
             })
@@ -1079,10 +1241,15 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 paths = resolve_integrity_paths(paths)
                 endpoint = endpoint_audit.audit_local_endpoint()
                 files = advanced_audit.snapshot_files(paths) if paths else []
-                result = advanced_audit.build_agent_report(endpoint, files=files)
+                # Connect the previously-inert advisory + file-diff inputs: real
+                # detected services, and the prior baseline for file_integrity.diff.
+                services = services_from_endpoint(endpoint)
+                previous_files = previous_files_from_baseline(str(WEB_DATA_DIR / DEFAULT_AGENT_BASELINE))
+                result = advanced_audit.build_agent_report(
+                    endpoint, files=files, previous_files=previous_files, services=services)
                 self.send_json({"result": result})
             except Exception as error:
-                self.send_json({"error": str(error)}, 400)
+                self.client_error(error)
             return
         if parsed.path == "/api/ids/rules":
             try:
@@ -1094,9 +1261,57 @@ class MonitorHandler(BaseHTTPRequestHandler):
                     ids_storage.upsert_rule(db, rule)
                 finally:
                     db.close()
+                # Make the saved rule take effect now, not only on next restart.
+                ids_apply_saved_rules()
+                audit_log("ids-rule-save", ip=self.client_address[0], result="success",
+                          detail=rule.get("rule_id"))
                 self.send_json({"ok": True})
             except Exception as error:
-                self.send_json({"error": str(error)}, 400)
+                self.client_error(error)
+            return
+        if parsed.path == "/api/ids/start":
+            # Read + validate the body FIRST, so bad input returns a clean 400
+            # instead of raising mid-lock and dropping the connection with no reply.
+            try:
+                body = self.read_json()
+            except ValueError:
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+            interface = body.get("interface")
+            if interface is not None and not isinstance(interface, str):
+                self.send_json({"error": "interface must be a string or omitted"}, 400)
+                return
+            try:
+                count = int(body.get("count", 0))
+            except (TypeError, ValueError):
+                self.send_json({"error": "count must be an integer"}, 400)
+                return
+            if not 0 <= count <= 100000:
+                self.send_json({"error": "count must be between 0 and 100000"}, 400)
+                return
+            with IDS_LOCK:
+                if IDS_AGENT is None:
+                    self.send_json({"error": "IDS agent not initialised"}, 503)
+                    return
+                if IDS_AGENT.thread and IDS_AGENT.thread.is_alive():
+                    self.send_json({"ok": True, "already_running": True})
+                    return
+                if not packet_capture.scapy_available():
+                    self.send_json({"error": "Packet capture needs Scapy + Npcap/libpcap "
+                                             "and raw-socket privileges; not available here"}, 503)
+                    return
+                ids_apply_saved_rules()
+                IDS_AGENT.start(interface=interface, count=count)
+            audit_log("ids-start", ip=self.client_address[0], result="success", detail=interface)
+            self.send_json({"ok": True, "mode": IDS_ENGINE.mode})
+            return
+        if parsed.path == "/api/ids/stop":
+            with IDS_LOCK:
+                if IDS_AGENT is not None:
+                    IDS_AGENT.stop()
+            audit_log("ids-stop", ip=self.client_address[0], result="success")
+            self.send_json({"ok": True})
             return
         if parsed.path == "/api/agent/snapshot":
             try:
@@ -1108,7 +1323,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 result = agent_service.run_once(baseline, paths)
                 self.send_json({"result": result})
             except Exception as error:
-                self.send_json({"error": str(error)}, 400)
+                self.client_error(error)
             return
         if parsed.path == "/api/cve/update":
             try:
@@ -1122,8 +1337,13 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 result = cve_database.update_osv(database, package, ecosystem)
                 self.send_json({"updated_at": result.get("updated_at"), "source": result.get("source"),
                                 "advisories": len(result.get("advisories", []))})
+            except OSError:
+                # URLError / TimeoutError / ConnectionError are all OSError: this is a
+                # network problem reaching OSV, not a bug - say so instead of "Internal error".
+                self.send_json({"error": "Could not reach the advisory service (OSV). "
+                                         "Check this server's internet connection and try again."}, 502)
             except Exception as error:
-                self.send_json({"error": str(error)}, 400)
+                self.client_error(error)
             return
         if self.path != "/api/scan":
             self.send_json({"error": "مسیر پیدا نشد"}, 404)
@@ -1132,15 +1352,17 @@ class MonitorHandler(BaseHTTPRequestHandler):
             options = self.read_json()
             validate_scan_options(options)
             job_id = start_scan(options)
+            audit_log("scan-start", ip=self.client_address[0], result="accepted",
+                      detail=options.get("targets"))
             self.send_json({"job_id": job_id}, 202)
         except RuntimeError as error:
             self.send_json({"error": str(error)}, 409)
         except Exception as error:
-            self.send_json({"error": str(error)}, 400)
+            self.client_error(error)
 
 
 def main():
-    global SECURE_COOKIES, INTEGRITY_ROOTS
+    global SECURE_COOKIES, INTEGRITY_ROOTS, IDS_AGENT
     parser = argparse.ArgumentParser(
         prog="netaudit-web",
         description="NetAudit authenticated local web monitor",
@@ -1170,6 +1392,11 @@ def main():
     env_roots = [item for item in os.environ.get("NETAUDIT_INTEGRITY_ROOTS", "").split(os.pathsep) if item]
     INTEGRITY_ROOTS = [str(Path(item).resolve()) for item in list(args.integrity_root) + env_roots]
     ensure_state_dir()
+    # Wire the IDS agent to the shared engine + SQLite store so capture -> engine ->
+    # storage is connected (it was previously constructed nowhere). Capture itself is
+    # opt-in via POST /api/ids/start; saved rules are loaded now.
+    IDS_AGENT = ids_agent.IDSAgent(IDS_DB, mode="detect", engine=IDS_ENGINE)
+    ids_apply_saved_rules()
     bootstrapped_password = ensure_default_web_password()
     if bootstrapped_password:
         print("=" * 60)
@@ -1196,6 +1423,10 @@ def main():
         pass
     finally:
         server.server_close()
+        with IDS_LOCK:
+            if IDS_AGENT is not None:
+                IDS_AGENT.stop()
+                IDS_AGENT.close()
 
 
 if __name__ == "__main__":

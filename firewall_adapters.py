@@ -61,7 +61,16 @@ def block_command(address, rule_name="NetAudit-IDS-Temporary"):
     if platform.system().lower() == "windows":
         return ["netsh", "advfirewall", "firewall", "add", "rule", f"name={rule_name}",
                 "dir=in", "action=block", f"remoteip={address}"]
-    return ["nft", "add", "rule", "inet", "filter", "input", "ip", "saddr", address, "drop"]
+    # Two correctness points for the nftables path:
+    #   1. `insert` (not `add`) puts the drop at the TOP of the chain. A typical
+    #      input chain starts with `ct state established accept`, so an appended
+    #      rule would never fire for an already-established connection - the block
+    #      would silently do nothing.
+    #   2. Match the right address family: `ip saddr` is IPv4-only; IPv6 needs
+    #      `ip6 saddr`, otherwise an IPv6 block is accepted by nft but matches nothing.
+    version = ipaddress.ip_address(address).version
+    family = "ip" if version == 4 else "ip6"
+    return ["nft", "insert", "rule", "inet", "filter", "input", family, "saddr", address, "drop"]
 
 
 def unblock_command(address, rule_name="NetAudit-IDS-Temporary", handle=None):
@@ -99,8 +108,15 @@ def find_rule_handle(address, runner=subprocess.run):
                          capture_output=True, text=True, check=False)
     except (OSError, FileNotFoundError):
         return None
+    # Match the address only as a whole token, never as a substring: a naive
+    # `address in line` would let "10.0.0.1" match the rule for "10.0.0.10" (or
+    # "10.0.0.1" inside a CIDR like "10.0.0.128/25"), so unblock() would delete
+    # an unrelated rule. The lookarounds forbid a digit or dot on either side,
+    # which is exactly what separates one address token from another in nft's
+    # `ip saddr <addr>` output while still allowing the trailing space/newline.
+    token = re.compile(rf"(?<![\d.]){re.escape(address)}(?![\d.])")
     for line in result.stdout.splitlines():
-        if address in line and "drop" in line:
+        if "drop" in line and token.search(line):
             match = re.search(r"handle (\d+)", line)
             if match:
                 return match.group(1)

@@ -176,11 +176,17 @@ def audit_report(report, changes=None, is_ignored=None):
 
 
 def parse_netstat_listeners(text):
-    """Parse common netstat output into local TCP listener records."""
+    """Parse common netstat output into local listener records.
+
+    Captures TCP LISTENING sockets and UDP sockets (with their PID when the
+    `-ano`/`-p` output includes it). UDP has no LISTENING state, so it needs its
+    own line pattern; previously UDP rows were dropped entirely.
+    """
     listeners = []
-    pattern = re.compile(r"^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING(?:\s+(\d+))?", re.I)
+    tcp = re.compile(r"^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING(?:\s+(\d+))?", re.I)
+    udp = re.compile(r"^\s*UDP\s+(\S+):(\d+)\s+\S+(?:\s+(\d+))?", re.I)
     for line in str(text).splitlines():
-        match = pattern.search(line)
+        match = tcp.search(line) or udp.search(line)
         if match:
             listeners.append({"address": match.group(1), "port": int(match.group(2)),
                               "pid": int(match.group(3)) if match.group(3) else None})

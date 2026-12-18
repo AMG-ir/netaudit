@@ -45,6 +45,8 @@ def save_baseline(path, baseline):
     # The baseline describes everything running on the machine, so it is only
     # readable by its owner. The mode is applied at creation (no window where the
     # file is world-readable) and again in case an older .tmp file already existed.
+    # NOTE: on Windows os.open's mode and os.chmod do NOT set an ACL - the file
+    # inherits its directory's permissions there; protect the parent directory.
     descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.write(payload)
@@ -74,9 +76,17 @@ def analyze_change(previous, current):
     current = current or {}
     old = previous.get("endpoint", {}).get("snapshot", {})
     new = current.get("endpoint", {}).get("snapshot", {})
-    stable_keys = ("listeners", "services", "startup")
+    stable_keys = ("services", "startup")
     changes = advanced_audit.compare_baseline({key: old.get(key, []) for key in stable_keys},
                                               {key: new.get(key, []) for key in stable_keys})
+    # Listeners are compared by address:port, not the raw dict: the PID changes on
+    # every service restart, which previously made a plain redis/sshd restart look
+    # like a suspicious change.
+    listener_diff = advanced_audit.compare_identity_sets(old.get("listeners"),
+                                                          new.get("listeners"),
+                                                          advanced_audit.listener_identity)
+    if listener_diff:
+        changes["listeners"] = listener_diff
     notes = []
     # Process and scheduled-task listings contain values that change on every
     # snapshot (PID, memory use, next run time), so comparing them line by line

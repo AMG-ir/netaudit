@@ -13,7 +13,6 @@ import ipaddress
 import json
 import os
 import re
-from collections import Counter
 from pathlib import Path
 
 
@@ -82,6 +81,36 @@ def compare_file_baseline(previous, current):
     }
 
 
+# port -> product name, used to turn an endpoint's listener list into the "services"
+# shape match_cve_advisories expects, so advisory matching is fed real detected
+# software instead of an empty list. Version-dependent matching still needs a
+# versioned inventory, but the plumbing is now wired end to end.
+LISTENER_PRODUCT = {
+    21: "ftp", 22: "openssh", 23: "telnet", 25: "smtp", 53: "dns", 80: "http",
+    110: "pop3", 135: "msrpc", 139: "netbios", 143: "imap", 443: "https",
+    445: "smb", 465: "smtps", 587: "smtp", 636: "ldaps", 993: "imaps",
+    995: "pop3s", 1433: "mssql", 1521: "oracle", 2375: "docker", 3306: "mysql",
+    3389: "rdp", 5432: "postgresql", 5672: "rabbitmq", 5900: "vnc", 6379: "redis",
+    8080: "http", 8443: "https", 9200: "elasticsearch", 11211: "memcached",
+    27017: "mongodb",
+}
+
+
+def services_from_listeners(listeners):
+    """Map detected listeners to advisory-matchable service records."""
+    services = []
+    for listener in listeners or []:
+        try:
+            port = int(listener.get("port"))
+        except (TypeError, ValueError):
+            continue
+        product = LISTENER_PRODUCT.get(port)
+        if product:
+            services.append({"service": product, "product": product, "port": port,
+                             "address": listener.get("address")})
+    return services
+
+
 def match_cve_advisories(services, advisories):
     """Match caller-supplied product/version records to local advisories.
 
@@ -129,8 +158,16 @@ def analyze_arp_dhcp_observations(arp_rows=None, dhcp_rows=None, approved_macs=N
         if mac and ip:
             mac_to_ips.setdefault(mac, set()).add(ip)
     rogue = sorted(mac for mac in mac_to_ips if approved and mac not in approved)
-    duplicate_ips = sorted(ip for ip, count in Counter(str(row.get("ip")) for row in arp_rows or []).items()
-                            if ip and count > 1)
+    # A duplicate IP means the SAME address answered from TWO DIFFERENT MACs
+    # (a real conflict / spoof). Counting identical rows flagged a normal
+    # duplicated ARP entry as an anomaly - a false positive.
+    macs_by_ip = {}
+    for row in arp_rows or []:
+        ip = str(row.get("ip", ""))
+        mac = str(row.get("mac", "")).lower()
+        if ip and mac:
+            macs_by_ip.setdefault(ip, set()).add(mac)
+    duplicate_ips = sorted(ip for ip, macs in macs_by_ip.items() if len(macs) > 1)
     dhcp_servers = sorted({str(row.get("server")) for row in dhcp_rows or [] if row.get("server")})
     return {"unknown_macs": rogue, "duplicate_ips": duplicate_ips,
             "dhcp_servers": dhcp_servers, "anomaly": bool(rogue or duplicate_ips or len(dhcp_servers) > 1)}
@@ -166,6 +203,17 @@ def process_identity(line):
     user, command = parts[1], _KERNEL_WORKER.sub("kworker", parts[2])
     name, _, rest = command.partition(" ")
     return f"{user} {_DIGIT_RUNS.sub('#', name)} {rest}".rstrip()
+
+
+def listener_identity(item):
+    """Identify a listener by where it binds (address:port), NOT by PID.
+
+    The PID changes every time a service restarts, so including it made the agent
+    report a "Suspicious" change on every redis/sshd restart. Address+port is the
+    stable identity for change detection."""
+    if isinstance(item, dict):
+        return f"{item.get('address')}:{item.get('port')}"
+    return str(item)
 
 
 def task_identity(line):

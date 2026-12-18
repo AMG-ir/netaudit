@@ -4,5 +4,14 @@ if [ "$1" = "configure" ]; then
     # Pre-compile the modules so the first run is not slow and works even
     # when a normal user cannot write __pycache__ under /usr/lib.
     /usr/bin/python3 -m compileall -q /usr/lib/netaudit >/dev/null 2>&1 || true
+    # After an upgrade the unit file or code under /usr/lib may have changed, so
+    # reload systemd and restart the agent if it is currently enabled. Without
+    # this the running service keeps the old code until the next reboot.
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if systemctl is-enabled netaudit-agent.service >/dev/null 2>&1; then
+            systemctl restart netaudit-agent.service >/dev/null 2>&1 || true
+        fi
+    fi
 fi
 exit 0
