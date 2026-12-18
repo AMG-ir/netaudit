@@ -32,12 +32,27 @@ if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 fi
 
 echo "[*] Pulling latest changes ..."
-# Deliberately run as the invoking user, NOT root: git operations on a repo
-# you cloned yourself shouldn't need root, and running git as root here would
-# leave root-owned files in a directory you otherwise own.
-git pull --ff-only
+# Deliberately run git as the invoking user, NOT root: git operations on a repo you
+# cloned yourself shouldn't need root, and running git as root would leave root-owned
+# files in a directory you otherwise own. If someone ran the WHOLE script with sudo
+# (EUID 0), drop back to the original user for the pull so ownership stays correct.
+if [ "$(id -u)" -eq 0 ]; then
+    echo "[!] update.sh should be run WITHOUT sudo (it calls sudo for install itself)."
+    if [ -n "${SUDO_USER:-}" ] && command -v sudo >/dev/null 2>&1; then
+        echo "[*] Re-running 'git pull' as $SUDO_USER to avoid root-owned git files ..."
+        sudo -u "$SUDO_USER" git pull --ff-only
+    else
+        git pull --ff-only
+    fi
+else
+    git pull --ff-only
+fi
 
 echo "[*] Reinstalling (this needs root - you may be asked for your password) ..."
-sudo bash "$SCRIPT_DIR/install.sh"
+if [ "$(id -u)" -eq 0 ]; then
+    bash "$SCRIPT_DIR/install.sh"
+else
+    sudo bash "$SCRIPT_DIR/install.sh"
+fi
 
 echo "[+] Updated. Try: netaudit --help"

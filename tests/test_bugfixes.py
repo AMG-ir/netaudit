@@ -470,5 +470,245 @@ class AsBoolHelperTests(unittest.TestCase):
         self.assertFalse(ids_engine._as_bool(None))
 
 
+# Round 4: third reviewer's confirmed findings ---------------------------
+import subprocess
+
+
+class BannerCrlfTests(unittest.TestCase):
+    def test_crlf_only_banner_does_not_abort_scan(self):
+        # A banner that is only CRLF stripped to "" and .splitlines()[0] raised
+        # IndexError (not OSError), killing the whole scan.
+        with patch.object(netaudit, "grab_raw_banner", return_value=b"\r\n"):
+            result = netaudit.probe_service_signature("10.0.0.1", 12345, 1)
+        self.assertEqual(result, "")
+
+
+class AllowlistSignatureTests(unittest.TestCase):
+    def _agent(self):
+        d = tempfile.mkdtemp()
+        return ids_agent.IDSAgent(Path(d) / "ids.sqlite3", mode="detect")
+
+    def test_allowlisted_source_is_not_signature_alerted(self):
+        ag = self._agent()
+        try:
+            ag.engine.allowlist = {"10.0.0.9"}
+            out = ag.handle_event({"timestamp": 1, "src_ip": "10.0.0.9", "dst_ip": "10.0.0.1",
+                                   "dst_port": 80, "protocol": "tcp", "metadata": "cmd=whoami"})
+            self.assertEqual([a for a in out if a["rule_id"] == "HTTP-SUSPICIOUS-PATTERN"], [])
+        finally:
+            ag.close()
+
+    def test_non_allowlisted_source_still_alerts(self):
+        ag = self._agent()
+        try:
+            ag.engine.allowlist = set()
+            out = ag.handle_event({"timestamp": 1, "src_ip": "10.0.0.9", "dst_ip": "10.0.0.1",
+                                   "dst_port": 80, "protocol": "tcp", "metadata": "cmd=whoami"})
+            self.assertIn("HTTP-SUSPICIOUS-PATTERN", [a["rule_id"] for a in out])
+        finally:
+            ag.close()
+
+
+class SaveBaselineAtomicTests(unittest.TestCase):
+    def test_round_trip_and_no_leftover_temp(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "baseline.json"
+            agent_service = __import__("agent_service")
+            agent_service.save_baseline(path, {"last_snapshot": {"x": 1}})
+            self.assertEqual(agent_service.load_baseline(path)["last_snapshot"], {"x": 1})
+            leftovers = [p for p in os.listdir(d) if p.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+
+class SignatureRdpSshTests(unittest.TestCase):
+    def test_ntlm_rdp_is_not_flagged(self):
+        # NTLM is standard RDP auth; matching it caused a false positive per session.
+        self.assertEqual(ids_signatures.inspect_metadata(
+            {"dst_port": 3389, "metadata": "ntlmssp negotiation"}), [])
+
+    def test_ssh_legacy_detected_on_server_direction(self):
+        # The SSH banner arrives from the server, i.e. the SSH port is the SOURCE.
+        hits = ids_signatures.inspect_metadata(
+            {"dst_port": 51000, "src_port": 22, "metadata": "SSH-1.99-OpenSSH"})
+        self.assertIn("SSH-LEGACY-PROTOCOL", [h["rule_id"] for h in hits])
+
+
+class CsrfFailClosedTests(unittest.TestCase):
+    def _fake(self, csrf=None, token="tok"):
+        class FakeRequest:
+            def __init__(self):
+                self.headers = {web_monitor.SESSION_COOKIE: None}
+                self.headers = {"Cookie": f"{web_monitor.SESSION_COOKIE}={token}"}
+                if csrf is not None:
+                    self.headers["X-CSRF-Token"] = csrf
+                self.sent = None
+            def authenticated(self):
+                return web_monitor.session_from_request(self) is not None
+            def send_json(self, payload, status=200, headers=None):
+                self.sent = (status, payload)
+        return FakeRequest()
+
+    def test_write_without_csrf_header_is_rejected(self):
+        with web_monitor.SESSION_LOCK:
+            web_monitor.SESSIONS["tok"] = {"created": time.time(), "csrf": "good", "role": "admin"}
+        try:
+            with patch.object(web_monitor, "auth_requires_change", return_value=False):
+                handler = self._fake(csrf=None)  # no header at all
+                self.assertFalse(web_monitor.MonitorHandler.require_auth(handler, write=True))
+                self.assertEqual(handler.sent[0], 403)
+        finally:
+            with web_monitor.SESSION_LOCK:
+                web_monitor.SESSIONS.pop("tok", None)
+
+    def test_missing_session_role_is_not_admin(self):
+        self.assertIsNone(web_monitor.session_role("does-not-exist"))
+
+
+class CsvInjectionTests(unittest.TestCase):
+    def test_csv_safe_prefixes_formula(self):
+        self.assertEqual(netaudit.csv_safe("=1+1"), "'=1+1")
+        self.assertEqual(netaudit.csv_safe("+x"), "'+x")
+        self.assertEqual(netaudit.csv_safe("normal"), "normal")
+
+
+class NetstatListenLinuxTests(unittest.TestCase):
+    def test_listen_state_parsed(self):
+        out = "  TCP    0.0.0.0:22    0.0.0.0:0    LISTEN    42\n"
+        got = security_audit.parse_netstat_listeners(out)
+        self.assertEqual([g["port"] for g in got], [22])
+
+
+class FirewallTimeoutTests(unittest.TestCase):
+    def test_hung_command_returns_timeout_not_raise(self):
+        def runner(*a, **k):
+            raise subprocess.TimeoutExpired(cmd="nft", timeout=1)
+        with patch("firewall_adapters.platform.system", return_value="Linux"):
+            result = firewall_adapters.apply_block("203.0.113.5", enforce=True, runner=runner)
+        self.assertFalse(result["enforced"])
+        self.assertEqual(result["reason"], "command-timeout")
+
+
+class CveMatchTests(unittest.TestCase):
+    def test_substring_product_does_not_match(self):
+        services = [{"product": "https", "version": "1.0"}]
+        advisories = [{"product": "http", "below": "2.0", "cve": "CVE-X"}]
+        self.assertEqual(advanced_audit.match_cve_advisories(services, advisories), [])
+
+    def test_equal_version_not_flagged(self):
+        services = [{"product": "openssh", "version": "8"}]
+        advisories = [{"product": "openssh", "below": "8.0", "cve": "CVE-Y"}]
+        self.assertEqual(advanced_audit.match_cve_advisories(services, advisories), [])
+
+    def test_genuinely_old_version_flagged(self):
+        services = [{"product": "openssh", "version": "7.9"}]
+        advisories = [{"product": "openssh", "below": "8.0", "cve": "CVE-Z"}]
+        self.assertEqual([r["cve"] for r in advanced_audit.match_cve_advisories(services, advisories)],
+                         ["CVE-Z"])
+
+
+class EnforceLowConfidenceTests(unittest.TestCase):
+    def test_low_confidence_is_not_blocked(self):
+        class CountingEnforcer:
+            def __init__(self):
+                self.calls = 0
+            def block(self, address, ttl):
+                self.calls += 1
+                return True
+            def unblock(self, address):
+                return True
+        enf = CountingEnforcer()
+        engine = ids_engine.IDSEngine(mode="enforce", enforcer=enf)
+        # DNS tunneling alert is LOW confidence.
+        out = engine.ingest({"timestamp": 1, "src_ip": "10.0.0.5", "dst_ip": "10.0.0.1",
+                             "dst_port": 53, "protocol": "udp", "metadata": "x" * 200})
+        dns = next(a for a in out if a["rule_id"] == "DNS-TUNNEL-INDICATOR")
+        self.assertIn("low-confidence", dns["action"])
+        self.assertEqual(enf.calls, 0)
+
+
+# Round 5: fourth reviewer's confirmed findings --------------------------
+import agent_service
+
+
+class NormalizeRuleTests(unittest.TestCase):
+    def test_action_allowlisted(self):
+        with self.assertRaises(ValueError):
+            ids_storage.normalize_rule({"rule_id": "R", "action": "rm -rf /"})
+
+    def test_threshold_bounded(self):
+        with self.assertRaises(ValueError):
+            ids_storage.normalize_rule({"rule_id": "R", "threshold": 999999999})
+        with self.assertRaises(ValueError):
+            ids_storage.normalize_rule({"rule_id": "R", "threshold": "abc"})
+
+    def test_valid_rule_normalized(self):
+        out = ids_storage.normalize_rule({"rule_id": "R", "action": "BLOCK",
+                                          "threshold": "12", "allowlist": ["10.0.0.1"]})
+        self.assertEqual(out["action"], "block")
+        self.assertEqual(out["threshold"], 12)
+        self.assertEqual(out["allowlist"], ["10.0.0.1"])
+
+
+class ClientErrorStatusTests(unittest.TestCase):
+    def _handler(self):
+        class H:
+            sent = None
+            def send_json(self, payload, status=200, headers=None):
+                self.sent = (status, payload)
+        return H()
+
+    def test_value_error_is_400(self):
+        h = self._handler()
+        web_monitor.MonitorHandler.client_error(h, ValueError("bad input"))
+        self.assertEqual(h.sent[0], 400)
+
+    def test_unexpected_is_500(self):
+        h = self._handler()
+        web_monitor.MonitorHandler.client_error(h, RuntimeError("bug"))
+        self.assertEqual(h.sent[0], 500)
+        self.assertEqual(h.sent[1]["error"], "Internal error processing the request")
+
+
+class ServerVersionTests(unittest.TestCase):
+    def test_version_string_hides_python(self):
+        vs = web_monitor.MonitorHandler.version_string(None)
+        self.assertNotIn("Python", vs)
+        self.assertEqual(vs, "netaudit-dashboard")
+
+
+class ReadonlyStdoutTests(unittest.TestCase):
+    def test_stderr_not_appended(self):
+        class R:
+            stdout = "good data\n"
+            stderr = "Netlink error\n"
+            returncode = 0
+        with patch("endpoint_audit.subprocess.run", return_value=R()):
+            out = endpoint_audit.run_readonly_command(["ss", "-lntup"])
+        self.assertEqual(out, "good data\n")
+
+
+class DaemonOrderTests(unittest.TestCase):
+    def test_waits_before_first_snapshot(self):
+        calls = []
+
+        class FakeEvent:
+            def __init__(self):
+                self._set = False
+            def is_set(self):
+                return self._set
+            def wait(self, timeout):
+                calls.append("wait")
+                self._set = True  # stop after the first wait
+                return True
+            def set(self):
+                self._set = True
+
+        with patch.object(agent_service, "STOP", FakeEvent()), \
+             patch.object(agent_service, "run_once", lambda *a, **k: calls.append("run")):
+            agent_service.run_daemon(Path(tempfile.mkdtemp()) / "b.json", 10)
+        # wait must happen first, and because it returned True the snapshot is skipped.
+        self.assertEqual(calls, ["wait"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,11 @@ import socket
 import subprocess
 import threading
 
+# Every firewall command runs with a hard timeout. A hung `nft`/`netsh` (kernel
+# lock, unresponsive firewall backend) must not block the IDS engine's worker,
+# which would stall detection for every other event.
+COMMAND_TIMEOUT = 15
+
 
 def validate_address(address):
     ipaddress.ip_address(str(address))
@@ -105,8 +110,8 @@ def find_rule_handle(address, runner=subprocess.run):
     address = validate_address(address)
     try:
         result = runner(["nft", "-a", "list", "chain", "inet", "filter", "input"],
-                         capture_output=True, text=True, check=False)
-    except (OSError, FileNotFoundError):
+                         capture_output=True, text=True, check=False, timeout=COMMAND_TIMEOUT)
+    except (OSError, FileNotFoundError, subprocess.TimeoutExpired):
         return None
     # Match the address only as a whole token, never as a substring: a naive
     # `address in line` would let "10.0.0.1" match the rule for "10.0.0.10" (or
@@ -131,7 +136,12 @@ def apply_block(address, enforce=False, runner=subprocess.run):
     command = block_command(address)
     if not enforce:
         return {"enforced": False, "command": command, "reason": "dry-run"}
-    result = runner(command, capture_output=True, text=True, check=False, shell=False)
+    try:
+        result = runner(command, capture_output=True, text=True, check=False,
+                        shell=False, timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return {"enforced": False, "command": command, "reason": "command-timeout",
+                "detail": f"firewall command exceeded {COMMAND_TIMEOUT}s"}
     enforced = {"enforced": result.returncode == 0, "command": command,
                 "returncode": result.returncode, "stderr": result.stderr[-500:]}
     if enforced["enforced"] and platform.system().lower() != "windows":
@@ -151,7 +161,11 @@ def apply_unblock(address, rule_name="NetAudit-IDS-Temporary", handle=None, runn
             # an error, since the end state (no block in place) is correct.
             return {"enforced": True, "command": None, "reason": "no-matching-rule"}
     command = unblock_command(address, rule_name=rule_name, handle=handle)
-    result = runner(command, capture_output=True, text=True, check=False, shell=False)
+    try:
+        result = runner(command, capture_output=True, text=True, check=False,
+                        shell=False, timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return {"enforced": False, "command": command, "reason": "command-timeout"}
     return {"enforced": result.returncode == 0, "command": command,
             "returncode": result.returncode, "stderr": result.stderr[-500:]}
 

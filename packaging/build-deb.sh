@@ -77,7 +77,11 @@ chmod 0644 "$ROOT"/usr/share/doc/netaudit/*
 
 # --- control + maintainer scripts -------------------------------------------
 SIZE="$(du -sk --exclude=DEBIAN "$ROOT" | cut -f1)"
-sed -e "s|@VERSION@|$VERSION|" -e "s|@SIZE@|$SIZE|" -e "s|@MAINTAINER@|$MAINTAINER|" \
+# Escape the maintainer string for sed's replacement side: a literal backslash,
+# the "&" (which means "the whole match") or the "|" delimiter in a name/email would
+# otherwise corrupt the generated control file.
+MAINTAINER_ESC=$(printf '%s' "$MAINTAINER" | sed -e 's/[\\&|]/\\&/g')
+sed -e "s|@VERSION@|$VERSION|" -e "s|@SIZE@|$SIZE|" -e "s|@MAINTAINER@|$MAINTAINER_ESC|" \
     "$DEB/control.in" > "$ROOT/DEBIAN/control"
 for script in postinst prerm postrm; do
     install -m 0755 "$DEB/$script" "$ROOT/DEBIAN/$script"

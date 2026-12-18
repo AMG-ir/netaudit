@@ -458,7 +458,10 @@ def probe_service_signature(ip, port, timeout):
             return f"PostgreSQL SSL negotiation response ({raw[:1].decode(errors='replace')})"
         if port == 5672 and raw:
             return "AMQP protocol response"
-        return raw.decode(errors="replace").strip().splitlines()[0][:160] if raw else ""
+        # A banner of only CRLF/whitespace strips to "" and "".splitlines() is [],
+        # so [0] raised IndexError (not an OSError) and aborted the whole scan.
+        first_line = raw.decode(errors="replace").strip().splitlines()
+        return first_line[0][:160] if first_line else ""
     except OSError:
         return ""
 
@@ -782,7 +785,13 @@ def _auto_install(name):
         log(f"[!] Don't know the package name for '{name}' on this system.")
         return False
 
-    prefix = [] if _sp.run(["id", "-u"], capture_output=True, text=True).stdout.strip() == "0" else ["sudo"]
+    # `id` may not exist (e.g. Windows) - treat a failed lookup as "not root" rather
+    # than crashing the whole auto-install path.
+    try:
+        is_root = _sp.run(["id", "-u"], capture_output=True, text=True).stdout.strip() == "0"
+    except OSError:
+        is_root = False
+    prefix = [] if is_root else ["sudo"]
     log(f"[*] Installing '{package}' (provides {name}) via {binary} - this needs root privileges...")
     try:
         if needs_update:
@@ -2067,12 +2076,26 @@ def iter_report_findings(report):
             }
 
 
+def csv_safe(value):
+    """Neutralise spreadsheet formula injection in a CSV cell.
+
+    A cell that starts with =, +, -, @, tab or CR/LF is interpreted as a formula by
+    Excel/Sheets when the CSV is opened, and banner-derived fields can contain such
+    text from an untrusted remote host. Prefixing with an apostrophe forces it to be
+    treated as literal text."""
+    text = "" if value is None else str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r", "\n"):
+        return "'" + text
+    return text
+
+
 def build_csv_report(report, path):
     fields = ["host", "port", "service", "severity", "confidence", "title", "evidence", "fix"]
     with open(path, "w", encoding="utf-8-sig", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=fields)
         writer.writeheader()
-        writer.writerows(iter_report_findings(report))
+        writer.writerows({k: csv_safe(v) for k, v in row.items()}
+                         for row in iter_report_findings(report))
 
 
 def _sarif_rule_id(title):
@@ -2540,8 +2563,12 @@ Full documentation: https://github.com/AMG-ir/netaudit
             files = advanced_audit.snapshot_files(args.integrity_path) if args.integrity_path else []
             advisories = []
             if args.advisories:
-                with open(args.advisories, "r", encoding="utf-8") as handle:
-                    advisories = json.load(handle)
+                try:
+                    with open(args.advisories, "r", encoding="utf-8") as handle:
+                        advisories = json.load(handle)
+                except (OSError, ValueError) as error:
+                    log(f"[!] Could not read --advisories '{args.advisories}': {error}. Continuing without advisory matching.")
+                    advisories = []
             # Build advisory-matchable service records from what was actually detected
             # (previously hardcoded to [], so --advisories never matched anything).
             services = advanced_audit.services_from_listeners(
@@ -2550,9 +2577,13 @@ Full documentation: https://github.com/AMG-ir/netaudit
             # (previously never passed, so diff was always None).
             previous_files = None
             if args.baseline:
-                with open(args.baseline, "r", encoding="utf-8") as handle:
-                    prior = json.load(handle)
-                previous_files = (prior.get("file_integrity", {}) or {}).get("current")
+                try:
+                    with open(args.baseline, "r", encoding="utf-8") as handle:
+                        prior = json.load(handle)
+                    previous_files = (prior.get("file_integrity", {}) or {}).get("current")
+                except (OSError, ValueError, AttributeError) as error:
+                    log(f"[!] Could not read --baseline '{args.baseline}': {error}. Skipping file-diff.")
+                    previous_files = None
             result = advanced_audit.build_agent_report(
                 result, files=files, previous_files=previous_files,
                 services=services, advisories=advisories,
@@ -2610,7 +2641,12 @@ Full documentation: https://github.com/AMG-ir/netaudit
             print("Multiple network interfaces are up - which one do you want to scan?")
             for i, (name, ip, cidr) in enumerate(ifaces, 1):
                 print(f"  {i}) {name}: {ip}  ({cidr})")
-            choice = input(f"Pick 1-{len(ifaces)}: ").strip()
+            try:
+                choice = input(f"Pick 1-{len(ifaces)}: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                # Non-interactive/pipe/ctrl-D: exit cleanly instead of a raw traceback.
+                sys.exit("\nAborted - interface selection needs an interactive terminal "
+                         "(pass a target explicitly, e.g. netaudit 192.168.1.0/24).")
             if not choice.isdigit() or not (1 <= int(choice) <= len(ifaces)):
                 sys.exit("Aborted - no valid interface chosen.")
             _, my_ip, net = ifaces[int(choice) - 1]

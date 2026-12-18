@@ -50,11 +50,18 @@ if [ -x "$INSTALL_DIR/bin/python" ] && "$INSTALL_DIR/bin/python" -c 'import pip'
     echo "[*] Existing install found at $INSTALL_DIR - updating in place ..."
 else
     if [ -d "$INSTALL_DIR" ]; then
-        echo "[!] $INSTALL_DIR exists but has no usable virtual environment - recreating it ..."
-        # `python3 -m venv <dir>` on an EXISTING directory does not repair it: it
-        # skips components that are already there, so a missing bin/pip stays
-        # missing. --clear forces a clean rebuild of the environment.
-        python3 -m venv --clear "$INSTALL_DIR"
+        # --clear wipes the target directory. Only do that if it really is (a broken)
+        # venv - i.e. has pyvenv.cfg. If INSTALL_DIR points at some non-venv directory
+        # (a typo, or a path with real data), refuse rather than destroy it.
+        if [ -f "$INSTALL_DIR/pyvenv.cfg" ]; then
+            echo "[!] $INSTALL_DIR is a broken virtual environment - recreating it ..."
+            python3 -m venv --clear "$INSTALL_DIR"
+        else
+            echo "[!] $INSTALL_DIR exists but is not a virtual environment (no pyvenv.cfg)."
+            echo "    Refusing to delete it to avoid destroying unrelated data."
+            echo "    Move/remove it yourself, or point INSTALL_DIR elsewhere, then re-run."
+            exit 1
+        fi
     else
         python3 -m venv "$INSTALL_DIR"
     fi

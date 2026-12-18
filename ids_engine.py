@@ -123,7 +123,8 @@ class IDSEngine:
             raise ValueError("timestamp must be a finite positive number")
         if src in self.allowlist:
             return []
-        now = float(event.get("timestamp", time.time()))
+        # `now` is already the validated float(event["timestamp"]) from above; no
+        # need to re-read it here (the old reassignment was dead).
         auth_failed = _as_bool(event.get("auth_failed"))
         with self.lock:
             self.events.append(dict(event))
@@ -259,6 +260,11 @@ class IDSEngine:
             return "alert-only"
         if self.mode == "recommend":
             return "block-recommended"
+        # Self-DoS guard: never mutate the firewall for a LOW/INFO-confidence signal.
+        # Several detections (DNS tunneling, SMB/RDP indicators) are LOW confidence by
+        # design; blocking on them could cut off legitimate traffic / this host itself.
+        if record.get("confidence") not in ("HIGH", "MEDIUM"):
+            return f"{self.mode}-skipped:low-confidence"
         if self.mode == "temporary-block":
             if self.enforcer:
                 # Report the ACTUAL result: if the adapter's block() returns False

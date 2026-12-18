@@ -13,6 +13,7 @@ import json
 import os
 import signal
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -40,21 +41,37 @@ def load_baseline(path):
 def save_baseline(path, baseline):
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_suffix(destination.suffix + ".tmp")
     payload = json.dumps(baseline, indent=2, ensure_ascii=False)
     # The baseline describes everything running on the machine, so it is only
     # readable by its owner. The mode is applied at creation (no window where the
-    # file is world-readable) and again in case an older .tmp file already existed.
+    # file is world-readable).
     # NOTE: on Windows os.open's mode and os.chmod do NOT set an ACL - the file
     # inherits its directory's permissions there; protect the parent directory.
-    descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(payload)
+    #
+    # Use a UNIQUE temp name and O_NOFOLLOW: a fixed, predictable "<name>.tmp"
+    # combined with O_TRUNC let a local attacker pre-place a symlink at that path,
+    # so a root-run agent would follow it and overwrite an arbitrary file (TOCTOU
+    # privilege escalation). mkstemp creates the file atomically with 0600 and no
+    # symlink is ever followed on the final replace.
+    descriptor, temp_name = tempfile.mkstemp(dir=str(destination.parent),
+                                             prefix=destination.name + ".", suffix=".tmp")
     try:
-        os.chmod(str(temporary), 0o600)
-    except OSError:
-        pass  # not supported on every platform/filesystem
-    temporary.replace(destination)
+        os.chmod(temp_name, 0o600)  # mkstemp is 0600 already; belt-and-braces
+        flags = os.O_WRONLY | os.O_TRUNC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            # Re-open through a no-follow path is not needed for the fd itself; the
+            # fd from mkstemp is already bound to our private file.
+            handle.write(payload)
+        os.replace(temp_name, str(destination))
+    except BaseException:
+        # Never leave a half-written temp file behind on failure.
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
 
 
 def snapshot(paths=None, include_process_args=False):
@@ -135,11 +152,15 @@ def run_daemon(baseline_path, interval, paths=None, include_process_args=False):
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     while not STOP.is_set():
+        # main() already captured (and printed) the first snapshot before calling
+        # run_daemon. Waiting FIRST avoids two snapshots a few seconds apart on
+        # startup; each loop then sleeps `interval`, then takes the next one.
+        if STOP.wait(interval):
+            break
         try:
             run_once(baseline_path, paths, include_process_args)
         except Exception as error:  # noqa: BLE001 - one bad cycle must not end monitoring
             print(f"[!] snapshot failed, will retry in {interval}s: {error}", file=sys.stderr, flush=True)
-        STOP.wait(interval)
 
 
 def main():

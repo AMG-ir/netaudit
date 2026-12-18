@@ -47,19 +47,25 @@ class IDSAgent:
         # is actually exercised in the live path, not only in tests.
         now = time.time()
         src = str(event.get("src_ip"))
-        for sig in ids_signatures.inspect_metadata(event):
-            key = (src, sig["rule_id"], str(event.get("dst_ip")))
-            last = self._sig_last.get(key)
-            if last is not None and now - last < self.sig_cooldown:
-                continue
-            self._sig_last[key] = now
-            alerts.append({
-                "id": uuid.uuid4().hex, "rule_id": sig["rule_id"],
-                "severity": sig["severity"], "source": src,
-                "title": sig["title"], "evidence": {"match": "metadata-signature"},
-                "confidence": sig.get("confidence", "LOW"), "action": "alert-only",
-                "created": now,
-            })
+        # The engine already skips allowlisted sources; the signature loop below does
+        # NOT go through the engine, so it must honour the allowlist too - otherwise a
+        # source the operator explicitly allowed still produced signature alerts.
+        dst = str(event.get("dst_ip"))
+        allowed = getattr(self.engine, "allowlist", set())
+        if src not in allowed and dst not in allowed:
+            for sig in ids_signatures.inspect_metadata(event):
+                key = (src, sig["rule_id"], dst)
+                last = self._sig_last.get(key)
+                if last is not None and now - last < self.sig_cooldown:
+                    continue
+                self._sig_last[key] = now
+                alerts.append({
+                    "id": uuid.uuid4().hex, "rule_id": sig["rule_id"],
+                    "severity": sig["severity"], "source": src,
+                    "title": sig["title"], "evidence": {"match": "metadata-signature"},
+                    "confidence": sig.get("confidence", "LOW"), "action": "alert-only",
+                    "created": now,
+                })
         if len(self._sig_last) > 5000:
             self._sig_last = {k: v for k, v in self._sig_last.items()
                               if now - v < self.sig_cooldown * 2}

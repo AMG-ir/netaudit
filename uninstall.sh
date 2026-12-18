@@ -16,12 +16,12 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-if [ -L "$BIN_LINK" ]; then
+if [ -L "$BIN_LINK" ] || [ -e "$BIN_LINK" ]; then
     echo "[*] Removing $BIN_LINK ..."
     rm -f "$BIN_LINK"
 fi
 
-if [ -L "$WEB_LINK" ]; then
+if [ -L "$WEB_LINK" ] || [ -e "$WEB_LINK" ]; then
     echo "[*] Removing $WEB_LINK ..."
     rm -f "$WEB_LINK"
 fi

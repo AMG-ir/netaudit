@@ -156,6 +156,10 @@ JOBS = {}
 MAX_JOBS = 50
 ACTIVE_JOB_ID = None
 JOB_LOCK = threading.Lock()
+# OSV ecosystems the dashboard will query. Bounding this prevents an arbitrary
+# client string from reaching the advisory-fetch logic / outbound request.
+CVE_ECOSYSTEMS = {"PyPI", "npm", "Go", "crates.io", "RubyGems", "Maven", "Hex",
+                  "Packagist", "NuGet", "Pub", "CPAN", "Linux", "OSS-Fuzz"}
 IDS_ENGINE = ids_engine.IDSEngine(mode="detect")
 IDS_AGENT = None          # ids_agent.IDSAgent, created in main() after ensure_state_dir()
 IDS_LOCK = threading.Lock()
@@ -250,7 +254,10 @@ def session_csrf_token(token):
 def session_role(token):
     with SESSION_LOCK:
         session = SESSIONS.get(token)
-        return session.get("role", "admin") if isinstance(session, dict) else "admin"
+        # Deny-by-default: a missing/expired session must NOT resolve to "admin".
+        # Returning "admin" here meant an admin-only route could pass its role gate
+        # in the window where the session had already been dropped.
+        return session.get("role") if isinstance(session, dict) else None
 
 
 def change_web_password(current, new_password):
@@ -362,10 +369,18 @@ def load_web_history():
             "SELECT id, created, target, scanned, hosts, findings, options_json, report_json "
             "FROM scan_history ORDER BY created DESC LIMIT 20"
         ).fetchall()
-        HISTORY = [{"id": row[0], "created": row[1], "target": row[2],
+        # A single corrupt row (bad options/report JSON) used to raise and abort the
+        # whole load, so one damaged record hid the entire history. Skip bad rows.
+        parsed_rows = []
+        for row in rows:
+            try:
+                parsed_rows.append({
+                    "id": row[0], "created": row[1], "target": row[2],
                     "scanned": row[3], "hosts": row[4], "findings": row[5],
-                    "options": json.loads(row[6]), "report": json.loads(row[7])}
-                   for row in rows]
+                    "options": json.loads(row[6]), "report": json.loads(row[7])})
+            except (ValueError, TypeError):
+                continue
+        HISTORY = parsed_rows
     finally:
         connection.close()
 
@@ -853,6 +868,27 @@ def validate_scan_options(options):
         value = options.get(key, "")
         if not isinstance(value, str) or len(value) > limit:
             raise ValueError(f"{key} is too long or invalid")
+    # ports/udp_ports are comma lists of single ports or a-b ranges; validate each so a
+    # bad or out-of-range token is rejected here, not silently dropped in the worker.
+    for key in ("ports", "udp_ports"):
+        for token in str(options.get(key, "")).split(","):
+            token = token.strip()
+            if not token:
+                continue
+            bounds = token.split("-")
+            if len(bounds) == 1:
+                numbers = bounds
+            elif len(bounds) == 2:
+                numbers = bounds
+            else:
+                raise ValueError(f"{key} has an invalid range: {token!r}")
+            for number in numbers:
+                try:
+                    port = int(number)
+                except ValueError:
+                    raise ValueError(f"{key} must be ports/ranges, got {token!r}")
+                if not 1 <= port <= 65535:
+                    raise ValueError(f"{key} port out of range: {port}")
     for key in ("udp", "check_shares", "check_upnp", "fingerprint_os", "mac_lookup",
                 "check_default_creds", "history", "skip_discovery", "audit"):
         if key in options and not isinstance(options[key], bool):
@@ -962,6 +998,33 @@ class MonitorHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", build_csp(script_nonce))
         self.send_header("Cache-Control", "no-store")
 
+    def version_string(self):
+        # BaseHTTPRequestHandler would put "Python/3.x" in the Server header; that is
+        # an unnecessary disclosure. Report only the app.
+        return "netaudit-dashboard"
+
+    def send_error(self, code, message=None, explain=None):
+        # Default send_error emits an HTML page that reflects `message` (a possible
+        # injection surface) and carries no security headers. Send a plain-text body
+        # with the same security headers as normal responses instead.
+        try:
+            short, _long = self.responses[code]
+        except KeyError:
+            short = "Error"
+        if message is None:
+            message = short
+        body = f"Error {code}: {message}".encode("utf-8")
+        self.send_response(code)
+        self.send_security_headers()
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD" and code not in (204, 304):
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+
     def authenticated(self):
         return session_from_request(self) is not None
 
@@ -979,9 +1042,17 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": "Password change required before continuing",
                                 "must_change_password": True}, 403)
                 return False
-            if write and self.headers.get("X-CSRF-Token") != session_csrf_token(token):
-                self.send_json({"error": "CSRF token required"}, 403)
-                return False
+            if write:
+                # Fail CLOSED. The old one-liner `header != session_csrf_token(token)`
+                # passed when BOTH sides were None (session expired between the auth
+                # check and this line, or a session without a csrf key): None != None
+                # is False, so the request skipped the CSRF gate entirely.
+                expected = session_csrf_token(token)
+                provided = self.headers.get("X-CSRF-Token")
+                if (not expected or not provided
+                        or not hmac.compare_digest(str(provided), str(expected))):
+                    self.send_json({"error": "CSRF token required"}, 403)
+                    return False
             if role == "admin" and session_role(token) != "admin":
                 self.send_json({"error": "Administrator role required"}, 403)
                 return False
@@ -1002,15 +1073,16 @@ class MonitorHandler(BaseHTTPRequestHandler):
         """Send a client-safe error response.
 
         Deliberate ValueError messages (input validation) are returned as written
-        so the UI can show them; any other exception is logged in full to stderr
-        and a generic message is returned, so internal paths and tracebacks never
-        reach the browser."""
+        so the UI can show them, with the caller's status (400 by default). Any
+        other exception is an unexpected server-side fault: it is logged in full to
+        stderr and reported as 500 (not 400), so the client can tell "my request was
+        bad" from "the server hit a bug" - and internal paths/tracebacks never reach
+        the browser."""
         if isinstance(error, ValueError):
-            message = str(error)
+            self.send_json({"error": str(error)}, status)
         else:
             traceback.print_exc()
-            message = "Internal error processing the request"
-        self.send_json({"error": message}, status)
+            self.send_json({"error": "Internal error processing the request"}, 500)
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -1093,9 +1165,12 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 severity[alert["severity"]] = severity.get(alert["severity"], 0) + 1
             with IDS_LOCK:
                 capture_running = bool(IDS_AGENT and IDS_AGENT.thread and IDS_AGENT.thread.is_alive())
+                # Read the engine snapshot under the SAME lock the capture thread
+                # holds while mutating it, so a summary never sees a torn structure.
+                engine_state = IDS_ENGINE.export_state() if IDS_ENGINE else {}
             self.send_json({"alerts": len(alerts), "severity": severity,
                             "capture_running": capture_running,
-                            "engine": IDS_ENGINE.export_state()})
+                            "engine": engine_state})
             return
         if parsed.path == "/api/report":
             with STATE_LOCK:
@@ -1118,7 +1193,8 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 fields = ["host", "port", "service", "severity", "confidence", "title", "evidence", "fix"]
                 writer = __import__("csv").DictWriter(buffer, fieldnames=fields)
                 writer.writeheader()
-                writer.writerows(netaudit.iter_report_findings(report))
+                writer.writerows({k: netaudit.csv_safe(v) for k, v in row.items()}
+                                 for row in netaudit.iter_report_findings(report))
                 body, content_type, filename = buffer.getvalue().encode("utf-8-sig"), "text/csv", "netaudit-report.csv"
             elif export_format == "sarif":
                 import tempfile
@@ -1329,7 +1405,11 @@ class MonitorHandler(BaseHTTPRequestHandler):
             try:
                 payload = self.read_json()
                 package = str(payload.get("package", "")).strip()
-                ecosystem = str(payload.get("ecosystem", "PyPI"))
+                ecosystem = str(payload.get("ecosystem", "PyPI")).strip()
+                # Allowlist the OSV ecosystems we actually support instead of passing an
+                # arbitrary client string into the update logic / outbound request.
+                if ecosystem not in CVE_ECOSYSTEMS:
+                    raise ValueError("unsupported ecosystem: " + ", ".join(sorted(CVE_ECOSYSTEMS)))
                 if "database" in payload:
                     raise ValueError("the advisory cache location cannot be set through the API")
                 WEB_DATA_DIR.mkdir(parents=True, exist_ok=True)

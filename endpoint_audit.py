@@ -48,7 +48,10 @@ def run_readonly_command(command, timeout=8):
         result = subprocess.run(list(command), capture_output=True, text=True,
                                timeout=timeout, check=False, shell=False,
                                encoding="utf-8", errors="replace")
-        return (result.stdout or "") + (result.stderr or "")
+        # Return stdout only. Appending stderr let a command's warnings (e.g. ss
+        # "Netlink error") get concatenated into the data the parsers read, corrupting
+        # their output. stderr is intentionally discarded here.
+        return result.stdout or ""
     except (OSError, subprocess.SubprocessError):
         return ""
 

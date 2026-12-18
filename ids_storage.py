@@ -9,6 +9,37 @@ import time
 
 MAX_ALERTS = 5000
 
+# Rule fields are operator-supplied through the dashboard and then read back into
+# the live engine, so they must be validated/bounded here (single source), not
+# trusted as an arbitrary dict.
+RULE_ACTIONS = {"alert", "block", "monitor"}
+MAX_RULE_THRESHOLD = 100000
+
+
+def normalize_rule(rule):
+    """Return a safe rule dict or raise ValueError on bad input.
+
+    action is allowlisted, threshold is a bounded integer, allowlist is a list of
+    short strings, enabled is a bool. This is the shape stored and later applied."""
+    rule_id = str(rule.get("rule_id", "")).strip()
+    if not rule_id:
+        raise ValueError("rule_id is required")
+    action = str(rule.get("action", "alert")).strip().lower()
+    if action not in RULE_ACTIONS:
+        raise ValueError("action must be one of: " + ", ".join(sorted(RULE_ACTIONS)))
+    try:
+        threshold = int(rule.get("threshold", 20))
+    except (TypeError, ValueError):
+        raise ValueError("threshold must be an integer")
+    if not 1 <= threshold <= MAX_RULE_THRESHOLD:
+        raise ValueError(f"threshold must be between 1 and {MAX_RULE_THRESHOLD}")
+    raw_allow = rule.get("allowlist", []) or []
+    if not isinstance(raw_allow, (list, tuple)):
+        raise ValueError("allowlist must be a list")
+    allowlist = [str(item).strip()[:64] for item in raw_allow][:1000]
+    return {"rule_id": rule_id[:128], "enabled": bool(rule.get("enabled", True)),
+            "action": action, "threshold": threshold, "allowlist": allowlist}
+
 
 def open_store(path, check_same_thread=True):
     db = sqlite3.connect(path, timeout=5, check_same_thread=check_same_thread)
@@ -48,9 +79,10 @@ def list_alerts(db, limit=100):
 
 
 def upsert_rule(db, rule):
+    rule = normalize_rule(rule)
     db.execute("INSERT OR REPLACE INTO ids_rules VALUES (?, ?, ?, ?, ?, ?)",
-               (rule["rule_id"], int(bool(rule.get("enabled", True))), rule.get("action", "alert"),
-                int(rule.get("threshold", 20)), json.dumps(rule.get("allowlist", [])), time.time()))
+               (rule["rule_id"], int(rule["enabled"]), rule["action"],
+                rule["threshold"], json.dumps(rule["allowlist"]), time.time()))
     db.commit()
 
 

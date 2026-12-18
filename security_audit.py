@@ -183,7 +183,8 @@ def parse_netstat_listeners(text):
     own line pattern; previously UDP rows were dropped entirely.
     """
     listeners = []
-    tcp = re.compile(r"^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING(?:\s+(\d+))?", re.I)
+    # Windows netstat prints LISTENING; netstat on Linux prints LISTEN. Accept both.
+    tcp = re.compile(r"^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTEN(?:ING)?(?:\s+(\d+))?", re.I)
     udp = re.compile(r"^\s*UDP\s+(\S+):(\d+)\s+\S+(?:\s+(\d+))?", re.I)
     for line in str(text).splitlines():
         match = tcp.search(line) or udp.search(line)

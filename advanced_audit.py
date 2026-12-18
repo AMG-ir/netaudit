@@ -127,7 +127,11 @@ def match_cve_advisories(services, advisories):
         for advisory in advisories or []:
             wanted = str(advisory.get("product", "")).lower()
             threshold = _version_tuple(advisory.get("below", ""))
-            if wanted and wanted in product and threshold and current < threshold:
+            # Match the product on whole tokens, not as a substring: `wanted in product`
+            # let advisory "http" match service "https" and "ssh" match "openssh".
+            product_tokens = re.split(r"[^a-z0-9]+", product)
+            product_matches = bool(wanted) and (wanted == product or wanted in product_tokens)
+            if product_matches and threshold and _version_lt(current, threshold):
                 results.append({"cve": advisory.get("cve", "unknown"),
                                 "product": product, "version": version,
                                 "evidence": f"{product} {version} < {advisory['below']}",
@@ -138,6 +142,18 @@ def match_cve_advisories(services, advisories):
 def _version_tuple(value):
     match = re.findall(r"\d+", str(value))
     return tuple(int(item) for item in match[:4]) if match else ()
+
+
+def _version_lt(current, threshold):
+    """Compare two version tuples, right-padding the shorter one with zeros.
+
+    Plain tuple comparison is wrong here: (8,) < (8, 0) is True in Python, so a
+    service reported as version "8" would be flagged vulnerable against an advisory
+    for "below 8.0" even though they are the same release."""
+    length = max(len(current), len(threshold))
+    padded_current = current + (0,) * (length - len(current))
+    padded_threshold = threshold + (0,) * (length - len(threshold))
+    return padded_current < padded_threshold
 
 
 def analyze_dns_observations(observations, approved_resolvers=None):
