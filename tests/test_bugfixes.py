@@ -1202,5 +1202,214 @@ class BilingualDashboardTests(unittest.TestCase):
                 p.stop()
 
 
+# Round 7: two-reviewer findings on the bilingual release ----------------------
+
+class EncodingIntegrityTests(unittest.TestCase):
+    # The em dash and shield emoji were double-encoded to 'â€”' / 'ðŸ›¡' by a Windows
+    # edit; that broke ./netaudit.py (shebang) and the HTML/PDF report titles.
+    MARKERS = ("â€", "ðŸ", "Ã¢", "â„")
+
+    def test_no_mojibake_in_sources(self):
+        root = Path(netaudit.__file__).resolve().parent
+        offenders = []
+        for ext in ("*.py", "*.html", "*.md"):
+            for fp in root.rglob(ext):
+                if "__pycache__" in str(fp) or os.sep + "tests" + os.sep in str(fp):
+                    continue
+                text = fp.read_bytes().decode("utf-8", errors="replace")
+                if any(m in text for m in self.MARKERS):
+                    offenders.append(fp.name)
+        self.assertEqual(offenders, [])
+
+    def test_em_dash_and_shield_present_in_source(self):
+        src = Path(netaudit.__file__).read_text(encoding="utf-8")
+        self.assertIn("\u2014", src)        # real em dash
+        self.assertIn("\U0001F6E1", src)   # real shield emoji
+        self.assertNotIn("â€”", src)
+
+    def test_html_map_output_is_clean(self):
+        report = {"target": "10.0.0.1", "started": "2026-01-01 00:00:00", "scanned": 1,
+                  "hosts": [{"ip": "10.0.0.1", "mac": "00:11:22:33:44:55",
+                             "vendor": "Acme", "services": {}, "findings": []}]}
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "m.html"
+            netaudit.build_html_map(report, str(p))
+            html = p.read_text(encoding="utf-8")
+        self.assertNotIn("â€", html)
+        self.assertNotIn("ðŸ", html)
+        self.assertIn("\U0001F6E1", html)   # shield renders correctly
+
+
+class HttpsBannerRetentionTests(unittest.TestCase):
+    # Opportunistic TLS on a nonstandard port used to throw away check_http's banner,
+    # so https was detected but the Server version (and its finding) was lost.
+    def test_https_nonstandard_port_keeps_server_banner(self):
+        def fake_check_http(ip, port, use_tls, timeout, add):
+            return "nginx/1.18.0" if use_tls else None
+        with patch.object(netaudit, "grab_banner", return_value=""), \
+             patch.object(netaudit, "probe_service_signature", return_value=""), \
+             patch.object(netaudit, "port_speaks_tls", return_value=True), \
+             patch.object(netaudit, "check_tls", return_value=True), \
+             patch.object(netaudit, "check_http", side_effect=fake_check_http):
+            services, findings, _ = netaudit.analyze_host("10.0.0.1", [8080], 1)
+        self.assertEqual(services[8080]["banner"], "nginx/1.18.0")
+        self.assertTrue(any("Known-weak version" in f["title"] for f in findings),
+                        findings)
+
+
+class FirewallIPv6ProtectionTests(unittest.TestCase):
+    def tearDown(self):
+        firewall_adapters._GATEWAYS = None
+
+    def test_local_addresses_returns_a_set(self):
+        self.assertIsInstance(firewall_adapters._local_addresses(), set)
+
+    def test_ipv6_gateway_is_protected(self):
+        with patch.object(firewall_adapters, "_default_gateways", return_value={"fe80::1"}), \
+             patch.object(firewall_adapters, "_local_addresses", return_value=set()):
+            self.assertTrue(firewall_adapters.is_protected_address("fe80::1"))
+            self.assertFalse(firewall_adapters.is_protected_address("2001:db8::5"))
+
+    def test_ipv6_default_route_is_parsed(self):
+        firewall_adapters._GATEWAYS = None
+        calls = []
+
+        def fake_run(args, **kw):
+            calls.append(args)
+            out = ""
+            if "-6" in args:
+                out = "default via fe80::1 dev eth0 proto ra metric 100\n"
+            return type("R", (), {"stdout": out})()
+        with patch.object(firewall_adapters.platform, "system", return_value="Linux"), \
+             patch.object(firewall_adapters.subprocess, "run", side_effect=fake_run):
+            gws = firewall_adapters._default_gateways()
+        self.assertIn("fe80::1", gws)
+        self.assertTrue(any("-6" in a for a in calls), "must query IPv6 default route")
+
+
+class IdsStorageEnabledBoolTests(unittest.TestCase):
+    def test_string_false_is_not_enabled(self):
+        self.assertFalse(ids_storage.normalize_rule({"rule_id": "R", "enabled": "false"})["enabled"])
+        self.assertFalse(ids_storage.normalize_rule({"rule_id": "R", "enabled": "0"})["enabled"])
+        self.assertTrue(ids_storage.normalize_rule({"rule_id": "R", "enabled": "true"})["enabled"])
+        self.assertTrue(ids_storage.normalize_rule({"rule_id": "R"})["enabled"])
+        self.assertFalse(ids_storage.normalize_rule({"rule_id": "R", "enabled": False})["enabled"])
+
+
+class BruteForceProtocolTests(unittest.TestCase):
+    def _ev(self, ts, proto):
+        return {"timestamp": ts, "src_ip": "10.0.0.5", "dst_ip": "10.0.0.1",
+                "dst_port": 22, "protocol": proto, "auth_failed": True}
+
+    def test_tcp_and_udp_failures_are_not_combined(self):
+        eng = ids_engine.IDSEngine(mode="detect", threshold=20, window_seconds=600)
+        fired = []
+        for i in range(4):
+            fired += [a["rule_id"] for a in eng.ingest(self._ev(i + 1, "tcp"))]
+            fired += [a["rule_id"] for a in eng.ingest(self._ev(i + 100, "udp"))]
+        self.assertNotIn("AUTH-BRUTE-FORCE", fired)
+        # 5 real TCP failures on the same service (still inside the window) -> alert.
+        fired = [a["rule_id"] for a in eng.ingest(self._ev(200, "tcp"))]
+        self.assertIn("AUTH-BRUTE-FORCE", fired)
+
+
+class RpmDocFilenameTests(unittest.TestCase):
+    def test_readme_and_build_script_use_dash_filename(self):
+        root = Path(netaudit.__file__).resolve().parent
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        build = (root / "packaging" / "build-rpm.sh").read_text(encoding="utf-8")
+        self.assertIn("netaudit-<version>-1.noarch.rpm", readme)
+        self.assertNotIn("netaudit_<version>-1.noarch.rpm", readme)
+        self.assertIn("netaudit-<version>-1.noarch.rpm", build)
+        self.assertNotIn("netaudit_<version>-1.noarch.rpm", build)
+
+
+# Round 8: dashboard scan UX (results hidden / page offline during scan) --------
+import threading
+
+
+class ScanResultPublicationTests(unittest.TestCase):
+    """A completed scan must publish its report and keep it, even if the post-scan
+    side-effects (history write, alert webhook) fail or hang. Previously those ran
+    BEFORE the status flipped to complete, so a failing webhook turned a successful
+    scan into 'error' with no results shown."""
+
+    REPORT = {"job_id": "j", "started": "2026-01-01 00:00:00", "target": "10.0.0.1",
+              "scanned": 1, "hosts": [{"ip": "10.0.0.1", "services": {}, "findings": []}],
+              "risk_score": 10, "changes": []}
+
+    def _run(self, record_history, send_monitor_alert):
+        job_id = "j-test"
+        with web_monitor.JOB_LOCK:
+            web_monitor.JOBS[job_id] = {"id": job_id, "status": "queued",
+                                        "created": time.time(), "report": None}
+        with web_monitor.STATE_LOCK:
+            web_monitor.STATE.update({"status": "idle", "report": None, "job_id": None})
+        try:
+            with patch.object(web_monitor, "run_scan", return_value=self.REPORT), \
+                 patch.object(web_monitor, "record_history", side_effect=record_history), \
+                 patch.object(web_monitor, "send_monitor_alert", side_effect=send_monitor_alert):
+                web_monitor.process_job(job_id, {"profile": "quick"}, threading.Event())
+            with web_monitor.STATE_LOCK:
+                return web_monitor.STATE["status"], web_monitor.STATE["report"]
+        finally:
+            with web_monitor.JOB_LOCK:
+                web_monitor.JOBS.pop(job_id, None)
+
+    def test_results_survive_failing_side_effects(self):
+        def boom(*a, **k):
+            raise RuntimeError("webhook down")
+        status, report = self._run(boom, boom)
+        self.assertEqual(status, "complete")          # not downgraded to 'error'
+        self.assertIs(report, self.REPORT)             # results still published
+
+    def test_report_is_published_before_side_effects_run(self):
+        seen = {}
+        def record(*a, **k):
+            with web_monitor.STATE_LOCK:
+                seen["status_at_history"] = web_monitor.STATE["status"]
+                seen["report_at_history"] = web_monitor.STATE.get("report")
+            return {"id": "h1"}
+        status, report = self._run(record, lambda *a, **k: None)
+        self.assertEqual(seen["status_at_history"], "complete")
+        self.assertIs(seen["report_at_history"], self.REPORT)
+
+
+class DashboardKeepAliveTests(unittest.TestCase):
+    def test_handler_advertises_http11(self):
+        self.assertEqual(web_monitor.MonitorHandler.protocol_version, "HTTP/1.1")
+
+    def test_two_requests_reuse_one_connection(self):
+        import http.client
+        from concurrent.futures import ThreadPoolExecutor
+        # Bring up the real server on an ephemeral port with a throwaway state dir.
+        with tempfile.TemporaryDirectory() as d:
+            patches = [
+                patch.object(web_monitor, "WEB_DATA_DIR", Path(d)),
+                patch.object(web_monitor, "HISTORY_DB", str(Path(d) / "h.sqlite3")),
+            ]
+            for p in patches:
+                p.start()
+            server = web_monitor.DashboardServer(("127.0.0.1", 0), web_monitor.MonitorHandler)
+            port = server.server_address[1]
+            th = threading.Thread(target=server.serve_forever, daemon=True)
+            th.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/")            # static index, no auth needed
+                r1 = conn.getresponse(); r1.read()
+                # Second request on the SAME connection: only succeeds if the server
+                # kept it alive (HTTP/1.1). With HTTP/1.0 the socket would be closed.
+                conn.request("GET", "/")
+                r2 = conn.getresponse(); r2.read()
+                self.assertEqual(r1.status, 200)
+                self.assertEqual(r2.status, 200)
+                conn.close()
+            finally:
+                server.shutdown(); server.server_close()
+                for p in patches:
+                    p.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

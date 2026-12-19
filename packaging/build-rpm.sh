@@ -7,7 +7,7 @@
 #   DIST_DIR=/some/dir packaging/build-rpm.sh   (default: ./dist)
 #
 # Needs rpmbuild (package "rpm-build"). Install the result with:
-#   sudo dnf install ./dist/netaudit_<version>-1.noarch.rpm    (or: sudo rpm -Uvh ...)
+#   sudo dnf install ./dist/netaudit-<version>-1.noarch.rpm    (or: sudo rpm -Uvh ...)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -887,54 +887,77 @@ def job_view(job):
 def job_worker():
     while True:
         job_id, options, cancel_event = JOB_QUEUE.get()
+        try:
+            process_job(job_id, options, cancel_event)
+        finally:
+            JOB_QUEUE.task_done()
+
+
+def process_job(job_id, options, cancel_event):
+    """Run one queued scan job. Split out of job_worker so it can be exercised
+    directly (without the infinite queue loop) in tests."""
+    with JOB_LOCK:
+        job = JOBS.get(job_id)
+        if not job or job["status"] == "cancelled":
+            return
+        job["status"] = "running"
+    set_active_job_id(job_id)
+    # Reset the module-level fallback cancel flag at job start so a previously-set
+    # (never-cleared) CANCEL_EVENT cannot instantly abort a fresh scan that runs via
+    # the global default. Per-job cancel uses its own event.
+    CANCEL_EVENT.clear()
+    update_state(status="running", job_id=job_id, phase="starting", progress=0,
+                 message_key="status_starting", report=None, error=None, log=[])
+    try:
+        report = run_scan(options, job_id, cancel_event)
+        # Publish the finished report FIRST so the dashboard can render it the
+        # moment the status flips to complete. History persistence and alert
+        # webhooks are side-effects: they must never delay completion nor, if one
+        # fails (e.g. a slow/unreachable webhook), downgrade a successful scan to
+        # 'error' with the results hidden.
         with JOB_LOCK:
             job = JOBS.get(job_id)
-            if not job or job["status"] == "cancelled":
-                JOB_QUEUE.task_done()
-                continue
-            job["status"] = "running"
-        set_active_job_id(job_id)
-        # Reset the module-level fallback cancel flag at job start so a previously-set
-        # (never-cleared) CANCEL_EVENT cannot instantly abort a fresh scan that runs via
-        # the global default. Per-job cancel uses its own event.
-        CANCEL_EVENT.clear()
-        update_state(status="running", job_id=job_id, phase="starting", progress=0,
-                     message_key="status_starting", report=None, error=None, log=[])
+            if job:
+                job.update({"status": "complete", "report": report,
+                            "completed": time.time()})
+        update_state(status="complete", report=report,
+                     risk_score=report.get("risk_score", 0), job_id=job_id)
         try:
-            report = run_scan(options, job_id, cancel_event)
             entry = record_history(report, options)
+            with JOB_LOCK:
+                job = JOBS.get(job_id)
+                if job:
+                    job["history_id"] = entry["id"]
+            update_state(history_id=entry["id"], job_id=job_id)
+        except Exception:
+            traceback.print_exc()
+        try:
             send_monitor_alert(report, report.get("changes", []))
-            with JOB_LOCK:
-                job = JOBS.get(job_id)
-                if job:
-                    job.update({"status": "complete", "report": report,
-                                "history_id": entry["id"], "completed": time.time()})
-            update_state(status="complete", report=report, history_id=entry["id"],
-                         risk_score=report.get("risk_score", 0), job_id=job_id)
-        except ScanCancelled as error:
-            with JOB_LOCK:
-                job = JOBS.get(job_id)
-                if job:
-                    job.update({"status": "cancelled", "error": None, "completed": time.time()})
-            update_state(status="cancelled", phase="cancelled",
-                         message_key=getattr(error, "key", "scan_cancelled"),
-                         message_params=getattr(error, "params", {}),
-                         error=None, report=None, job_id=job_id)
-        except Exception as error:
-            error_key = getattr(error, "key", None)
-            error_params = getattr(error, "params", {}) or {}
-            with JOB_LOCK:
-                job = JOBS.get(job_id)
-                if job:
-                    job.update({"status": "error", "error": str(error),
-                                "error_key": error_key, "error_params": error_params,
-                                "completed": time.time()})
-            update_state(status="error", phase="error", message_key="status_error",
-                         error=str(error), error_key=error_key, error_params=error_params,
-                         report=None, job_id=job_id)
-        finally:
-            set_active_job_id(None)
-            JOB_QUEUE.task_done()
+        except Exception:
+            traceback.print_exc()
+    except ScanCancelled as error:
+        with JOB_LOCK:
+            job = JOBS.get(job_id)
+            if job:
+                job.update({"status": "cancelled", "error": None, "completed": time.time()})
+        update_state(status="cancelled", phase="cancelled",
+                     message_key=getattr(error, "key", "scan_cancelled"),
+                     message_params=getattr(error, "params", {}),
+                     error=None, report=None, job_id=job_id)
+    except Exception as error:
+        error_key = getattr(error, "key", None)
+        error_params = getattr(error, "params", {}) or {}
+        with JOB_LOCK:
+            job = JOBS.get(job_id)
+            if job:
+                job.update({"status": "error", "error": str(error),
+                            "error_key": error_key, "error_params": error_params,
+                            "completed": time.time()})
+        update_state(status="error", phase="error", message_key="status_error",
+                     error=str(error), error_key=error_key, error_params=error_params,
+                     report=None, job_id=job_id)
+    finally:
+        set_active_job_id(None)
 
 
 def _prune_jobs_locked():
@@ -1216,6 +1239,12 @@ class DashboardServer(ThreadingHTTPServer):
 
 class MonitorHandler(BaseHTTPRequestHandler):
     server_version = "NetAuditWeb/1.0"
+    # HTTP/1.1 keep-alive: the dashboard polls /api/status ~1.2/s, and with HTTP/1.0
+    # every poll opened a fresh TCP connection + worker thread (and a TIME_WAIT). During
+    # a scan that churn made the server slow to accept a reload. Every response here
+    # sets Content-Length, so persistent connections are safe; idle sockets still close
+    # after REQUEST_TIMEOUT.
+    protocol_version = "HTTP/1.1"
     # StreamRequestHandler applies this to the socket, so reads of the request
     # line, headers and body all time out (see REQUEST_TIMEOUT).
     timeout = REQUEST_TIMEOUT

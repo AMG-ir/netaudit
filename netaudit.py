@@ -1125,7 +1125,14 @@ def analyze_host(ip, open_ports, timeout, check_creds=False, check_shares=False,
                 and port_speaks_tls(ip, port, timeout)):
             tls_detected = check_tls(ip, port, timeout, add)
             if port in HTTP_PORTS or port not in COMMON_PORTS:
-                http_detected = check_http(ip, port, True, timeout, add) is not None
+                # check_http returns the Server header (the banner). Keep it: the old
+                # code collapsed the result to a bare boolean, so https detected on a
+                # nonstandard port lost its banner and check_version_flags never ran -
+                # contradicting what CHANGELOG/README claim about version detection.
+                http_banner = check_http(ip, port, True, timeout, add)
+                http_detected = http_banner is not None
+                if http_banner:
+                    banner = http_banner
                 http_over_tls = http_detected
 
         if banner.startswith("SSH-"):
@@ -1680,7 +1687,7 @@ def build_pdf_report(report, path):
     for h in report["hosts"]:
         host_title = f"Host: {esc(h['ip'])}"
         if h.get("mac"):
-            host_title += f"  â€”  {esc(h.get('vendor', mac_vendor(h['mac'])))} ({esc(h['mac'])})"
+            host_title += f"  —  {esc(h.get('vendor', mac_vendor(h['mac'])))} ({esc(h['mac'])})"
         story.append(Paragraph(host_title, h2))
         if h.get("os_guess"):
             story.append(Paragraph(
@@ -1740,7 +1747,7 @@ def build_pdf_report(report, path):
             for sh in h["shares"]:
                 files_preview = esc(", ".join(sh["files"][:12])) if sh["files"] else "(listing not captured)"
                 more = f" (+{len(sh['files']) - 12} more)" if len(sh["files"]) > 12 else ""
-                txt = (f"<b>{esc(sh['type'].upper())}</b> â€” {esc(sh['address'])}<br/>"
+                txt = (f"<b>{esc(sh['type'].upper())}</b> — {esc(sh['address'])}<br/>"
                        f"Auth: {esc(sh['auth'])}<br/>Files: {files_preview}{more}")
                 p = Paragraph(txt, body)
                 t = Table([[p]], colWidths=[160 * mm])
@@ -2071,7 +2078,7 @@ def build_html_map(report, path):
   .count {{ font-size: 12px; color: #9ca3af; }}
 </style></head>
 <body>
-  <h1>ðŸ›¡ NetAudit Host Overview</h1>
+  <h1>🛡 NetAudit Host Overview</h1>
   <div class="meta">Target: {esc(report['target'])} &nbsp;|&nbsp; Generated: {esc(report['started'])} &nbsp;|&nbsp;
   Hosts up: {len(report['hosts'])}/{report['scanned']}</div>
   <div class="grid">{''.join(nodes_html)}</div>

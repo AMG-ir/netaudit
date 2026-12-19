@@ -143,10 +143,11 @@ class IDSEngine:
             self.events.append(dict(event))
             history = self.sources[src]
             self._source_last[src] = now
-            # (timestamp, dst_port, dst_ip, auth_failed) - the destination and the
-            # auth-failure flag are needed so sweep/brute-force are computed per
-            # destination and by real failures, not by total event count.
-            history.append((now, port, dst, auth_failed))
+            # (timestamp, dst_port, dst_ip, auth_failed, protocol) - the destination,
+            # the auth-failure flag and the protocol are needed so sweep/brute-force are
+            # computed per destination and per service, and TCP failures on a port are
+            # not merged with UDP failures on the same port number.
+            history.append((now, port, dst, auth_failed, protocol))
             while history and now - history[0][0] > self.window_seconds:
                 history.popleft()
             alerts = self._rules(src, dst, event, history)
@@ -194,12 +195,12 @@ class IDSEngine:
         # Port sweep = many DISTINCT ports against the SAME destination in the window.
         # Counting unique ports across all destinations flagged ordinary fan-out traffic
         # (one host reaching several servers on several ports) as a scan.
-        dst_ports = {port for _t, port, d, _f in history if d == dst}
+        dst_ports = {port for _t, port, d, _f, _pr in history if d == dst}
         if len(dst_ports) >= self.threshold:
             alerts.append(Alert("NET-PORT-SWEEP", "HIGH", src, "Possible port sweep",
                                 {"unique_ports_on_destination": len(dst_ports), "destination": dst,
                                  "window_seconds": self.window_seconds}, "HIGH"))
-        all_ports = {port for _t, port, _d, _f in history}
+        all_ports = {port for _t, port, _d, _f, _pr in history}
         if len(history) >= self.threshold * 2 and len(all_ports) <= 2:
             alerts.append(Alert("NET-CONNECTION-BURST", "MEDIUM", src, "Connection burst",
                                 {"events": len(history), "ports": sorted(all_ports)}, "MEDIUM"))
@@ -215,9 +216,11 @@ class IDSEngine:
             alerts.append(Alert("DNS-TUNNEL-INDICATOR", "HIGH", src, "Potential DNS tunneling",
                                 {"metadata_length": len(metadata), "destination": dst}, "LOW"))
         # Brute force = repeated AUTH FAILURES against one destination AND service
-        # (dst:port). Aggregating across ports let unrelated failures add up into a
-        # false brute-force on a single service.
-        failures = sum(1 for _t, p, d, af in history if af and d == dst and p == port)
+        # (dst:port:protocol). Aggregating across ports (or across TCP/UDP sharing a
+        # port number) let unrelated failures add up into a false brute-force.
+        proto = str(event.get("protocol", "tcp")).lower()
+        failures = sum(1 for _t, p, d, af, pr in history
+                       if af and d == dst and p == port and pr == proto)
         if auth_failed and failures >= 5:
             alerts.append(Alert("AUTH-BRUTE-FORCE", "HIGH", src, "Repeated authentication failures",
                                 {"failures": failures, "destination": f"{dst}:{port}"}, "HIGH"))

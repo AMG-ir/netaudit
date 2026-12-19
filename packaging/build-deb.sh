@@ -32,9 +32,9 @@ else
     if [ -n "$_git_name" ] && [ -n "$_git_email" ]; then
         MAINTAINER="$_git_name <$_git_email>"
     else
-        echo "[!] DEB_MAINTAINER not set and no git identity found; using a placeholder." >&2
-        echo "    For a real package: DEB_MAINTAINER='Your Name <you@example.org>' packaging/build-deb.sh" >&2
-        MAINTAINER="NetAudit Maintainer <maintainer@example.invalid>"
+        echo "[!] DEB_MAINTAINER not set and no git identity found; using the default maintainer." >&2
+        echo "    Override for a different contact: DEB_MAINTAINER='Your Name <you@example.org>' packaging/build-deb.sh" >&2
+        MAINTAINER="Matin Ghorbani <Mating5686@gmail.com>"
     fi
 fi
 EPOCH="${SOURCE_DATE_EPOCH:-$(date +%s)}"      # set it for reproducible output

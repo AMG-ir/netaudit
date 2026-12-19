@@ -209,13 +209,23 @@ let currentReport = null;
 let language = localStorage.getItem('netaudit-language') || 'fa';
 let csrfToken = '';
 const $ = id => document.getElementById(id);
-async function apiFetch(url, options) {
+async function apiFetch(url, options, timeoutMs) {
   options = options || {};
   options.headers = {...(options.headers || {}), 'X-Netaudit-Lang': language};
   if ((options.method || 'GET').toUpperCase() !== 'GET' && csrfToken) {
     options.headers['X-CSRF-Token'] = csrfToken;
   }
-  const response = await fetch(url, options);
+  // A hung request must not wedge the UI (this is what made the page look "offline"
+  // while a scan was running). Abort it after timeoutMs so the poll loop recovers.
+  let controller, timerId;
+  if (timeoutMs) {
+    controller = new AbortController();
+    timerId = setTimeout(() => controller.abort(), timeoutMs);
+    options = {...options, signal: controller.signal};
+  }
+  let response;
+  try { response = await fetch(url, options); }
+  finally { if (timerId) clearTimeout(timerId); }
   if (response.status === 401) { showLogin(); throw new Error(t('authRequired')); }
   return response;
 }
@@ -264,7 +274,8 @@ const translations = {
     noHosts:'Host روشن پیدا نشد.', noFilteredFindings:'یافته‌ای با این فیلتر وجود ندارد.',
     vendor:'Vendor', os:'OS', services:'سرویس‌ها', fix:'راه‌حل', confidence:'اطمینان', evidence:'شواهد',
     complete:'کامل شد', running:'در حال اسکن', error:'خطا', cancelled:'لغو شد', historical:'گزارش تاریخی', historicalMessage:'نمایش گزارش ذخیره‌شده',
-    phaseDiscovery:'در حال کشف هدف‌ها', phaseScanning:'در حال اسکن Hostها', phaseComplete:'اسکن کامل شد', phaseCancelled:'اسکن لغو شد', phaseError:'اسکن با خطا متوقف شد'
+    phaseDiscovery:'در حال کشف هدف‌ها', phaseScanning:'در حال اسکن Hostها', phaseComplete:'اسکن کامل شد', phaseCancelled:'اسکن لغو شد', phaseError:'اسکن با خطا متوقف شد',
+    reconnecting:'در حال اتصال دوباره…', pollFailed:'اتصال به سرور برقرار نشد؛ دوباره تلاش کنید.', reportUnavailable:'گزارش در دسترس نیست؛ صفحه را تازه‌سازی کنید.'
   },
   en: {
     brand:'NetAudit Monitor', authSubtitle:'Sign in to the local network monitoring dashboard', passwordPh:'Password', signIn:'Sign in',
@@ -297,7 +308,8 @@ const translations = {
     noHosts:'No live hosts found.', noFilteredFindings:'No findings match this filter.',
     vendor:'Vendor', os:'OS', services:'Services', fix:'Fix', confidence:'Confidence', evidence:'Evidence',
     complete:'Complete', running:'Scanning', error:'Error', cancelled:'Cancelled', historical:'Historical report', historicalMessage:'Showing a saved report',
-    phaseDiscovery:'Discovering targets', phaseScanning:'Scanning hosts', phaseComplete:'Scan completed', phaseCancelled:'Scan cancelled', phaseError:'Scan stopped with an error'
+    phaseDiscovery:'Discovering targets', phaseScanning:'Scanning hosts', phaseComplete:'Scan completed', phaseCancelled:'Scan cancelled', phaseError:'Scan stopped with an error',
+    reconnecting:'Reconnecting…', pollFailed:'Lost contact with the server; please retry.', reportUnavailable:'Report unavailable; refresh the page.'
   }
 };
 function t(key) { return (translations[language] && translations[language][key]) || translations.en[key] || key; }
@@ -439,21 +451,55 @@ async function startScan() {
   catch(error) { showError(error.message); $('start').disabled = false; $('cancel').disabled = true; }
 }
 async function cancelScan() { await apiFetch('/api/cancel',{method:'POST'}); }
-function poll() { clearInterval(timer); refresh(); timer = setInterval(refresh,800); }
+let pollInFlight = false, pollFailures = 0;
+function poll() { if (timer) clearInterval(timer); pollFailures = 0; refresh(); timer = setInterval(refresh, 800); }
 async function refresh() {
-  const status = await (await apiFetch('/api/status')).json();
-  loadStatusText(status.status); $('queue').textContent = status.queue_size || 0;
-  // Backend already localizes message/error/log to the X-Netaudit-Lang header; fall
-  // back to a phase label from the dictionary when the server sent no prose.
-  const phaseKey = {discovery:'phaseDiscovery',scanning:'phaseScanning',complete:'phaseComplete',cancelled:'phaseCancelled',error:'phaseError'}[status.phase];
-  $('message').textContent = status.error || status.message || (phaseKey ? t(phaseKey) : t('readyMessage'));
-  $('bar').style.width = `${status.progress || 0}%`;
-  $('dot').className = `dot ${status.status}`;
-  const logText = (status.log || []).join('\n');
-  $('activity').dataset.filled = logText ? '1' : '0';
-  $('activity').textContent = logText || t('noActivity');
-  if (status.status === 'complete' || status.status === 'error' || status.status === 'cancelled') { clearInterval(timer); $('start').disabled = false; $('cancel').disabled = true; }
-  if (status.status === 'complete') render((await (await apiFetch('/api/report')).json()).report);
+  if (pollInFlight) return;               // never stack requests on a busy server
+  pollInFlight = true;
+  try {
+    const status = await (await apiFetch('/api/status', {}, 10000)).json();
+    pollFailures = 0;
+    loadStatusText(status.status); $('queue').textContent = status.queue_size || 0;
+    // Backend already localizes message/error/log to the X-Netaudit-Lang header; fall
+    // back to a phase label from the dictionary when the server sent no prose.
+    const phaseKey = {discovery:'phaseDiscovery',scanning:'phaseScanning',complete:'phaseComplete',cancelled:'phaseCancelled',error:'phaseError'}[status.phase];
+    $('message').textContent = status.error || status.message || (phaseKey ? t(phaseKey) : t('readyMessage'));
+    $('bar').style.width = `${status.progress || 0}%`;
+    $('dot').className = `dot ${status.status}`;
+    const logText = (status.log || []).join('\n');
+    $('activity').dataset.filled = logText ? '1' : '0';
+    $('activity').textContent = logText || t('noActivity');
+    if (status.status === 'complete' || status.status === 'error' || status.status === 'cancelled') {
+      if (timer) { clearInterval(timer); timer = null; }
+      $('start').disabled = false; $('cancel').disabled = true;
+      if (status.status === 'complete') await loadReport();
+    }
+  } catch (error) {
+    // A transient failure (server momentarily saturated by a scan, brief network blip)
+    // must not wedge the page. Keep polling; only give up after many consecutive fails.
+    if (++pollFailures >= 15) {
+      if (timer) { clearInterval(timer); timer = null; }
+      $('start').disabled = false; $('cancel').disabled = true;
+      showError(t('pollFailed'));
+    } else {
+      $('message').textContent = t('reconnecting');
+      $('dot').className = 'dot running';
+    }
+  } finally {
+    pollInFlight = false;
+  }
+}
+async function loadReport() {
+  // The report is published with the complete status, but be defensive: retry a few
+  // times before declaring it unavailable, so a single dropped fetch never hides results.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const data = await (await apiFetch('/api/report', {}, 10000)).json();
+      if (data && data.report) { render(data.report); return; }
+    } catch (error) { /* retry */ }
+    await new Promise(resolve => setTimeout(resolve, 400));
+  }
+  $('message').textContent = t('reportUnavailable');
 }
 function showError(message) { $('status').textContent=t('error'); $('message').textContent=message; $('dot').className='dot error'; }
 function render(report) {

@@ -110,5 +110,5 @@ find %{_prefix}/lib/netaudit -name __pycache__ -type d -prune -exec rm -rf {} + 
 %{_unitdir}/netaudit-agent.service
 
 %changelog
-* Fri Dec 18 2026 NetAudit Maintainer <maintainer@example.invalid> - %{pkgver}-%{pkgrel}
+* Fri Dec 18 2026 Matin Ghorbani <Mating5686@gmail.com> - %{pkgver}-%{pkgrel}
 - Initial RPM (Fedora/RHEL/CentOS/Stream) packaging, mirroring the Debian package.

@@ -18,7 +18,8 @@ than in a public issue:
 
 - Use GitHub **Private vulnerability reporting** on this repository
   (Security → "Report a vulnerability"), or
-- Email the maintainer privately if private reporting is unavailable.
+- Email the maintainer privately if private reporting is unavailable:
+  `Matin Ghorbani <Mating5686@gmail.com>`.
 
 Include: affected version, a description, and steps to reproduce. Avoid posting
 full exploits publicly.

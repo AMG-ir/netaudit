@@ -36,7 +36,7 @@ def validate_address(address):
 
 
 def _local_ip():
-    """Best-effort detection of this host's own LAN IP, so we can refuse to
+    """Best-effort detection of this host's own LAN IPv4, so we can refuse to
     block it. Failure here just means the self-protection check is skipped
     for that one address - it never blocks the whole function."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -49,33 +49,53 @@ def _local_ip():
         s.close()
 
 
+def _local_addresses():
+    """Set of this host's own routable addresses across BOTH families. The IPv4-only
+    _local_ip() left an IPv6 host able to block its own address (and gateway) when
+    enforcement is on, so self-protection must consider IPv6 too. Each family uses a
+    UDP 'connect' that selects the source address without sending a packet; a family
+    with no route simply contributes nothing."""
+    addrs = set()
+    for fam, probe in ((socket.AF_INET, ("10.255.255.255", 1)),
+                       (socket.AF_INET6, ("2001:4860:4860::8888", 1))):
+        try:
+            s = socket.socket(fam, socket.SOCK_DGRAM)
+        except OSError:  # family unavailable on this host
+            continue
+        try:
+            s.connect(probe)
+            addrs.add(s.getsockname()[0])
+        except OSError:
+            pass
+        finally:
+            s.close()
+    return addrs
+
+
 _GATEWAYS = None
 
 
 def _default_gateways():
-    """Best-effort set of default-gateway IPs so we never block the router. A
-    port-sweep rule firing against the gateway would cut the host off from its own
+    """Best-effort set of default-gateway IPs (v4 and v6) so we never block the router.
+    A port-sweep rule firing against the gateway would cut the host off from its own
     network, so treat it like loopback/own-IP. Cached; empty on any failure."""
     global _GATEWAYS
     if _GATEWAYS is not None:
         return _GATEWAYS
     gateways = set()
-    try:
-        if platform.system().lower() == "windows":
-            out = subprocess.run(["route", "print", "0.0.0.0"], capture_output=True,
-                                 text=True, timeout=COMMAND_TIMEOUT).stdout
+
+    def _collect(out, windows):
+        if windows:
             for line in out.splitlines():
-                if "0.0.0.0" in line:
+                if "0.0.0.0" in line or "::" in line:
                     for token in line.split():
                         try:
                             addr = ipaddress.ip_address(token)
-                            if addr.version == 4 and not addr.is_loopback:
+                            if not addr.is_loopback:
                                 gateways.add(str(addr))
                         except ValueError:
                             pass
         else:
-            out = subprocess.run(["ip", "route", "show", "default"], capture_output=True,
-                                 text=True, timeout=COMMAND_TIMEOUT).stdout
             tokens = out.split()
             for i, token in enumerate(tokens):
                 if token == "via" and i + 1 < len(tokens):
@@ -83,6 +103,26 @@ def _default_gateways():
                         gateways.add(str(ipaddress.ip_address(tokens[i + 1])))
                     except ValueError:
                         pass
+
+    try:
+        if platform.system().lower() == "windows":
+            for args in (["route", "print", "0.0.0.0"], ["route", "print", "-6"]):
+                try:
+                    out = subprocess.run(args, capture_output=True, text=True,
+                                         timeout=COMMAND_TIMEOUT).stdout
+                    _collect(out, windows=True)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        else:
+            # `ip route` is IPv4; the IPv6 default route needs a separate `ip -6 route`.
+            for args in (["ip", "route", "show", "default"],
+                         ["ip", "-6", "route", "show", "default"]):
+                try:
+                    out = subprocess.run(args, capture_output=True, text=True,
+                                         timeout=COMMAND_TIMEOUT).stdout
+                    _collect(out, windows=False)
+                except (OSError, subprocess.SubprocessError):
+                    pass
     except (OSError, subprocess.SubprocessError):
         gateways = set()
     _GATEWAYS = gateways
@@ -100,8 +140,7 @@ def is_protected_address(address):
     text = str(ip)
     if text in _default_gateways():
         return True
-    local = _local_ip()
-    return local is not None and text == local
+    return text in _local_addresses()
 
 
 def block_command(address, rule_name="NetAudit-IDS-Temporary"):

@@ -59,7 +59,7 @@ building if you publish the package. The build only needs `dpkg-deb`.
 ### Fedora / RHEL / CentOS / Rocky / AlmaLinux: install the `.rpm`
 
 ```bash
-packaging/build-rpm.sh                       # builds dist/netaudit_<version>-1.noarch.rpm
+packaging/build-rpm.sh                       # builds dist/netaudit-<version>-1.noarch.rpm
 sudo dnf install ./dist/netaudit-*.noarch.rpm  # dnf pulls in python3 and the recommended tools
 ```
 
@@ -78,6 +78,11 @@ leaves root's state in `/var/lib/netaudit` in place; delete it yourself with
 `sudo rm -rf /var/lib/netaudit` only if you really want to. To upgrade, install
 a newer `.rpm` the same way. The optional agent service is installed but **not**
 enabled: `sudo systemctl enable --now netaudit-agent`.
+
+> **RHEL 8 note:** RHEL 8 ships Python 3.6 as the system default, which is below the
+> 3.9 this tool requires. Install a newer interpreter first
+> (`sudo dnf install python39`, or `python3.11`/`python3.12` from AppStream) and ensure
+> `python3` resolves to it before installing. RHEL 9 and current Fedora are fine as-is.
 
 ### Updating an existing install
 
@@ -428,6 +433,15 @@ uninstall.sh     removes what install.sh set up
 packaging/       build-deb.sh + build-rpm.sh + debian/ and rpm/ files for building the .deb and .rpm packages
 README.md        this file
 ```
+
+### Versioning
+
+The version lives in **two** places today: `VERSION` in `netaudit.py` (reported by
+`--version`) and `version` in `pyproject.toml` (used by the `.deb`/`.rpm` build
+scripts). A regression test asserts they are equal, but they must still be bumped
+**together** on every release. (Making `pyproject.toml` read `VERSION` dynamically is a
+possible future simplification; it is not done yet because the build scripts parse the
+`pyproject.toml` value directly.)
 
 ## Architecture
 

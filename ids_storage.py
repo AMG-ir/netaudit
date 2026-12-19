@@ -15,6 +15,19 @@ MAX_ALERTS = 5000
 RULE_ACTIONS = {"alert", "block", "monitor"}
 MAX_RULE_THRESHOLD = 100000
 
+# bool("false") is True in Python, so a form/JSON that sends enabled as the *string*
+# "false" would otherwise be stored as an enabled rule. Mirror ids_engine._as_bool.
+_FALSE_STRINGS = {"", "false", "0", "no", "off", "none", "null"}
+
+
+def _as_bool(value, default=True):
+    """Coerce a possibly-string flag to a real boolean; missing -> default."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE_STRINGS
+    return bool(value)
+
 
 def normalize_rule(rule):
     """Return a safe rule dict or raise ValueError on bad input.
@@ -37,7 +50,7 @@ def normalize_rule(rule):
     if not isinstance(raw_allow, (list, tuple)):
         raise ValueError("allowlist must be a list")
     allowlist = [str(item).strip()[:64] for item in raw_allow][:1000]
-    return {"rule_id": rule_id[:128], "enabled": bool(rule.get("enabled", True)),
+    return {"rule_id": rule_id[:128], "enabled": _as_bool(rule.get("enabled", True)),
             "action": action, "threshold": threshold, "allowlist": allowlist}
 
 

@@ -55,7 +55,12 @@ else
         # (a typo, or a path with real data), refuse rather than destroy it.
         if [ -f "$INSTALL_DIR/pyvenv.cfg" ]; then
             echo "[!] $INSTALL_DIR is a broken virtual environment - recreating it ..."
-            python3 -m venv --clear "$INSTALL_DIR"
+            if ! python3 -m venv --clear "$INSTALL_DIR"; then
+                echo "[!] 'python3 -m venv' failed - the venv module is probably missing."
+                echo "    Debian/Ubuntu:  sudo apt install python3-venv"
+                echo "    Fedora/RHEL:    sudo dnf install python3-pip"
+                exit 1
+            fi
         else
             echo "[!] $INSTALL_DIR exists but is not a virtual environment (no pyvenv.cfg)."
             echo "    Refusing to delete it to avoid destroying unrelated data."
@@ -63,12 +68,24 @@ else
             exit 1
         fi
     else
-        python3 -m venv "$INSTALL_DIR"
+        if ! python3 -m venv "$INSTALL_DIR"; then
+            echo "[!] 'python3 -m venv' failed - the venv module is probably missing."
+            echo "    Debian/Ubuntu:  sudo apt install python3-venv"
+            echo "    Fedora/RHEL:    sudo dnf install python3-pip"
+            exit 1
+        fi
     fi
     # Some distros ship venv without pip (no ensurepip / missing python3-venv).
     # Bootstrap pip explicitly so the installs below have something to run.
     if ! "$INSTALL_DIR/bin/python" -m pip --version >/dev/null 2>&1; then
-        "$INSTALL_DIR/bin/python" -m ensurepip --upgrade
+        if ! "$INSTALL_DIR/bin/python" -m ensurepip --upgrade >/dev/null 2>&1; then
+            echo "[!] The venv has no pip and 'ensurepip' failed (wheels stripped by the"
+            echo "    distro). Install the system package that provides pip, then re-run:"
+            echo "      Debian/Ubuntu:  sudo apt install python3-venv python3-pip"
+            echo "      Fedora/RHEL:    sudo dnf install python3-pip"
+            echo "      Arch:           sudo pacman -S python-pip"
+            exit 1
+        fi
     fi
 fi
 
