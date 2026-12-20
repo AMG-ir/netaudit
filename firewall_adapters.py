@@ -25,6 +25,7 @@ import re
 import socket
 import subprocess
 import threading
+import time
 
 # Every firewall command runs with a hard timeout. A hung `nft`/`netsh` (kernel
 # lock, unresponsive firewall backend) must not block the IDS engine's worker,
@@ -42,6 +43,9 @@ NFT_HOOK_CHAIN = "input"
 # Tag written into every NetAudit rule so unblock()/find_rule_handle() only ever
 # match a rule we created, never an administrator's hand-added rule on the same IP.
 DEFAULT_RULE_NAME = "NetAudit-IDS-Temporary"
+# If a block's expiry removal fails, retry after this interval rather than forgetting it
+# (a forgotten failed removal = an orphaned drop rule with no tracker to clean it up).
+EXPIRE_RETRY_SECONDS = 60
 
 
 def _nft_hook():
@@ -91,14 +95,21 @@ def _local_addresses():
 
 
 _GATEWAYS = None
+_GATEWAYS_AT = 0.0
+# A long-running agent's network can change (roaming, VPN, DHCP renew); a gateway cached
+# forever would keep protecting a router that is no longer ours (and miss the new one).
+# Expire the cache so it is refreshed periodically.
+GATEWAY_TTL_SECONDS = 300
 
 
 def _default_gateways():
     """Best-effort set of default-gateway IPs (v4 and v6) so we never block the router.
     A port-sweep rule firing against the gateway would cut the host off from its own
-    network, so treat it like loopback/own-IP. Cached; empty on any failure."""
-    global _GATEWAYS
-    if _GATEWAYS is not None:
+    network, so treat it like loopback/own-IP. Cached for GATEWAY_TTL_SECONDS; empty on
+    any failure."""
+    global _GATEWAYS, _GATEWAYS_AT
+    now = time.time()
+    if _GATEWAYS is not None and (now - _GATEWAYS_AT) < GATEWAY_TTL_SECONDS:
         return _GATEWAYS
     gateways = set()
 
@@ -144,6 +155,7 @@ def _default_gateways():
     except (OSError, subprocess.SubprocessError):
         gateways = set()
     _GATEWAYS = gateways
+    _GATEWAYS_AT = time.time()
     return _GATEWAYS
 
 
@@ -338,55 +350,80 @@ class FirewallEnforcer:
 
     def block(self, address, ttl=300):
         address = validate_address(address)
-        result = apply_block(address, enforce=self.enforce, runner=self.runner)
-        if not result["enforced"]:
-            return False
         with self._lock:
-            existing = self._active.pop(address, None)
+            existing = self._active.get(address)
             if existing is not None:
-                existing["timer"].cancel()  # extend/replace, don't stack timers
-            timer = threading.Timer(max(1, int(ttl)), self._expire, args=(address,))
-            timer.daemon = True
-            self._active[address] = {"handle": result.get("handle"), "timer": timer}
-            timer.start()
+                # Already blocked: issuing a second block would create a second nft rule
+                # that unblock() (which deletes one handle) would leave orphaned. Extend
+                # the TTL of the rule we already track instead of stacking another.
+                existing["timer"].cancel()
+                existing["timer"] = self._arm(address, ttl)
+                return True
+            result = apply_block(address, enforce=self.enforce, runner=self.runner)
+            if not result["enforced"]:
+                return False
+            self._active[address] = {"handle": result.get("handle"),
+                                     "timer": self._arm(address, ttl)}
             self._write_ledger()
-        return True
+            return True
 
-    def _forget(self, address):
-        with self._lock:
-            entry = self._active.pop(address, None)
-            if entry is not None:
-                self._write_ledger()
-        return entry
+    def _arm(self, address, ttl):
+        timer = threading.Timer(max(1, int(ttl)), self._expire, args=(address,))
+        timer.daemon = True
+        timer.start()
+        return timer
 
     def _expire(self, address):
-        entry = self._forget(address)
-        if entry is not None:
-            apply_unblock(address, handle=entry.get("handle"), runner=self.runner)
+        # Only forget the block once the firewall confirms removal; if the delete fails
+        # (transient nft error) keep tracking + retry, otherwise the drop rule would be
+        # orphaned with no record left to clean it up.
+        with self._lock:
+            entry = self._active.get(address)
+            if entry is None:
+                return
+            result = apply_unblock(address, handle=entry.get("handle"), runner=self.runner)
+            if result["enforced"]:
+                self._active.pop(address, None)
+                self._write_ledger()
+            else:
+                entry["timer"] = self._arm(address, EXPIRE_RETRY_SECONDS)
 
     def unblock(self, address):
         address = validate_address(address)
         with self._lock:
-            entry = self._active.pop(address, None)
+            entry = self._active.get(address)
             if entry is not None:
                 entry["timer"].cancel()
-                self._write_ledger()
-        handle = entry.get("handle") if entry else None
-        result = apply_unblock(address, handle=handle, runner=self.runner)
-        return result["enforced"]
+            handle = entry.get("handle") if entry else None
+            result = apply_unblock(address, handle=handle, runner=self.runner)
+            if entry is not None:
+                if result["enforced"]:
+                    self._active.pop(address, None)
+                    self._write_ledger()
+                else:
+                    # Removal failed: keep tracking so release_all/next start can retry.
+                    entry["timer"] = self._arm(address, EXPIRE_RETRY_SECONDS)
+            return result["enforced"]
 
     def release_all(self):
-        """Unblock every address this process still tracks (controlled shutdown)."""
+        """Unblock every address this process still tracks (controlled shutdown).
+
+        Removal is attempted first and an address is only dropped from tracking/ledger
+        once confirmed; anything that failed to be removed stays in the ledger so the
+        crash-recovery path (release_stale_blocks on next start) cleans it up later."""
         with self._lock:
             entries = list(self._active.items())
             for entry in entries:
                 entry[1]["timer"].cancel()
-            self._active.clear()
-            self._write_ledger()
         released = []
         for address, entry in entries:
-            apply_unblock(address, handle=entry.get("handle"), runner=self.runner)
-            released.append(address)
+            result = apply_unblock(address, handle=entry.get("handle"), runner=self.runner)
+            if result["enforced"]:
+                released.append(address)
+        with self._lock:
+            for address in released:
+                self._active.pop(address, None)
+            self._write_ledger()
         return released
 
     @staticmethod

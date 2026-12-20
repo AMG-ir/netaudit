@@ -2664,5 +2664,178 @@ class PackagingEntryPointTests(unittest.TestCase):
         self.assertIn('rm -f "$AGENT_LINK"', text)
 
 
+# Round 14 (new-reviewer P1s): firewall re-block/ledger ordering, frozen integrity
+# baseline, DNS QNAME parsing, scanner CVE connection.
+
+class _FakeNft:
+    """Fake nft runner simulating insert / -a list chain / delete by handle, with an
+    optional set of addresses whose delete fails."""
+    def __init__(self, fail_delete_for=()):
+        self.inserts = []
+        self.deletes = []
+        self.rules = {}
+        self._next = 100
+        self.fail_delete_for = set(fail_delete_for)
+
+    def __call__(self, command, **kwargs):
+        class R:
+            stdout, stderr, returncode = "", "", 0
+        r = R()
+        if command[:2] == ["nft", "insert"]:
+            addr = command[command.index("saddr") + 1]
+            self.inserts.append(addr)
+            self._next += 1
+            self.rules[addr] = str(self._next)
+        elif command[:3] == ["nft", "-a", "list"]:
+            r.stdout = "".join(
+                f'ip saddr {a} drop comment "NetAudit-IDS-Temporary" # handle {h}\n'
+                for a, h in self.rules.items())
+        elif command[:2] == ["nft", "delete"]:
+            handle = command[-1]
+            addr = next((a for a, h in self.rules.items() if h == handle), None)
+            self.deletes.append(addr)
+            if addr in self.fail_delete_for:
+                r.returncode = 1
+            else:
+                self.rules.pop(addr, None)
+        return r
+
+
+class FirewallReblockLedgerTests(unittest.TestCase):
+    def test_reblock_same_address_does_not_stack_rules(self):
+        fake = _FakeNft()
+        enf = firewall_adapters.FirewallEnforcer(enforce=True, runner=fake)
+        with patch("firewall_adapters.platform.system", return_value="Linux"):
+            self.assertTrue(enf.block("198.51.100.5", ttl=300))
+            self.assertTrue(enf.block("198.51.100.5", ttl=600))  # extend, not a 2nd rule
+        self.assertEqual(fake.inserts.count("198.51.100.5"), 1)
+        self.assertIn("198.51.100.5", enf._active)
+
+    def test_failed_unblock_keeps_tracking_for_retry(self):
+        fake = _FakeNft(fail_delete_for={"198.51.100.6"})
+        enf = firewall_adapters.FirewallEnforcer(enforce=True, runner=fake)
+        with patch("firewall_adapters.platform.system", return_value="Linux"):
+            enf.block("198.51.100.6", ttl=300)
+            self.assertFalse(enf.unblock("198.51.100.6"))
+            self.assertIn("198.51.100.6", enf._active)  # not forgotten on failure
+
+    def test_release_all_keeps_failed_removals(self):
+        fake = _FakeNft(fail_delete_for={"198.51.100.8"})
+        enf = firewall_adapters.FirewallEnforcer(enforce=True, runner=fake)
+        with patch("firewall_adapters.platform.system", return_value="Linux"):
+            enf.block("198.51.100.7", ttl=300)
+            enf.block("198.51.100.8", ttl=300)
+            released = enf.release_all()
+        self.assertEqual(sorted(released), ["198.51.100.7"])
+        self.assertIn("198.51.100.8", enf._active)
+        self.assertNotIn("198.51.100.7", enf._active)
+
+    def test_gateway_cache_expires(self):
+        import firewall_adapters as fw
+        calls = {"n": 0}
+
+        def fake_run(args, **kwargs):
+            calls["n"] += 1
+
+            class R:
+                stdout, stderr, returncode = "default via 10.20.30.1 dev eth0", "", 0
+            return R()
+
+        orig_gw, orig_at = fw._GATEWAYS, fw._GATEWAYS_AT
+        try:
+            fw._GATEWAYS = None
+            fw._GATEWAYS_AT = 0.0
+            with patch.object(fw.subprocess, "run", side_effect=fake_run), \
+                 patch.object(fw.platform, "system", return_value="Linux"):
+                first = fw._default_gateways()
+                self.assertIn("10.20.30.1", first)
+                n_after_first = calls["n"]
+                fw._default_gateways()  # within TTL -> cached, no new subprocess
+                self.assertEqual(calls["n"], n_after_first)
+                fw._GATEWAYS_AT = 0.0   # simulate expiry
+                fw._default_gateways()
+                self.assertGreater(calls["n"], n_after_first)  # recomputed
+        finally:
+            fw._GATEWAYS, fw._GATEWAYS_AT = orig_gw, orig_at
+
+
+class IntegrityFrozenBaselineTests(unittest.TestCase):
+    def test_trusted_baseline_frozen_on_drift(self):
+        agent_service = __import__("agent_service")
+        snap = AgentIntegrityWiringTests.make_snapshot(None, "aaa")
+        snap_b = AgentIntegrityWiringTests.make_snapshot(None, "bbb")
+        directory = tempfile.mkdtemp()
+        path = Path(directory) / "baseline.json"
+        try:
+            with patch.object(agent_service, "snapshot", snap):
+                agent_service.run_once(str(path))            # initial -> trusted=aaa
+            with patch.object(agent_service, "snapshot", snap_b):
+                second = agent_service.run_once(str(path))   # changed vs trusted
+                third = agent_service.run_once(str(path))    # SAME bbb, trusted frozen -> still changed
+            self.assertEqual(second["integrity"]["status"], "changed")
+            self.assertEqual(third["integrity"]["status"], "changed")  # the fix: keeps alerting
+            # operator rebases -> trusted becomes bbb, next cycle clean
+            fourth = agent_service.run_once(str(path), rebase=True)
+            self.assertEqual(fourth["integrity"]["status"], "rebased")
+            fifth = agent_service.run_once(str(path))
+            self.assertEqual(fifth["integrity"]["status"], "clean")
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+class DnsQnameTests(unittest.TestCase):
+    def test_parse_dns_query_name(self):
+        raw = bytes(12) + b"\x06google\x03com\x00" + b"\x00\x01\x00\x01"
+        self.assertEqual(packet_capture.parse_dns_query_name(raw), "google.com")
+
+    def test_parse_dns_query_name_rejects_truncated(self):
+        raw = bytes(12) + b"\x0fgooglecomple"  # length byte says 15 but only 10 present
+        self.assertIsNone(packet_capture.parse_dns_query_name(raw))
+
+    def test_build_event_attaches_dns_qname(self):
+        raw = bytes(12) + b"\x06google\x03com\x00" + b"\x00\x01\x00\x01"
+        event = packet_capture.build_event("10.0.0.5", "10.0.0.1", 51000, 53, "udp", 1, raw=raw)
+        self.assertEqual(event.get("dns_qname"), "google.com")
+
+    def test_engine_fires_on_parsed_encoded_qname(self):
+        engine = ids_engine.IDSEngine(mode="detect")
+        encoded = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0.exfil.example"
+        out = engine.ingest({"timestamp": 1, "src_ip": "10.0.0.8", "dst_ip": "1.1.1.1",
+                             "dst_port": 53, "protocol": "udp", "dns_qname": encoded})
+        dns = [a for a in out if a["rule_id"] == "DNS-TUNNEL-INDICATOR"]
+        self.assertTrue(dns)
+        self.assertEqual(dns[0]["evidence"]["parsed"], True)
+        # a normal short name via qname does NOT fire
+        self.assertFalse(ids_engine._dns_tunnel_signal("", qname="www.example.com")[0])
+
+
+class ScannerCveConnectionTests(unittest.TestCase):
+    def test_services_from_scan_only_versioned(self):
+        report = {"hosts": [{"ip": "10.0.0.1", "services": {
+            22: {"service": "ssh", "product": "OpenSSH", "version": "7.2"},
+            80: {"service": "http"},  # no version -> excluded
+            443: {"service": "https", "product": "nginx", "version": "1.18.0"},
+        }}]}
+        services = advanced_audit.services_from_scan(report)
+        products = {s["product"] for s in services}
+        self.assertEqual(products, {"OpenSSH", "nginx"})
+        self.assertTrue(all(s["version"] for s in services))
+
+    def test_load_advisories_accepts_both_shapes(self):
+        with tempfile.TemporaryDirectory() as d:
+            list_path = Path(d) / "adv.json"
+            list_path.write_text(json.dumps([{"product": "openssh", "below": "8.0", "cve": "CVE-1"}]),
+                                 encoding="utf-8")
+            self.assertEqual(netaudit.load_advisories(str(list_path)),
+                             [{"product": "openssh", "below": "8.0", "cve": "CVE-1"}])
+            cache_path = Path(d) / "cve.json"
+            cache = {"advisories": [cve_database.osv_to_advisory(_OSV_VULN)]}
+            cache_path.write_text(json.dumps(cache), encoding="utf-8")
+            converted = netaudit.load_advisories(str(cache_path))
+            self.assertEqual(converted[0]["product"], "example-pkg")
+            self.assertEqual(converted[0]["cve"], "CVE-2024-9999")
+        self.assertEqual(netaudit.load_advisories(None), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -57,7 +57,7 @@ def _shannon_entropy(text):
     return -sum((c / length) * math.log2(c / length) for c in counts.values())
 
 
-def _dns_tunnel_signal(metadata):
+def _dns_tunnel_signal(metadata, qname=None):
     """Decide whether a DNS event's metadata looks like tunneling, and why.
 
     The old detector fired on raw length alone, so a normal large answer was
@@ -65,21 +65,29 @@ def _dns_tunnel_signal(metadata):
     label-shape signal: a long single label (>= 30 chars, no dots) is the classic
     base32/hex subdomain used by dnscat2/iodine. It stays a LOW-confidence
     *indicator* (never proof) so the enforcement self-DoS guard still applies.
+
+    When the capture parsed the real query name (`qname`), entropy is measured over the
+    longest actual label - meaningful, because wire-format DNS has no dots. Without a
+    parsed name we fall back to the raw-metadata heuristic (unchanged behavior).
     Returns ``(suspect, evidence)``."""
-    text = str(metadata or "")
+    text = str(qname or metadata or "")
     if not text:
         return False, {}
     # Trim to the printable run that resembles a query name; ignore binary framing.
     labels = [seg for seg in text.replace("\x00", "").split(".") if seg]
     longest = max((len(seg) for seg in labels), default=0)
-    entropy = _shannon_entropy(text)
+    if qname:
+        longest_text = max(labels, key=len, default="")
+        entropy = _shannon_entropy(longest_text)
+    else:
+        entropy = _shannon_entropy(text)
     long_total = len(text) >= 180                 # legacy length trigger
     encoded_label = longest >= 30 and entropy >= 3.5  # base32/hex subdomain
     suspect = long_total or encoded_label
     if not suspect:
         return False, {}
     return True, {"metadata_length": len(text), "longest_label": longest,
-                  "entropy": round(entropy, 2), "labels": len(labels),
+                  "entropy": round(entropy, 2), "labels": len(labels), "parsed": bool(qname),
                   "trigger": "encoded-label" if encoded_label and not long_total else "length"}
 
 
@@ -276,7 +284,8 @@ class IDSEngine:
     def _detect_dns_tunnel(self, src, dst, event, history, port, proto):
         if port != 53:
             return []
-        suspect, info = _dns_tunnel_signal(str(event.get("metadata", ""))[:4096])
+        suspect, info = _dns_tunnel_signal(str(event.get("metadata", ""))[:4096],
+                                           qname=event.get("dns_qname"))
         if suspect:
             info["destination"] = dst
             # LOW confidence by design: an indicator, never proof. Keeps it out of the

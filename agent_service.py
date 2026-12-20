@@ -180,7 +180,7 @@ def analyze_change(previous, current):
             "file_changes": file_diff, "indicators": findings, "notes": notes}
 
 
-def run_once(baseline_path, paths=None, include_process_args=False):
+def run_once(baseline_path, paths=None, include_process_args=False, rebase=False):
     status, baseline = read_baseline(baseline_path)
     quarantined = None
     if status == "corrupt":
@@ -199,18 +199,24 @@ def run_once(baseline_path, paths=None, include_process_args=False):
             f"Previous baseline was unreadable/corrupt and was quarantined to {quarantined}; "
             "this cycle was treated as an initial snapshot. Review the quarantined file before "
             "trusting subsequent change detection.")
-    # Host Integrity Monitoring: verify this snapshot against the stored integrity
-    # baseline (stable identities only) and keep a weighted, saturating risk score in
-    # the report. The baseline rolls forward each cycle, so the score answers "how
-    # severe is what changed since the last check", matching the agent's other
-    # cycle-to-cycle comparisons.
+    # Host Integrity Monitoring uses a TRUSTED baseline that does NOT silently roll
+    # forward on drift. Previously the integrity baseline was overwritten every cycle,
+    # so an unauthorized change was flagged once and then absorbed into the new baseline
+    # - gone by the next run, exactly what an attacker wants. Now we verify against the
+    # trusted baseline and keep it frozen on drift, so the same change keeps alerting
+    # until the operator explicitly accepts it with --rebase-integrity.
     inner = current.get("endpoint", {}).get("snapshot", {})
     integrity_inputs = {"files": current.get("files", []), "services": service_names(inner),
                         "listeners": inner.get("listeners"), "tasks": inner.get("scheduled_tasks"),
                         "processes": inner.get("processes")}
-    previous_integrity = baseline.get("integrity")
-    if previous_integrity:
-        verdict = advanced_audit.verify_integrity(previous_integrity, **integrity_inputs)
+    new_integrity = advanced_audit.build_integrity_baseline(**integrity_inputs)
+    trusted = baseline.get("integrity")
+    if rebase or not trusted:
+        # First run, or the operator explicitly accepts the current state as trusted.
+        current["integrity"] = {"status": "initial" if not trusted else "rebased"}
+        baseline["integrity"] = new_integrity
+    else:
+        verdict = advanced_audit.verify_integrity(trusted, **integrity_inputs)
         risk = {"score": verdict["risk_score"], "level": verdict["risk_level"]}
         current["integrity"] = {"status": verdict["status"], "risk": risk,
                                 "findings": verdict.get("findings", [])}
@@ -221,12 +227,12 @@ def run_once(baseline_path, paths=None, include_process_args=False):
             # capped scan window).
             if risk["level"] in ("HIGH", "CRITICAL"):
                 current["comparison"]["status"] = "Suspicious"
-    else:
-        current["integrity"] = {"status": "initial"}
+            # Freeze the trusted baseline (do NOT advance) so drift keeps alerting; keep
+            # the latest observed state separately for context / a later rebase.
+            baseline["integrity_observed"] = new_integrity
     baseline["schema"] = 2
     baseline["updated"] = utc_now()
     baseline["last_snapshot"] = current
-    baseline["integrity"] = advanced_audit.build_integrity_baseline(**integrity_inputs)
     save_baseline(baseline_path, baseline)
     return current
 
@@ -282,10 +288,14 @@ def main():
     parser.add_argument("--include-process-args", action="store_true",
                         help="also record process command lines (secrets are redacted on a best-effort basis; "
                              "off by default because command lines often contain passwords and tokens)")
+    parser.add_argument("--rebase-integrity", action="store_true",
+                        help="accept the CURRENT state as the trusted host-integrity baseline. "
+                             "Without this, the trusted baseline is frozen on drift so a change "
+                             "keeps alerting every cycle until you review and accept it here.")
     args = parser.parse_args()
     if args.interval < 10:
         parser.error("--interval must be at least 10 seconds")
-    result = run_once(args.baseline, args.path, args.include_process_args)
+    result = run_once(args.baseline, args.path, args.include_process_args, rebase=args.rebase_integrity)
     print(json.dumps(result, indent=2, ensure_ascii=False))
     if not args.once:
         run_daemon(args.baseline, args.interval, args.path, args.include_process_args)

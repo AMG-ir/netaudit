@@ -42,6 +42,34 @@ def _decode_metadata(raw):
     return bytes(raw)[:METADATA_MAX_BYTES].decode("utf-8", errors="replace")
 
 
+def parse_dns_query_name(raw):
+    """Extract the QNAME (dotted) from a DNS query payload, or None.
+
+    The DNS-tunneling signal used to judge entropy/length on the raw payload decoded as
+    UTF-8, but on the wire a domain name is length-prefixed labels (no dots), so that
+    measured the wrong bytes. This returns the real query name so the engine can score
+    per-label entropy. Malformed/truncated input safely returns None (never raises)."""
+    data = bytes(raw)
+    if len(data) < 13:  # 12-byte header + at least the root label
+        return None
+    labels = []
+    i = 12
+    n = len(data)
+    while i < n:
+        length = data[i]
+        if length == 0:
+            break
+        if (length & 0xC0) == 0xC0:  # compression pointer - not expected in a query name
+            break
+        i += 1
+        end = i + length
+        if end > n:
+            return None
+        labels.append(data[i:end].decode("latin-1", errors="replace"))
+        i = end
+    return ".".join(labels) if labels else None
+
+
 def build_event(src_ip, dst_ip, src_port, dst_port, protocol, timestamp,
                 raw=b"", flags=None, length=None):
     """Build an IDS event dict from already-parsed packet fields.
@@ -71,6 +99,12 @@ def build_event(src_ip, dst_ip, src_port, dst_port, protocol, timestamp,
     # client port -- matching only dport silently dropped every server-side match.
     if raw and (src_port in METADATA_PORTS or dst_port in METADATA_PORTS):
         event["metadata"] = _decode_metadata(raw)
+    # For DNS, also carry the parsed query name so the engine's tunneling signal works on
+    # the real domain labels rather than on wire-format bytes misread as text.
+    if raw and (src_port == 53 or dst_port == 53):
+        name = parse_dns_query_name(raw)
+        if name:
+            event["dns_qname"] = name
     return event
 
 

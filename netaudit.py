@@ -2378,6 +2378,30 @@ def filter_report_findings(report, minimum_severity):
         ]
 
 
+def load_advisories(path):
+    """Read a --advisories JSON into a matchable advisory list.
+
+    Accepts BOTH shapes: an operator list [{"product","below","cve"}] or a cve_database
+    OSV cache {"advisories": [...]} (converted via as_matchable_advisories, so OSV data
+    reaches the matcher). On any read/parse problem it logs and returns [] rather than
+    aborting the scan - advisory matching is an optional enrichment."""
+    if not path:
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+    except (OSError, ValueError) as error:
+        log(f"[!] Could not read --advisories '{path}': {error}. Continuing without advisory matching.")
+        return []
+    if isinstance(loaded, dict) and "advisories" in loaded:
+        import cve_database
+        return cve_database.as_matchable_advisories(loaded)
+    if isinstance(loaded, list):
+        return loaded
+    log(f"[!] --advisories '{path}' is neither a list nor an OSV cache; skipping matching.")
+    return []
+
+
 def print_report(report):
     log(paint("ACCENT", "\n" + "=" * 60))
     log(paint("ACCENT", f" NetAudit report - {report['started']}"))
@@ -2825,26 +2849,7 @@ SEE ALSO
         result = endpoint_audit.audit_local_endpoint()
         if args.advanced_audit:
             files = advanced_audit.snapshot_files(args.integrity_path) if args.integrity_path else []
-            advisories = []
-            if args.advisories:
-                try:
-                    with open(args.advisories, "r", encoding="utf-8") as handle:
-                        loaded = json.load(handle)
-                    # Accept BOTH shapes: an operator list [{product, below, cve}] or a
-                    # cve_database OSV cache {"advisories": [...]}. The latter is now
-                    # converted, so OSV data actually reaches the matcher (schema-2 caches
-                    # carry version boundaries; older ones contribute nothing).
-                    if isinstance(loaded, dict) and "advisories" in loaded:
-                        import cve_database
-                        advisories = cve_database.as_matchable_advisories(loaded)
-                    elif isinstance(loaded, list):
-                        advisories = loaded
-                    else:
-                        log(f"[!] --advisories '{args.advisories}' is neither a list nor an OSV cache; skipping matching.")
-                        advisories = []
-                except (OSError, ValueError) as error:
-                    log(f"[!] Could not read --advisories '{args.advisories}': {error}. Continuing without advisory matching.")
-                    advisories = []
+            advisories = load_advisories(args.advisories)
             # Build advisory-matchable service records from what was actually detected
             # (previously hardcoded to [], so --advisories never matched anything).
             services = advanced_audit.services_from_listeners(
@@ -3104,6 +3109,19 @@ SEE ALSO
                 hosts = list(ex.map(lambda ip: build_host_entry(ip, per_host_threads), alive))
 
     report = {"started": started, "target": target_display, "scanned": len(all_targets), "hosts": hosts}
+
+    # Advisory/CVE matching against the scanner's versioned service detection. The
+    # scanner already fingerprints product+version from banners, so --advisories (or an
+    # OSV cache) is now matched against real detected versions - the connection that
+    # previously existed only for the agent path. Services without a detected version are
+    # skipped by the matcher, so this never fabricates a CVE for an unknown version.
+    if args.advisories:
+        advisories = load_advisories(args.advisories)
+        versioned = advanced_audit.services_from_scan(report)
+        report["cve_matches"] = advanced_audit.match_cve_advisories(versioned, advisories)
+        if not args.quiet and report["cve_matches"]:
+            log(f"\n[*] {len(report['cve_matches'])} advisory/CVE match(es) against detected "
+                f"service versions from --advisories (indicators - verify before acting).")
 
     changes = []
     if args.history:

@@ -139,6 +139,28 @@ def services_from_listeners(listeners):
     return services
 
 
+def services_from_scan(report):
+    """Collect versioned services from a network-scan report for CVE matching.
+
+    Unlike services_from_listeners (agent listeners, which have no version), the scanner's
+    banner fingerprinting already produced product+version per port. This is what makes
+    advisory matching meaningful on a scan: only services with a real detected version are
+    returned, so we never claim a CVE for an unknown version (match_cve_advisories also
+    skips them, but this keeps the intent explicit)."""
+    services = []
+    for host in report.get("hosts", []) or []:
+        ip = host.get("ip")
+        for port, svc in (host.get("services") or {}).items():
+            if not isinstance(svc, dict):
+                continue
+            version = svc.get("version")
+            product = svc.get("product") or svc.get("service")
+            if version and product:
+                services.append({"product": product, "version": version,
+                                 "service": svc.get("service"), "port": port, "host": ip})
+    return services
+
+
 def match_cve_advisories(services, advisories):
     """Match caller-supplied product/version records to local advisories.
 
