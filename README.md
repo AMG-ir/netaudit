@@ -495,9 +495,16 @@ MAC/vendor, and OS guesses are attached to the per-host dict alongside
 - **TCP scanning is a connect scan only** — it completes a full TCP handshake.
   There is no SYN/half-open scanning, so results reflect what the OS stack can
   actually connect to and are slower/noisier than a privileged SYN scan.
-- **The endpoint agent compares processes by identity set**, so a second instance
-  of the same process (same name/path/user) is not distinguished from the first;
-  a process that restarts without changing identity may not register as a change.
+- **The endpoint agent compares processes and tasks by instance count**, so a
+  second copy of the same program IS reported (`changed_count`); a process that
+  restarts without changing identity still may not register, because restarts keep
+  the same stable identity by design (that is what stops every sshd restart from
+  looking suspicious).
+- **Agent integrity risk is cycle-to-cycle.** The host-integrity baseline rolls
+  forward on every snapshot, so the reported risk score measures how severe
+  *recent* change is, not cumulative drift from the first-ever baseline. Pin a
+  known-good baseline manually (copy the JSON) if you want Tripwire-style drift
+  from a fixed point.
 - **IDS/IPS and CVE/advisory matching are experimental** (see those sections):
   IDS detection is port/metadata heuristic and is kept on Detect by default; the
   CVE path needs a versioned inventory to produce matches.

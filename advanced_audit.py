@@ -12,7 +12,10 @@ import hashlib
 import os
 import re
 import stat
+from collections import Counter
 from pathlib import Path
+
+import security_audit
 
 
 MAX_HASH_BYTES = 64 * 1024 * 1024
@@ -278,6 +281,37 @@ def compare_identity_sets(previous, current, identity):
     return {"added": added, "removed": removed} if added or removed else {}
 
 
+def compare_identity_counts(previous, current, identity):
+    """Compare two listings as MULTISETS (instance counts), not sets.
+
+    Set comparison hides a second instance of the same program: when a running
+    "nc" spawns another identical "nc", the identity set is unchanged and the
+    agent reported nothing. Counting instances makes that visible:
+      added         - identities that appeared (count 0 -> n)
+      removed       - identities that disappeared (count n -> 0)
+      changed_count - identities present in both but with a different number of
+                      instances, as {"identity", "from", "to"} records.
+    Returns {} when every identity has the same count on both sides."""
+    def _counts(items):
+        out = Counter()
+        for item in map(identity, items or []):
+            if item:
+                out[item] += 1
+        return out
+
+    old, new = _counts(previous), _counts(current)
+    added = sorted(new.keys() - old.keys())
+    removed = sorted(old.keys() - new.keys())
+    changed = [{"identity": key, "from": old[key], "to": new[key]}
+               for key in sorted(old.keys() & new.keys()) if old[key] != new[key]]
+    if not (added or removed or changed):
+        return {}
+    result = {"added": added, "removed": removed}
+    if changed:
+        result["changed_count"] = changed
+    return result
+
+
 def compare_baseline(previous, current):
     previous = previous or {}
     current = current or {}
@@ -288,11 +322,124 @@ def compare_baseline(previous, current):
     return changes
 
 
+# ---- Host Integrity Monitoring (HIM) ------------------------------------------
+# Turn the primitives above into a coherent baseline -> verify workflow: capture a
+# normalized integrity baseline once, then re-verify a host against it and get a
+# structured, reviewable verdict with a weighted risk score. A change is a FACT with
+# high confidence; whether it is malicious needs review, so it is framed as "verify",
+# never as proof of compromise.
+
+def build_integrity_baseline(files=None, services=None, listeners=None, tasks=None, processes=None):
+    """Normalize raw inventory into a comparable host-integrity baseline.
+
+    Everything is reduced to a STABLE identity (PID-free listeners, digit-collapsed
+    process names, task/service names, file hashes keyed by path) so re-verification
+    does not report spurious changes every time a service restarts."""
+    file_map = {}
+    for record in files or []:
+        path = record.get("path") if isinstance(record, dict) else None
+        if path:
+            file_map[path] = record.get("sha256")
+
+    def _names(items):
+        out = set()
+        for item in items or []:
+            name = item.get("service") if isinstance(item, dict) else item
+            if name:
+                out.add(str(name))
+        return out
+
+    return {
+        "version": 1,
+        "files": file_map,
+        "services": sorted(_names(services)),
+        "listeners": sorted({listener_identity(x) for x in (listeners or [])}),
+        "tasks": sorted({t for t in map(task_identity, tasks or []) if t}),
+        "processes": sorted({p for p in map(process_identity, processes or []) if p}),
+    }
+
+
+# kind -> (severity, confidence). Severity reflects potential impact; confidence is
+# HIGH for the factual change and MEDIUM for process churn (noisier identity).
+_INTEGRITY_WEIGHTS = {
+    "file_changed": ("HIGH", "HIGH"), "file_added": ("MEDIUM", "HIGH"), "file_removed": ("MEDIUM", "HIGH"),
+    "service_added": ("HIGH", "HIGH"), "service_removed": ("MEDIUM", "HIGH"),
+    "listener_added": ("MEDIUM", "HIGH"), "listener_removed": ("LOW", "HIGH"),
+    "task_added": ("HIGH", "HIGH"), "task_removed": ("LOW", "HIGH"),
+    "process_added": ("LOW", "MEDIUM"), "process_removed": ("LOW", "MEDIUM"),
+}
+
+
+def verify_integrity(baseline, files=None, services=None, listeners=None, tasks=None, processes=None):
+    """Compare a current snapshot against an integrity baseline.
+
+    Returns a structured verdict: per-category added/removed/changed lists, reviewable
+    findings, and a weighted (saturating) risk score reused from the single risk model
+    in security_audit. 'status' is 'clean' when nothing changed."""
+    current = build_integrity_baseline(files, services, listeners, tasks, processes)
+    baseline = baseline or {}
+    old_files = baseline.get("files", {}) or {}
+    new_files = current["files"]
+    added_files = sorted(set(new_files) - set(old_files))
+    removed_files = sorted(set(old_files) - set(new_files))
+    changed_files = sorted(p for p in set(old_files) & set(new_files) if old_files[p] != new_files[p])
+
+    def _diff(key):
+        old = set(baseline.get(key, []) or [])
+        new = set(current[key])
+        return sorted(new - old), sorted(old - new)
+
+    svc_add, svc_rm = _diff("services")
+    lsn_add, lsn_rm = _diff("listeners")
+    task_add, task_rm = _diff("tasks")
+    proc_add, proc_rm = _diff("processes")
+
+    findings = []
+
+    def _finding(kind, title, items):
+        if not items:
+            return
+        severity, confidence = _INTEGRITY_WEIGHTS[kind]
+        shown = ", ".join(str(x) for x in items[:20])
+        if len(items) > 20:
+            shown += f" (+{len(items) - 20} more)"
+        findings.append({"severity": severity, "port": None, "title": title, "evidence": shown,
+                         "fix": "Confirm this change is expected; revert or investigate if not",
+                         "confidence": confidence, "category": "integrity",
+                         "source": "host-integrity-monitor"})
+
+    _finding("file_changed", "Monitored files changed", changed_files)
+    _finding("file_added", "New files in monitored set", added_files)
+    _finding("file_removed", "Monitored files removed", removed_files)
+    _finding("service_added", "New system services", svc_add)
+    _finding("service_removed", "System services removed", svc_rm)
+    _finding("task_added", "New scheduled tasks", task_add)
+    _finding("task_removed", "Scheduled tasks removed", task_rm)
+    _finding("listener_added", "New listening sockets", lsn_add)
+    _finding("listener_removed", "Listening sockets removed", lsn_rm)
+    _finding("process_added", "New processes", proc_add)
+    _finding("process_removed", "Processes gone", proc_rm)
+
+    risk = security_audit.compute_risk(findings)
+    return {
+        "status": "clean" if not findings else "changed",
+        "changed": bool(findings),
+        "risk_score": risk["score"],
+        "risk_level": risk["level"],
+        "files": {"added": added_files, "removed": removed_files, "changed": changed_files},
+        "services": {"added": svc_add, "removed": svc_rm},
+        "listeners": {"added": lsn_add, "removed": lsn_rm},
+        "tasks": {"added": task_add, "removed": task_rm},
+        "processes": {"added": proc_add, "removed": proc_rm},
+        "findings": findings,
+    }
+
+
 def build_agent_report(endpoint, files=None, previous_files=None, dns=None, arp_dhcp=None,
-                       services=None, advisories=None):
+                       services=None, advisories=None, integrity_baseline=None):
     file_diff = compare_file_baseline(previous_files, files) if previous_files is not None else None
     cves = match_cve_advisories(services, advisories)
-    return {
+    report = {
         "agent": {"mode": "read-only", "platform": os.name, "exploitation": False},
         "endpoint": endpoint,
         "file_integrity": {"current": files or [], "diff": file_diff},
@@ -305,4 +452,14 @@ def build_agent_report(endpoint, files=None, previous_files=None, dns=None, arp_
             "All indicators require analyst verification; no finding is proof of compromise.",
         ],
     }
+    # Host Integrity Monitoring: when a baseline is supplied, verify the current
+    # snapshot against it and attach a structured verdict.
+    if integrity_baseline is not None:
+        endpoint = endpoint or {}
+        report["host_integrity"] = verify_integrity(
+            integrity_baseline, files=files, services=services,
+            listeners=endpoint.get("listeners"),
+            tasks=endpoint.get("scheduled_tasks") or endpoint.get("tasks"),
+            processes=endpoint.get("processes"))
+    return report
 

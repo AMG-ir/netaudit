@@ -15,17 +15,30 @@ MAX_ALERTS = 5000
 RULE_ACTIONS = {"alert", "block", "monitor"}
 MAX_RULE_THRESHOLD = 100000
 
-# bool("false") is True in Python, so a form/JSON that sends enabled as the *string*
-# "false" would otherwise be stored as an enabled rule. Mirror ids_engine._as_bool.
-_FALSE_STRINGS = {"", "false", "0", "no", "off", "none", "null"}
+# The `status` column is operator-facing (triage state). set_alert_status only accepts
+# these, so a hand-crafted request cannot stuff arbitrary text into the alert log.
+ALERT_STATUSES = {"Needs Review", "Acknowledged", "Dismissed"}
+
+# Only recognised tokens are accepted. bool("false") is True in Python, and a lenient
+# cast also let any junk string become an enabled rule; unknown strings now raise.
+_TRUE_STRINGS = {"true", "1", "yes", "on", "y", "t"}
+_FALSE_STRINGS = {"", "false", "0", "no", "off", "none", "null", "n", "f"}
 
 
 def _as_bool(value, default=True):
-    """Coerce a possibly-string flag to a real boolean; missing -> default."""
+    """Strictly coerce a boolean flag. None -> default; a string must be a recognised
+    true/false token, anything else raises ValueError."""
     if value is None:
         return default
+    if isinstance(value, bool):
+        return value
     if isinstance(value, str):
-        return value.strip().lower() not in _FALSE_STRINGS
+        low = value.strip().lower()
+        if low in _TRUE_STRINGS:
+            return True
+        if low in _FALSE_STRINGS:
+            return False
+        raise ValueError(f"enabled must be a boolean, got {value!r}")
     return bool(value)
 
 
@@ -74,6 +87,10 @@ def open_store(path, check_same_thread=True):
     _ensure_alert_columns(db)
     db.execute("CREATE TABLE IF NOT EXISTS ids_rules (rule_id TEXT PRIMARY KEY, enabled INTEGER, action TEXT, threshold INTEGER, allowlist_json TEXT, updated REAL)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_ids_alerts_created ON ids_alerts(created)")
+    # Support query_alerts / severity_summary / count_alerts without full scans.
+    db.execute("CREATE INDEX IF NOT EXISTS idx_ids_alerts_severity ON ids_alerts(severity)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_ids_alerts_rule ON ids_alerts(rule_id)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_ids_alerts_status ON ids_alerts(status)")
     db.commit()
     return db
 
@@ -103,13 +120,94 @@ def save_alert(db, alert, keep=MAX_ALERTS):
     prune_alerts(db, keep)
 
 
+def _row_to_alert(row):
+    """Map a full ids_alerts row to a dict. One corrupt evidence_json must not take
+    down the whole alert list (a security log has to stay readable), so a bad/missing
+    JSON blob degrades to an empty evidence dict instead of raising."""
+    raw_evidence = row[6]
+    try:
+        evidence = json.loads(raw_evidence) if raw_evidence else {}
+    except (ValueError, TypeError):
+        evidence = {}
+    return {"id": row[0], "created": row[1], "severity": row[2], "rule_id": row[3],
+            "source": row[4], "title": row[5], "evidence": evidence, "action": row[7],
+            "confidence": row[8], "risk_score": row[9], "status": row[10]}
+
+
+_ALERT_SELECT = ("id,created,severity,rule_id,source,title,evidence_json,action,"
+                 "confidence,risk_score,status")
+
+
 def list_alerts(db, limit=100):
     rows = db.execute(
-        "SELECT id,created,severity,rule_id,source,title,evidence_json,action,confidence,risk_score,status "
-        "FROM ids_alerts ORDER BY created DESC LIMIT ?", (max(1, min(int(limit), 1000)),)).fetchall()
-    return [{"id": row[0], "created": row[1], "severity": row[2], "rule_id": row[3],
-             "source": row[4], "title": row[5], "evidence": json.loads(row[6]), "action": row[7],
-             "confidence": row[8], "risk_score": row[9], "status": row[10]} for row in rows]
+        f"SELECT {_ALERT_SELECT} FROM ids_alerts ORDER BY created DESC LIMIT ?",
+        (max(1, min(int(limit), 1000)),)).fetchall()
+    return [_row_to_alert(row) for row in rows]
+
+
+def query_alerts(db, severity=None, rule_id=None, source=None, status=None,
+                 since=None, until=None, limit=100):
+    """Filter the alert log in SQL (the store's real power): any combination of
+    severity / rule_id / source / status / [since, until) time window, newest first.
+    All parameters are optional and validated/bounded, so this is safe to expose."""
+    clauses, params = [], []
+    if severity:
+        clauses.append("severity = ?")
+        params.append(str(severity))
+    if rule_id:
+        clauses.append("rule_id = ?")
+        params.append(str(rule_id))
+    if source:
+        clauses.append("source = ?")
+        params.append(str(source))
+    if status:
+        clauses.append("status = ?")
+        params.append(str(status))
+    if since is not None:
+        clauses.append("created >= ?")
+        params.append(float(since))
+    if until is not None:
+        clauses.append("created < ?")
+        params.append(float(until))
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = db.execute(
+        f"SELECT {_ALERT_SELECT} FROM ids_alerts{where} ORDER BY created DESC LIMIT ?",
+        (params + [max(1, min(int(limit), 1000))]),
+    ).fetchall()
+    return [_row_to_alert(row) for row in rows]
+
+
+def count_alerts(db, severity=None, status=None):
+    """Total alerts (optionally by severity/status) across the whole table, not just
+    the latest page - so summaries stay correct once the log exceeds the page limit."""
+    clauses, params = [], []
+    if severity:
+        clauses.append("severity = ?")
+        params.append(str(severity))
+    if status:
+        clauses.append("status = ?")
+        params.append(str(status))
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    row = db.execute(f"SELECT COUNT(*) FROM ids_alerts{where}", params).fetchone()
+    return int(row[0]) if row else 0
+
+
+def severity_summary(db):
+    """Bucket every stored alert by severity via SQL GROUP BY (counts ALL rows, unlike
+    the previous dashboard path that only saw the latest 1000)."""
+    rows = db.execute(
+        "SELECT severity, COUNT(*) FROM ids_alerts GROUP BY severity").fetchall()
+    return {(row[0] or "unknown"): row[1] for row in rows}
+
+
+def set_alert_status(db, alert_id, status):
+    """Move an alert through its triage state. Validates the status token and returns
+    True if a row changed, False if the id is unknown."""
+    if status not in ALERT_STATUSES:
+        raise ValueError("status must be one of: " + ", ".join(sorted(ALERT_STATUSES)))
+    cur = db.execute("UPDATE ids_alerts SET status = ? WHERE id = ?", (status, str(alert_id)))
+    db.commit()
+    return cur.rowcount > 0
 
 
 def upsert_rule(db, rule):

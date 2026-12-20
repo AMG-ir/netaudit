@@ -24,17 +24,68 @@ MODES = ("detect", "recommend", "temporary-block", "enforce")
 # instead of a diverging hardcoded tuple, so the IDS and the endpoint audit agree.
 SUSPICIOUS_PORT_SET = frozenset(security_audit.SUSPICIOUS_PORTS)
 
-# Strings that mean "not set" when a normalized event carries auth_failed as text.
-# bool("false") is True in Python, so a raw bool() cast turned the literal string
-# "false" into a counted authentication failure.
-_FALSE_STRINGS = {"", "false", "0", "no", "off", "none", "null"}
+# Only recognised tokens are accepted for a boolean flag. bool("garbage") is True in
+# Python, so a lenient cast silently turned any unrecognized string into a counted
+# auth-failure / an enabled rule. Unknown strings now raise instead.
+_TRUE_STRINGS = {"true", "1", "yes", "on", "y", "t"}
+_FALSE_STRINGS = {"", "false", "0", "no", "off", "none", "null", "n", "f"}
 
 
 def _as_bool(value):
-    """Coerce a flag to a real boolean, treating common false-y *strings* as False."""
+    """Strictly coerce a boolean flag; an unrecognized string raises ValueError."""
+    if isinstance(value, bool):
+        return value
     if isinstance(value, str):
-        return value.strip().lower() not in _FALSE_STRINGS
+        low = value.strip().lower()
+        if low in _TRUE_STRINGS:
+            return True
+        if low in _FALSE_STRINGS:
+            return False
+        raise ValueError(f"invalid boolean value: {value!r}")
     return bool(value)
+
+
+def _shannon_entropy(text):
+    """Bits per character of ``text``. Encoded tunnel payloads (base32/hex/random
+    subdomains) have high entropy; ordinary hostnames and DNS answers do not."""
+    if not text:
+        return 0.0
+    counts = defaultdict(int)
+    for ch in text:
+        counts[ch] += 1
+    length = len(text)
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+
+
+def _dns_tunnel_signal(metadata):
+    """Decide whether a DNS event's metadata looks like tunneling, and why.
+
+    The old detector fired on raw length alone, so a normal large answer was
+    indistinguishable from an encoded exfiltration channel. This adds an entropy +
+    label-shape signal: a long single label (>= 30 chars, no dots) is the classic
+    base32/hex subdomain used by dnscat2/iodine. It stays a LOW-confidence
+    *indicator* (never proof) so the enforcement self-DoS guard still applies.
+    Returns ``(suspect, evidence)``."""
+    text = str(metadata or "")
+    if not text:
+        return False, {}
+    # Trim to the printable run that resembles a query name; ignore binary framing.
+    labels = [seg for seg in text.replace("\x00", "").split(".") if seg]
+    longest = max((len(seg) for seg in labels), default=0)
+    entropy = _shannon_entropy(text)
+    long_total = len(text) >= 180                 # legacy length trigger
+    encoded_label = longest >= 30 and entropy >= 3.5  # base32/hex subdomain
+    suspect = long_total or encoded_label
+    if not suspect:
+        return False, {}
+    return True, {"metadata_length": len(text), "longest_label": longest,
+                  "entropy": round(entropy, 2), "labels": len(labels),
+                  "trigger": "encoded-label" if encoded_label and not long_total else "length"}
+
+
+# One source reaching many DISTINCT destinations on the SAME port in the window is a
+# horizontal scan / worm spread, which the per-destination port-sweep rule does not see.
+HORIZONTAL_SCAN_MIN_DESTINATIONS = 15
 
 
 @dataclass
@@ -188,45 +239,88 @@ class IDSEngine:
                 for key, _stamp in sorted(self.last_alert.items(), key=lambda kv: kv[1])[:overflow]:
                     del self.last_alert[key]
 
-    def _rules(self, src, dst, event, history):
-        alerts = []
-        port = int(event["dst_port"])
-        auth_failed = _as_bool(event.get("auth_failed"))
-        # Port sweep = many DISTINCT ports against the SAME destination in the window.
-        # Counting unique ports across all destinations flagged ordinary fan-out traffic
-        # (one host reaching several servers on several ports) as a scan.
-        dst_ports = {port for _t, port, d, _f, _pr in history if d == dst}
+    # ---- Detection rules (registry) ------------------------------------------
+    # Each detector is a small, independently testable function returning zero or more
+    # Alerts. Adding a new detection = one method + one entry in _DETECTORS; the loop,
+    # the disabled-rule filter and the alert/dedupe plumbing never change.
+    def _detect_port_sweep(self, src, dst, event, history, port, proto):
+        # Many DISTINCT ports against the SAME destination in the window. Counting
+        # unique ports across all destinations flagged ordinary fan-out as a scan.
+        dst_ports = {p for _t, p, d, _f, _pr in history if d == dst}
         if len(dst_ports) >= self.threshold:
-            alerts.append(Alert("NET-PORT-SWEEP", "HIGH", src, "Possible port sweep",
-                                {"unique_ports_on_destination": len(dst_ports), "destination": dst,
-                                 "window_seconds": self.window_seconds}, "HIGH"))
-        all_ports = {port for _t, port, _d, _f, _pr in history}
-        if len(history) >= self.threshold * 2 and len(all_ports) <= 2:
-            alerts.append(Alert("NET-CONNECTION-BURST", "MEDIUM", src, "Connection burst",
-                                {"events": len(history), "ports": sorted(all_ports)}, "MEDIUM"))
-        # Beaconing must be periodicity to a SINGLE destination. Using the whole
-        # per-source history let a host talking to several servers on a normal
-        # cadence look like one periodic beacon.
+            return [Alert("NET-PORT-SWEEP", "HIGH", src, "Possible port sweep",
+                          {"unique_ports_on_destination": len(dst_ports), "destination": dst,
+                           "window_seconds": self.window_seconds}, "HIGH")]
+        return []
+
+    def _detect_connection_burst(self, src, dst, event, history, port, proto):
+        # Per-destination (consistent with sweep): a burst to ONE host on few ports,
+        # not the source's total across every server.
+        dst_history = [entry for entry in history if entry[2] == dst]
+        dst_ports = {p for _t, p, _d, _f, _pr in dst_history}
+        if len(dst_history) >= self.threshold * 2 and len(dst_ports) <= 2:
+            return [Alert("NET-CONNECTION-BURST", "MEDIUM", src, "Connection burst",
+                          {"events": len(dst_history), "destination": dst,
+                           "ports": sorted(dst_ports)}, "MEDIUM")]
+        return []
+
+    def _detect_beaconing(self, src, dst, event, history, port, proto):
+        # Periodicity to a SINGLE destination; a host polling several servers on a
+        # normal cadence must not be folded into one beacon.
         dst_history = [entry for entry in history if entry[2] == dst]
         if len(dst_history) >= 8 and self._is_periodic(dst_history):
-            alerts.append(Alert("NET-BEACONING", "MEDIUM", src, "Periodic outbound connection pattern",
-                                {"events": len(dst_history), "destination": dst}, "MEDIUM"))
-        metadata = str(event.get("metadata", ""))[:4096]
-        if int(event["dst_port"]) == 53 and len(metadata) >= 180:
-            alerts.append(Alert("DNS-TUNNEL-INDICATOR", "HIGH", src, "Potential DNS tunneling",
-                                {"metadata_length": len(metadata), "destination": dst}, "LOW"))
-        # Brute force = repeated AUTH FAILURES against one destination AND service
-        # (dst:port:protocol). Aggregating across ports (or across TCP/UDP sharing a
-        # port number) let unrelated failures add up into a false brute-force.
+            return [Alert("NET-BEACONING", "MEDIUM", src, "Periodic outbound connection pattern",
+                          {"events": len(dst_history), "destination": dst}, "MEDIUM")]
+        return []
+
+    def _detect_dns_tunnel(self, src, dst, event, history, port, proto):
+        if port != 53:
+            return []
+        suspect, info = _dns_tunnel_signal(str(event.get("metadata", ""))[:4096])
+        if suspect:
+            info["destination"] = dst
+            # LOW confidence by design: an indicator, never proof. Keeps it out of the
+            # enforcement path (self-DoS guard skips non HIGH/MEDIUM signals).
+            return [Alert("DNS-TUNNEL-INDICATOR", "HIGH", src, "Potential DNS tunneling",
+                          info, "LOW")]
+        return []
+
+    def _detect_brute_force(self, src, dst, event, history, port, proto):
+        # Repeated AUTH FAILURES against one destination AND service (dst:port:proto).
+        # Fires on the accumulated count, not requiring the current event to itself be
+        # a failure, so a success that follows five failures still reports the burst.
+        failures = sum(1 for _t, p, d, af, _pr in history
+                       if af and d == dst and p == port and _pr == proto)
+        if failures >= 5:
+            return [Alert("AUTH-BRUTE-FORCE", "HIGH", src, "Repeated authentication failures",
+                          {"failures": failures, "destination": f"{dst}:{port}"}, "HIGH")]
+        return []
+
+    def _detect_suspicious_port(self, src, dst, event, history, port, proto):
+        if port in SUSPICIOUS_PORT_SET:
+            return [Alert("NET-SUSPICIOUS-PORT", "MEDIUM", src, "Connection to suspicious service port",
+                          {"destination": f"{dst}:{port}", "protocol": event["protocol"]}, "MEDIUM")]
+        return []
+
+    def _detect_horizontal_scan(self, src, dst, event, history, port, proto):
+        # One source reaching many DISTINCT hosts on the SAME port = network sweep /
+        # worm spread, which the per-destination port-sweep rule cannot see.
+        dsts = {d for _t, p, d, _f, _pr in history if p == port}
+        if len(dsts) >= HORIZONTAL_SCAN_MIN_DESTINATIONS:
+            return [Alert("NET-HORIZONTAL-SCAN", "HIGH", src, "Same port reached many distinct hosts",
+                          {"port": port, "distinct_destinations": len(dsts)}, "MEDIUM")]
+        return []
+
+    _DETECTORS = (_detect_port_sweep, _detect_connection_burst, _detect_beaconing,
+                  _detect_dns_tunnel, _detect_brute_force, _detect_suspicious_port,
+                  _detect_horizontal_scan)
+
+    def _rules(self, src, dst, event, history):
+        port = int(event["dst_port"])
         proto = str(event.get("protocol", "tcp")).lower()
-        failures = sum(1 for _t, p, d, af, pr in history
-                       if af and d == dst and p == port and pr == proto)
-        if auth_failed and failures >= 5:
-            alerts.append(Alert("AUTH-BRUTE-FORCE", "HIGH", src, "Repeated authentication failures",
-                                {"failures": failures, "destination": f"{dst}:{port}"}, "HIGH"))
-        if int(event["dst_port"]) in SUSPICIOUS_PORT_SET:
-            alerts.append(Alert("NET-SUSPICIOUS-PORT", "MEDIUM", src, "Connection to suspicious service port",
-                                {"destination": f"{dst}:{event['dst_port']}", "protocol": event["protocol"]}, "MEDIUM"))
+        alerts = []
+        for detector in self._DETECTORS:
+            alerts.extend(detector(self, src, dst, event, history, port, proto))
         if self.disabled_rules:
             alerts = [a for a in alerts if a.rule_id not in self.disabled_rules]
         return alerts
@@ -265,13 +359,27 @@ class IDSEngine:
 
     @staticmethod
     def _is_periodic(history):
-        times = [entry[0] for entry in list(history)[-8:]]
-        intervals = [b - a for a, b in zip(times, times[1:])]
-        if not intervals:
+        """Robust periodicity: median interval + median absolute deviation (MAD).
+
+        Mean/variance let a single irregular gap inflate the spread and mask a real
+        beacon, or (conversely) a burst with one even spacing look periodic. Median +
+        MAD is outlier-resistant. Requires a sustained cadence (>= 4 intervals) with a
+        low relative jitter."""
+        times = sorted(entry[0] for entry in list(history)[-10:])
+        intervals = [b - a for a, b in zip(times, times[1:]) if b > a]
+        if len(intervals) < 4:
             return False
-        average = sum(intervals) / len(intervals)
-        variance = sum((item - average) ** 2 for item in intervals) / len(intervals)
-        return average >= 1 and math.sqrt(variance) <= max(1.0, average * 0.15)
+        ordered = sorted(intervals)
+        mid = len(ordered) // 2
+        median = ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+        if median < 1:
+            return False
+        # A beacon is a SUSTAINED cadence: most intervals must sit close to the median.
+        # (A mean/variance or MAD-only test is fooled by clustered pairs, e.g. four
+        # 1-second gaps among 7/30/48-second ones still has median 1 and MAD 0.)
+        tolerance = max(1.0, median * 0.25)
+        consistent = sum(1 for iv in intervals if abs(iv - median) <= tolerance)
+        return consistent >= 0.7 * len(intervals)
 
     @staticmethod
     def _risk_score(alert, history, event):

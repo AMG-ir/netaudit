@@ -23,6 +23,10 @@ _SECRET_FLAG_RE = re.compile(r"(?i)(--?" + _SECRET_NAME + r"(?:=|\s+))(\S+)")
 _SECRET_ASSIGN_RE = re.compile(r"(?i)(\b[\w.-]*" + _SECRET_NAME + r"[\w.-]*=)(\S+)")
 _URL_CREDENTIAL_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)([^@\s/]+)(@)")
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+# Locations where an autostart/persistence entry is a common malware technique
+# (user-writable or temp paths). Matched only to raise a "verify" indicator.
+_SUSPICIOUS_AUTOSTART_RE = re.compile(
+    r"(?i)(/tmp/|/var/tmp/|/dev/shm/|\\appdata\\local\\temp|\\windows\\temp\\|\\temp\\|\\downloads\\|/downloads/|/users/.+/downloads/)")
 
 
 def redact_command_line(line, max_length=300):
@@ -184,6 +188,69 @@ def collect_unix_startup(timeout=8):
     return items[:500]
 
 
+def normalize_services(snapshot):
+    """Normalize the raw service inventory into comparable {name, state} records.
+
+    Windows `sc query` yields paired SERVICE_NAME:/STATE: lines; Linux
+    `systemctl list-units --type=service` yields 'UNIT LOAD ACTIVE SUB DESC'
+    (possibly prefixed with a bullet). Returns [{"name","state"}] - the shape a
+    stored service baseline and diff_services use."""
+    out = []
+    if snapshot.get("platform") == "windows":
+        current = None
+        for line in snapshot.get("services", []):
+            name = re.search(r"SERVICE_NAME:\s*(.+)", line)
+            if name:
+                current = name.group(1).strip()
+                continue
+            state = re.search(r"STATE\s*:\s*\d+\s+([A-Za-z_]+)", line)
+            if state and current:
+                out.append({"name": current, "state": state.group(1).upper()})
+                current = None
+    else:
+        for line in snapshot.get("services", []):
+            parts = line.split()
+            idx = next((i for i, p in enumerate(parts) if p.endswith(".service")), None)
+            if idx is not None and len(parts) > idx + 2:
+                out.append({"name": parts[idx], "state": parts[idx + 2].upper()})
+    return out
+
+
+def _service_finding(severity, title, evidence, fix):
+    return {"severity": severity, "port": None, "title": title, "evidence": evidence,
+            "fix": fix, "confidence": "HIGH", "category": "service-change",
+            "source": "read-only-endpoint-audit"}
+
+
+def diff_services(current, baseline):
+    """Report unexpected changes in system services versus a known baseline.
+
+    `current` / `baseline` are lists of {name, state} (see normalize_services). The
+    change itself is a high-confidence FACT, but whether it is malicious needs review
+    (a new service is often a routine install), so it is framed as 'verify', never as
+    proof of compromise."""
+    cur = {s["name"]: s.get("state", "") for s in current if s.get("name")}
+    base = {s["name"]: s.get("state", "") for s in baseline if s.get("name")}
+    findings = []
+    for name in sorted(set(cur) - set(base)):
+        findings.append(_service_finding(
+            "MEDIUM", "New system service appeared",
+            f"Service '{name}' (state {cur[name] or 'unknown'}) is present now but was not in the baseline",
+            "Confirm who installed it and whether it is expected on this host"))
+    for name in sorted(set(base) - set(cur)):
+        findings.append(_service_finding(
+            "LOW", "Baseline system service disappeared",
+            f"Service '{name}' was in the baseline but is no longer present",
+            "Confirm the removal was intentional, not tampering or a crash"))
+    for name in sorted(set(cur) & set(base)):
+        if cur[name] != base[name]:
+            findings.append(_service_finding(
+                "LOW", "System service state changed",
+                f"Service '{name}' changed state {base[name] or 'unknown'} -> {cur[name] or 'unknown'}",
+                "Verify the state change matches expected operations"))
+    return findings
+
+
 def analyze_snapshot(snapshot):
     """Convert local inventory into conservative, reviewable indicators."""
     findings = []
@@ -199,6 +266,19 @@ def analyze_snapshot(snapshot):
                 "confidence": "MEDIUM", "category": "endpoint-indicator",
                 "source": "read-only-endpoint-audit",
             })
+    for item in snapshot.get("startup", []):
+        target = str(item.get("target", "")) if isinstance(item, dict) else str(item)
+        kind = item.get("type", "startup") if isinstance(item, dict) else "startup"
+        if target and _SUSPICIOUS_AUTOSTART_RE.search(target):
+            findings.append({
+                "severity": "MEDIUM", "port": None,
+                "title": "Startup entry points at a user-writable/temp location",
+                "evidence": f"{kind}: {target}",
+                "fix": "Verify this autostart entry is legitimate; persistence in temp/download "
+                       "directories is a common malware technique (not proof of it)",
+                "confidence": "LOW", "category": "persistence",
+                "source": "read-only-endpoint-audit",
+            })
     for warning in snapshot.get("collection_warnings", []):
         findings.append({"severity": "INFO", "port": None,
                          "title": "Endpoint inventory incomplete", "evidence": warning,
@@ -208,9 +288,13 @@ def analyze_snapshot(snapshot):
     return findings
 
 
-def audit_local_endpoint(timeout=8, include_args=False):
+def audit_local_endpoint(timeout=8, include_args=False, baseline_services=None):
     snapshot = collect_snapshot(timeout, include_args)
-    return {"snapshot": snapshot, "findings": analyze_snapshot(snapshot),
+    findings = analyze_snapshot(snapshot)
+    # Service drift detection: only when the caller supplies a known-good baseline.
+    if baseline_services is not None:
+        findings += diff_services(normalize_services(snapshot), baseline_services)
+    return {"snapshot": snapshot, "findings": findings,
             "mode": "read-only", "exploitation": False,
             "limitations": [
                 "Indicators require analyst verification and are not proof of a backdoor.",

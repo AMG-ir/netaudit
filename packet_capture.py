@@ -1,4 +1,9 @@
-"""Optional packet-to-event adapter. Capture is never enabled implicitly."""
+"""Optional packet-to-event adapter. Capture is never enabled implicitly.
+
+The packet->event conversion is split into a pure, scapy-free ``build_event`` so the
+extraction logic (metadata selection, IPv6 scope handling, flag capture) is unit-testable
+without a live interface. ``capture_events`` only adapts a scapy packet into that call.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +23,57 @@ def scapy_available():
         return False
 
 
+def _clean_ip(value):
+    """Normalize an address for downstream ipaddress-based validation.
+
+    IPv6 link-local addresses arrive scapy-style with a zone/scope suffix
+    (``fe80::1%eth0``). ``ipaddress.ip_address`` rejects the scope, and the IDS
+    engine validates every event, so the zone is stripped here. Lowercasing is a
+    no-op for IPv4 digits and canonicalizes IPv6 hex.
+    """
+    text = str(value)
+    if "%" in text:  # strip IPv6 zone id (fe80::1%eth0 -> fe80::1)
+        text = text.split("%", 1)[0]
+    return text.strip().lower()
+
+
+def _decode_metadata(raw):
+    """Bounded, lossy-safe decode of a payload into signature metadata."""
+    return bytes(raw)[:METADATA_MAX_BYTES].decode("utf-8", errors="replace")
+
+
+def build_event(src_ip, dst_ip, src_port, dst_port, protocol, timestamp,
+                raw=b"", flags=None, length=None):
+    """Build an IDS event dict from already-parsed packet fields.
+
+    Pure (no scapy) so it can be unit-tested. ``raw`` is the transport payload;
+    metadata is attached only for rule-bearing ports and capped. TCP ``flags``
+    and wire ``length`` are carried through when known so the engine can later
+    do rate/stealth detection without re-parsing.
+    """
+    src_port = int(src_port)
+    dst_port = int(dst_port)
+    event = {
+        "timestamp": float(timestamp),
+        "src_ip": _clean_ip(src_ip),
+        "dst_ip": _clean_ip(dst_ip),
+        "src_port": src_port,
+        "dst_port": dst_port,
+        "protocol": protocol,
+    }
+    if flags is not None:
+        event["flags"] = str(flags)
+    if length is not None:
+        event["length"] = int(length)
+    # Attach metadata for a rule-bearing port in EITHER direction. A service
+    # banner/response (e.g. SSH server on sport=22, HTTP 401 on sport=80) is the
+    # packet that actually carries the signature, but its dport is an ephemeral
+    # client port -- matching only dport silently dropped every server-side match.
+    if raw and (src_port in METADATA_PORTS or dst_port in METADATA_PORTS):
+        event["metadata"] = _decode_metadata(raw)
+    return event
+
+
 def capture_events(interface=None, count=0, callback=None, stop_event=None, bpf="ip"):
     if not scapy_available():
         raise RuntimeError("Packet capture requires Scapy and Npcap/libpcap")
@@ -35,18 +91,17 @@ def capture_events(interface=None, count=0, callback=None, stop_event=None, bpf=
         transport = packet.getlayer(TCP) or packet.getlayer(UDP)
         if not network or not transport:
             return
-        event = {"timestamp": float(packet.time), "src_ip": network.src, "dst_ip": network.dst,
-                 "src_port": int(transport.sport), "dst_port": int(transport.dport),
-                 "protocol": "tcp" if packet.haslayer(TCP) else "udp"}
-        # Attach bounded, decoded payload metadata so ids_signatures.inspect_metadata
-        # and the engine's metadata rules have something to look at (without this the
-        # DNS-tunnel / HTTP-pattern rules could never trigger).
+        is_tcp = packet.haslayer(TCP)
         try:
             raw = bytes(transport.payload)
         except Exception:  # noqa: BLE001 - malformed/unsupported layer, skip metadata
             raw = b""
-        if raw and int(transport.dport) in METADATA_PORTS:
-            event["metadata"] = raw[:METADATA_MAX_BYTES].decode("utf-8", errors="replace")
+        event = build_event(
+            network.src, network.dst, transport.sport, transport.dport,
+            "tcp" if is_tcp else "udp", packet.time,
+            raw=raw, flags=str(transport.flags) if is_tcp else None,
+            length=len(packet),
+        )
         if callback:
             callback(event)
     # A default BPF of "ip" drops non-IP frames (ARP/STP noise). Operators can tighten it
@@ -54,4 +109,3 @@ def capture_events(interface=None, count=0, callback=None, stop_event=None, bpf=
     # potentially react to) its own traffic: bpf="ip and not port 8080".
     sniff(iface=interface, prn=handle, count=count, store=False, filter=bpf,
           stop_filter=_stop if stop_event else None)
-

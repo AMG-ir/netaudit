@@ -514,15 +514,20 @@ class WebMonitorTests(unittest.TestCase):
         })
 
     def test_web_risk_score_weights_severity_and_confidence(self):
-        report = {"hosts": [{"findings": [
-            {"severity": "HIGH", "confidence": "HIGH"},
-            {"severity": "LOW", "confidence": "LOW"},
-        ]}]}
-
-        web_monitor.enrich_risk(report)
-
-        self.assertEqual(report["risk_score"], 7.8)
-        self.assertEqual(report["risk_level"], "HIGH")
+        # Weighted (severity+confidence) and saturating (not a raw count).
+        high = web_monitor.enrich_risk({"hosts": [{"findings": [
+            {"severity": "HIGH", "confidence": "HIGH"}]}]})
+        low = web_monitor.enrich_risk({"hosts": [{"findings": [
+            {"severity": "LOW", "confidence": "LOW"}]}]})
+        self.assertGreater(high["risk_score"], low["risk_score"])
+        ten = web_monitor.enrich_risk({"hosts": [{"findings": [
+            {"severity": "LOW", "confidence": "LOW"} for _ in range(10)]}]})["risk_score"]
+        twenty = web_monitor.enrich_risk({"hosts": [{"findings": [
+            {"severity": "LOW", "confidence": "LOW"} for _ in range(20)]}]})["risk_score"]
+        # Doubling the number of findings adds far less than double the score -> not a
+        # linear count of suspicious ports.
+        self.assertLess(twenty, ten * 2)
+        self.assertLess(twenty, 100)
 
 
 class SecurityAuditTests(unittest.TestCase):
@@ -754,7 +759,7 @@ class IDSIntegrationTests(unittest.TestCase):
                 elif command[:3] == ["nft", "-a", "list"]:
                     result.returncode = 0
                     result.stdout = (
-                        f'ip saddr {address} drop # handle 42\n'
+                        f'ip saddr {address} drop comment "NetAudit-IDS-Temporary" # handle 42\n'
                     )
                     result.stderr = ""
                 elif command[:2] == ["nft", "delete"]:
@@ -796,7 +801,7 @@ class IDSIntegrationTests(unittest.TestCase):
                     stdout = ""
                     stderr = ""
                 if command[:3] == ["nft", "-a", "list"]:
-                    Result.stdout = f"ip saddr {address} drop # handle 7\n"
+                    Result.stdout = f'ip saddr {address} drop comment "NetAudit-IDS-Temporary" # handle 7\n'
                 if command[:2] == ["nft", "delete"]:
                     unblocked.set()
                 return Result()

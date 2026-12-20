@@ -18,6 +18,8 @@ Fixes applied after review:
 from __future__ import annotations
 
 import ipaddress
+import json
+import os
 import platform
 import re
 import socket
@@ -28,6 +30,22 @@ import threading
 # lock, unresponsive firewall backend) must not block the IDS engine's worker,
 # which would stall detection for every other event.
 COMMAND_TIMEOUT = 15
+
+# nftables hook location. These are the defaults for a standard `inet filter input`
+# chain; an operator whose host uses a different table/chain overrides them (or edits
+# only these three constants) instead of touching the command-building logic. The
+# defaults are intentionally identical to the previous hardcoded values.
+NFT_HOOK_FAMILY = "inet"
+NFT_HOOK_TABLE = "filter"
+NFT_HOOK_CHAIN = "input"
+
+# Tag written into every NetAudit rule so unblock()/find_rule_handle() only ever
+# match a rule we created, never an administrator's hand-added rule on the same IP.
+DEFAULT_RULE_NAME = "NetAudit-IDS-Temporary"
+
+
+def _nft_hook():
+    return [NFT_HOOK_FAMILY, NFT_HOOK_TABLE, NFT_HOOK_CHAIN]
 
 
 def validate_address(address):
@@ -143,7 +161,7 @@ def is_protected_address(address):
     return text in _local_addresses()
 
 
-def block_command(address, rule_name="NetAudit-IDS-Temporary"):
+def block_command(address, rule_name=DEFAULT_RULE_NAME):
     address = validate_address(address)
     if platform.system().lower() == "windows":
         return ["netsh", "advfirewall", "firewall", "add", "rule", f"name={rule_name}",
@@ -157,10 +175,14 @@ def block_command(address, rule_name="NetAudit-IDS-Temporary"):
     #      `ip6 saddr`, otherwise an IPv6 block is accepted by nft but matches nothing.
     version = ipaddress.ip_address(address).version
     family = "ip" if version == 4 else "ip6"
-    return ["nft", "insert", "rule", "inet", "filter", "input", family, "saddr", address, "drop"]
+    # Tag our own rule with a comment so find_rule_handle() can tell a NetAudit block
+    # apart from an administrator's hand-added rule that happens to use the same
+    # address - without this, unblock() could delete a rule it never created.
+    return ["nft", "insert", "rule", *_nft_hook(), family, "saddr", address,
+            "drop", "comment", rule_name]
 
 
-def unblock_command(address, rule_name="NetAudit-IDS-Temporary", handle=None):
+def unblock_command(address, rule_name=DEFAULT_RULE_NAME, handle=None):
     """
     The command to remove a previously-added block.
     On Windows, netsh identifies rules by name (+ remoteip to be precise, in
@@ -178,35 +200,53 @@ def unblock_command(address, rule_name="NetAudit-IDS-Temporary", handle=None):
     if handle is None:
         raise ValueError("Removing an nftables rule requires its handle - "
                           "call find_rule_handle() after adding it.")
-    return ["nft", "delete", "rule", "inet", "filter", "input", "handle", str(handle)]
+    return ["nft", "delete", "rule", *_nft_hook(), "handle", str(handle)]
 
 
-def find_rule_handle(address, runner=subprocess.run):
+def find_rule_handle(address, rule_name=DEFAULT_RULE_NAME, runner=subprocess.run):
     """
-    Look up the nftables handle of the block rule for `address`, by listing
-    the chain with handles shown (`-a`) and matching the address + action.
-    Returns None if no matching rule is found (e.g. it was already removed,
-    or never got created). Windows has no equivalent - it isn't needed there,
-    since netsh deletes by name/remoteip directly.
+    Look up the nftables handle of the block rule NetAudit created for `address`.
+
+    Two safety properties, both from real review findings:
+      1. Only our OWN rule is matched - it is tagged with `comment "<rule_name>"`.
+         Without this, a hand-added admin rule using the same address would be
+         found and deleted.
+      2. The address must be an EXACT host, never a network: a naive substring or
+         even a digit/dot-bounded match lets `10.0.0.128` match the CIDR rule
+         `ip saddr 10.0.0.128/25`, which is a different rule. We extract the saddr
+         token and compare it as an ipaddress, rejecting anything with a `/`.
+
+    Returns None if no matching rule is found. Windows has no equivalent (netsh
+    deletes by name/remoteip directly).
     """
     address = validate_address(address)
     try:
-        result = runner(["nft", "-a", "list", "chain", "inet", "filter", "input"],
-                         capture_output=True, text=True, check=False, timeout=COMMAND_TIMEOUT)
+        result = runner(["nft", "-a", "list", "chain", *_nft_hook()],
+                        capture_output=True, text=True, check=False, timeout=COMMAND_TIMEOUT)
     except (OSError, FileNotFoundError, subprocess.TimeoutExpired):
         return None
-    # Match the address only as a whole token, never as a substring: a naive
-    # `address in line` would let "10.0.0.1" match the rule for "10.0.0.10" (or
-    # "10.0.0.1" inside a CIDR like "10.0.0.128/25"), so unblock() would delete
-    # an unrelated rule. The lookarounds forbid a digit or dot on either side,
-    # which is exactly what separates one address token from another in nft's
-    # `ip saddr <addr>` output while still allowing the trailing space/newline.
-    token = re.compile(rf"(?<![\d.]){re.escape(address)}(?![\d.])")
+    try:
+        target = ipaddress.ip_address(address)
+    except ValueError:
+        return None
+    marker = f'comment "{rule_name}"'
     for line in result.stdout.splitlines():
-        if "drop" in line and token.search(line):
-            match = re.search(r"handle (\d+)", line)
-            if match:
-                return match.group(1)
+        if "drop" not in line or marker not in line:
+            continue
+        addr = re.search(r"\bsaddr\s+(\S+)", line)
+        if not addr:
+            continue
+        token = addr.group(1)
+        if "/" in token:  # network/CIDR, never the exact host rule we created
+            continue
+        try:
+            if ipaddress.ip_address(token) != target:
+                continue
+        except ValueError:
+            continue
+        handle = re.search(r"handle (\d+)", line)
+        if handle:
+            return handle.group(1)
     return None
 
 
@@ -257,12 +297,44 @@ class FirewallEnforcer:
     Blocks are self-expiring: block(address, ttl) schedules its own removal
     after `ttl` seconds via a background timer, so "temporary" is no longer
     just a label - nothing else needs to remember to call unblock() later.
+
+    Two additional safety nets for the most failure-prone part of enforcement:
+      * release_all() removes every block this process still tracks - call it on
+        controlled shutdown so stopping the IDS does not leave drops behind.
+      * If a `ledger_path` is given, the set of blocked addresses is persisted to
+        disk. The expiry timers are in-memory daemon threads, so a crash/restart
+        would otherwise leave rules in place forever; release_stale_blocks() reads
+        the ledger and removes those rules on the next start. Only ADDRESSES are
+        persisted (never nft handles, which are not stable across a firewall
+        reload) - each is re-resolved by comment+exact-host at cleanup time, so a
+        stale entry can only ever remove a NetAudit-tagged rule, not an admin's.
     """
-    def __init__(self, enforce=False, runner=subprocess.run):
+    def __init__(self, enforce=False, runner=subprocess.run, ledger_path=None):
         self.enforce = enforce
         self.runner = runner
+        self.ledger_path = ledger_path
         self._lock = threading.Lock()
         self._active = {}   # address -> {"handle": ..., "timer": Timer}
+        if ledger_path:
+            self._write_ledger()
+
+    def _write_ledger(self):
+        # Best-effort; a ledger write failure must never break blocking. No-op when
+        # no ledger path is configured (the common in-memory / test case).
+        if not self.ledger_path:
+            return
+        try:
+            tmp = self.ledger_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"blocked": sorted(self._active)}, fh)
+            os.replace(tmp, self.ledger_path)
+        except OSError:
+            pass
+
+    def active_blocks(self):
+        """Read-only snapshot of addresses this process currently blocks (for audit)."""
+        with self._lock:
+            return sorted(self._active)
 
     def block(self, address, ttl=300):
         address = validate_address(address)
@@ -277,11 +349,18 @@ class FirewallEnforcer:
             timer.daemon = True
             self._active[address] = {"handle": result.get("handle"), "timer": timer}
             timer.start()
+            self._write_ledger()
         return True
 
-    def _expire(self, address):
+    def _forget(self, address):
         with self._lock:
             entry = self._active.pop(address, None)
+            if entry is not None:
+                self._write_ledger()
+        return entry
+
+    def _expire(self, address):
+        entry = self._forget(address)
         if entry is not None:
             apply_unblock(address, handle=entry.get("handle"), runner=self.runner)
 
@@ -291,6 +370,50 @@ class FirewallEnforcer:
             entry = self._active.pop(address, None)
             if entry is not None:
                 entry["timer"].cancel()
+                self._write_ledger()
         handle = entry.get("handle") if entry else None
         result = apply_unblock(address, handle=handle, runner=self.runner)
         return result["enforced"]
+
+    def release_all(self):
+        """Unblock every address this process still tracks (controlled shutdown)."""
+        with self._lock:
+            entries = list(self._active.items())
+            for entry in entries:
+                entry[1]["timer"].cancel()
+            self._active.clear()
+            self._write_ledger()
+        released = []
+        for address, entry in entries:
+            apply_unblock(address, handle=entry.get("handle"), runner=self.runner)
+            released.append(address)
+        return released
+
+    @staticmethod
+    def release_stale_blocks(ledger_path, runner=subprocess.run, rule_name=DEFAULT_RULE_NAME):
+        """Clean up blocks left by a previous (crashed) run, from its ledger.
+
+        Re-resolves each address's handle NOW via find_rule_handle (comment + exact
+        host), so a stale/changed handle can never delete an unrelated rule. Safe to
+        call on start; clears the ledger afterwards.
+        """
+        try:
+            with open(ledger_path, "r", encoding="utf-8") as fh:
+                addresses = list(json.load(fh).get("blocked", []))
+        except (OSError, ValueError):
+            return []
+        released = []
+        for address in addresses:
+            try:
+                res = apply_unblock(address, rule_name=rule_name, handle=None, runner=runner)
+            except ValueError:
+                continue  # address no longer valid; skip
+            if res.get("enforced"):
+                released.append(address)
+        # Rewrite the ledger empty (or leave nothing) so we don't retry forever.
+        try:
+            with open(ledger_path, "w", encoding="utf-8") as fh:
+                json.dump({"blocked": []}, fh)
+        except OSError:
+            pass
+        return released

@@ -173,8 +173,7 @@ def get_active_job_id():
         return ACTIVE_JOB_ID
 # OSV ecosystems the dashboard will query. Bounding this prevents an arbitrary
 # client string from reaching the advisory-fetch logic / outbound request.
-CVE_ECOSYSTEMS = {"PyPI", "npm", "Go", "crates.io", "RubyGems", "Maven", "Hex",
-                  "Packagist", "NuGet", "Pub", "CPAN", "Linux", "OSS-Fuzz"}
+CVE_ECOSYSTEMS = set(cve_database.OSV_ECOSYSTEMS)
 IDS_ENGINE = ids_engine.IDSEngine(mode="detect")
 IDS_AGENT = None          # ids_agent.IDSAgent, created in main() after ensure_state_dir()
 IDS_LOCK = threading.Lock()
@@ -234,6 +233,9 @@ API_TEXT = {
         "snapshot_not_object": "request body must be a JSON object",
         # ids
         "rule_id_required": "rule_id is required",
+        "alert_id_required": "alert id is required",
+        "alert_status_invalid": "status must be Needs Review, Acknowledged or Dismissed",
+        "alert_not_found": "alert not found",
         "ids_interface_type": "interface must be a string or omitted",
         "ids_count_int": "count must be an integer",
         "ids_count_range": "count must be between 0 and 100000",
@@ -299,6 +301,9 @@ API_TEXT = {
         "path_outside_roots": "مسیر خارج از پوشه‌های مجاز یکپارچگی است: {path}",
         "snapshot_not_object": "بدنهٔ درخواست باید یک شیء JSON باشد",
         "rule_id_required": "rule_id لازم است",
+        "alert_id_required": "شناسه هشدار لازم است",
+        "alert_status_invalid": "وضعیت باید Needs Review، Acknowledged یا Dismissed باشد",
+        "alert_not_found": "هشدار پیدا نشد",
         "ids_interface_type": "interface باید رشته باشد یا ارسال نشود",
         "ids_count_int": "count باید عدد صحیح باشد",
         "ids_count_range": "count باید بین ۰ و ۱۰۰۰۰۰ باشد",
@@ -563,6 +568,25 @@ def record_login_attempt(ip, success=False):
             LOGIN_ATTEMPTS.setdefault(ip, []).append(time.time())
 
 
+def _purge_expired_state():
+    """Bound long-run memory by dropping expired sessions and stale rate-limit buckets.
+
+    Both dicts previously shrank only when a token/IP was touched again: a session
+    that was never used again, or a login-attempt bucket for an IP that never returns,
+    lived for the process lifetime. On a dashboard that runs for weeks this grows
+    without bound. Called opportunistically right after a successful login (an existing
+    write path), so no extra thread is needed.
+    """
+    now = time.time()
+    with SESSION_LOCK:
+        for token in [t for t, s in SESSIONS.items()
+                      if not isinstance(s, dict) or now - s.get("created", 0) > SESSION_TTL]:
+            SESSIONS.pop(token, None)
+        for ip in [ip for ip, stamps in LOGIN_ATTEMPTS.items()
+                   if not any(now - stamp < LOGIN_WINDOW for stamp in stamps)]:
+            LOGIN_ATTEMPTS.pop(ip, None)
+
+
 def load_web_history():
     global HISTORY
     connection = open_history_db()
@@ -699,29 +723,21 @@ def parse_targets(raw_targets):
 
 
 def filter_report(report, minimum_severity):
-    threshold = netaudit.SEV_ORDER.index(minimum_severity)
-    for host in report["hosts"]:
-        host["findings"] = [
-            finding for finding in host["findings"]
-            if netaudit.SEV_ORDER.index(finding["severity"]) <= threshold
-        ]
+    # Delegate to the scanner's single, crash-safe severity filter so the dashboard and
+    # CLI never diverge (and an unexpected finding label hides nothing rather than raising).
+    netaudit.filter_report_findings(report, minimum_severity)
 
 
 def enrich_risk(report):
-    weights = {"CRITICAL": 10.0, "HIGH": 7.0, "MEDIUM": 4.0, "LOW": 2.0, "INFO": 0.0}
-    confidence_factor = {"HIGH": 1.0, "MEDIUM": 0.7, "LOW": 0.4}
-    total = 0.0
+    # Delegate to the single weighted, saturating risk model in security_audit so the
+    # dashboard/alert risk is not a linear count of findings. Keys kept for the UI.
     for host in report.get("hosts", []):
-        host_score = 0.0
-        for finding in host.get("findings", []):
-            host_score += weights.get(finding.get("severity"), 0.0) * confidence_factor.get(
-                finding.get("confidence", "MEDIUM"), 0.7
-            )
-        host["risk_score"] = round(min(100.0, host_score), 1)
-        total += host_score
-    report["risk_score"] = round(min(100.0, total), 1)
-    report["risk_level"] = ("CRITICAL" if total >= 10 else "HIGH" if total >= 7 else
-                             "MEDIUM" if total >= 4 else "LOW" if total > 0 else "NONE")
+        host["risk_score"] = security_audit.compute_risk(host.get("findings", []))["score"]
+    overall = security_audit.compute_risk(
+        [f for host in report.get("hosts", []) for f in host.get("findings", [])]
+    )
+    report["risk_score"] = overall["score"]
+    report["risk_level"] = overall["level"]
     return report
 
 
@@ -850,7 +866,7 @@ def run_scan(options, job_id, cancel_event=None):
                 host_entry["mac"] = mac
                 host_entry["vendor"] = netaudit.mac_vendor(mac)
         if profile.get("fingerprint_os"):
-            os_guess = netaudit.os_fingerprint_ttl(ip, timeout)
+            os_guess = netaudit.os_fingerprint_ttl(ip, timeout, services)
             if os_guess:
                 host_entry["os_guess"] = os_guess
         hosts.append(host_entry)
@@ -1427,8 +1443,8 @@ class MonitorHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/history/report":
             history_id = parse_qs(parsed.query).get("id", [""])[0]
             with STATE_LOCK:
-                entry = next((item for item in HISTORY if item["id"] == history_id), None)
-            if not entry:
+                entry = next((item for item in HISTORY if item.get("id") == history_id), None)
+            if not entry or "report" not in entry:
                 self.send_json({"error": localize("history_not_found", request_lang(self))}, 404)
             else:
                 self.send_json({"report": entry["report"]})
@@ -1450,18 +1466,18 @@ class MonitorHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/ids/summary":
             db = ids_storage.open_store(IDS_DB)
             try:
-                alerts = ids_storage.list_alerts(db, 1000)
+                # Aggregate in SQL over the whole log, not just the latest page, so the
+                # counts stay correct once alerts exceed the display limit.
+                severity = ids_storage.severity_summary(db)
+                total = ids_storage.count_alerts(db)
             finally:
                 db.close()
-            severity = {}
-            for alert in alerts:
-                severity[alert["severity"]] = severity.get(alert["severity"], 0) + 1
             with IDS_LOCK:
                 capture_running = bool(IDS_AGENT and IDS_AGENT.thread and IDS_AGENT.thread.is_alive())
                 # Read the engine snapshot under the SAME lock the capture thread
                 # holds while mutating it, so a summary never sees a torn structure.
                 engine_state = IDS_ENGINE.export_state() if IDS_ENGINE else {}
-            self.send_json({"alerts": len(alerts), "severity": severity,
+            self.send_json({"alerts": total, "severity": severity,
                             "capture_running": capture_running,
                             "engine": engine_state})
             return
@@ -1555,6 +1571,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 token = uuid.uuid4().hex + uuid.uuid4().hex
                 with SESSION_LOCK:
                     SESSIONS[token] = {"created": time.time(), "csrf": secrets.token_urlsafe(24), "role": "admin"}
+                _purge_expired_state()
                 audit_log("login", ip=client_ip, result="success")
                 self.send_json({"ok": True, "must_change_password": auth_requires_change(),
                                 "csrf_token": session_csrf_token(token), "role": "admin"}, headers={
@@ -1622,8 +1639,14 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 # detected services, and the prior baseline for file_integrity.diff.
                 services = services_from_endpoint(endpoint)
                 previous_files = previous_files_from_baseline(str(WEB_DATA_DIR / DEFAULT_AGENT_BASELINE))
+                # Feed the OSV cache (if the operator ran /api/cve/update) into the same
+                # matcher as the CLI. Without this, downloaded advisories were stored but
+                # never compared against detected services.
+                osv_advisories = cve_database.as_matchable_advisories(
+                    cve_database.load_database(CVE_CACHE_FILE))
                 result = advanced_audit.build_agent_report(
-                    endpoint, files=files, previous_files=previous_files, services=services)
+                    endpoint, files=files, previous_files=previous_files, services=services,
+                    advisories=osv_advisories)
                 self.send_json({"result": result})
             except Exception as error:
                 self.client_error(error)
@@ -1643,6 +1666,29 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 audit_log("ids-rule-save", ip=self.client_address[0], result="success",
                           detail=rule.get("rule_id"))
                 self.send_json({"ok": True})
+            except Exception as error:
+                self.client_error(error)
+            return
+        if parsed.path == "/api/ids/alert-status":
+            # Triage an alert (Needs Review / Acknowledged / Dismissed). The status token
+            # is validated before touching the store, and a missing id is a clean 400.
+            try:
+                body = self.read_json()
+                if not isinstance(body, dict) or not body.get("id"):
+                    raise I18nError("alert_id_required")
+                status = str(body.get("status", ""))
+                if status not in ids_storage.ALERT_STATUSES:
+                    raise I18nError("alert_status_invalid")
+                db = ids_storage.open_store(IDS_DB)
+                try:
+                    updated = ids_storage.set_alert_status(db, body["id"], status)
+                finally:
+                    db.close()
+                if not updated:
+                    raise I18nError("alert_not_found")
+                audit_log("ids-alert-status", ip=self.client_address[0], result="success",
+                          detail=f"{body['id']}:{status}")
+                self.send_json({"ok": True, "id": body["id"], "status": status})
             except Exception as error:
                 self.client_error(error)
             return
@@ -1715,8 +1761,10 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 WEB_DATA_DIR.mkdir(parents=True, exist_ok=True)
                 database = str(CVE_CACHE_FILE)
                 result = cve_database.update_osv(database, package, ecosystem)
+                matchable = cve_database.as_matchable_advisories(result)
                 self.send_json({"updated_at": result.get("updated_at"), "source": result.get("source"),
-                                "advisories": len(result.get("advisories", []))})
+                                "advisories": len(result.get("advisories", [])),
+                                "matchable": len(matchable)})
             except OSError:
                 # URLError / TimeoutError / ConnectionError are all OSError: this is a
                 # network problem reaching OSV, not a bug - say so instead of "Internal error".

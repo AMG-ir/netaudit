@@ -18,14 +18,21 @@ class IDSAgent:
         if mode == "enforce" and not enforce:
             raise ValueError("enforce mode requires explicit enforce=True")
         self.db_path = database_path
+        # The enforcer is created here (not inline) so stop() can release its blocks
+        # and start() can recover any left by a previous crashed run. The ledger lives
+        # next to the IDS database so temporary firewall state survives for cleanup.
+        self.enforcer = (
+            firewall_adapters.FirewallEnforcer(
+                enforce=enforce, ledger_path=self.db_path + ".blocks.json")
+            if enforce else None
+        )
         # Allow the dashboard to hand in a shared engine (so /api/ids/summary and the
         # capture thread operate on the same object); otherwise build a private one.
         if engine is not None:
             self.engine = engine
         else:
             self.engine = ids_engine.IDSEngine(
-                mode=mode, allowlist=allowlist,
-                enforcer=firewall_adapters.FirewallEnforcer(enforce=enforce) if enforce else None,
+                mode=mode, allowlist=allowlist, enforcer=self.enforcer,
             )
         # One connection, reused across events instead of opening a fresh SQLite
         # handle per packet (the old code paid connect + WAL setup + table check
@@ -81,6 +88,12 @@ class IDSAgent:
     def start(self, interface=None, count=0):
         if self.thread and self.thread.is_alive():
             return False
+        # If a previous run crashed while enforcing, its temporary drops may still be in
+        # the firewall. Clean them up (re-resolved by comment, so only our own rules)
+        # before starting this run.
+        if self.enforcer is not None:
+            self.enforcer.release_stale_blocks(self.db_path + ".blocks.json",
+                                               runner=self.enforcer.runner)
         self.stop_event.clear()
         self.thread = threading.Thread(target=self.run_capture, args=(interface, count), daemon=True)
         self.thread.start()
@@ -94,6 +107,9 @@ class IDSAgent:
         self.stop_event.set()
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=5)
+        # Stopping the IDS must not leave firewall blocks behind.
+        if self.enforcer is not None:
+            self.enforcer.release_all()
         return True
 
     def close(self):

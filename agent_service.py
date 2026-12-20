@@ -113,17 +113,38 @@ def snapshot(paths=None, include_process_args=False):
     return result
 
 
+def service_names(snapshot):
+    """Normalize a raw service inventory into build_integrity_baseline's shape.
+
+    The integrity baseline stores services as {"service": name}; feeding it raw
+    sc/systemctl lines would embed the STATE in the identity, so a plain restart
+    would look like one service removed and another added."""
+    return [{"service": item["name"]} for item in endpoint_audit.normalize_services(snapshot)]
+
+
 def analyze_change(previous, current):
     previous = previous or {}
     current = current or {}
     old = previous.get("endpoint", {}).get("snapshot", {})
     new = current.get("endpoint", {}).get("snapshot", {})
-    stable_keys = ("services", "startup")
-    changes = advanced_audit.compare_baseline({key: old.get(key, []) for key in stable_keys},
-                                              {key: new.get(key, []) for key in stable_keys})
+    changes = {}
+    # Startup entries are path/command strings; compare them as sorted line sets so
+    # a reordered listing is not reported as a wholesale change.
+    old_startup, new_startup = sorted(old.get("startup", [])), sorted(new.get("startup", []))
+    if old_startup != new_startup:
+        old_set, new_set = set(old_startup), set(new_startup)
+        changes["startup"] = {"added": sorted(new_set - old_set), "removed": sorted(old_set - new_set)}
+    # Services: diff by normalized {name,state} instead of raw line blobs. A service
+    # appearing/disappearing/changing state is now reported as one precise finding per
+    # service (module D's drift detector), where the old whole-list compare produced a
+    # previous/current blob for any reorder or description change.
+    service_diff = endpoint_audit.diff_services(endpoint_audit.normalize_services(new),
+                                                endpoint_audit.normalize_services(old))
+    if service_diff:
+        changes["services"] = service_diff
     # Listeners are compared by address:port, not the raw dict: the PID changes on
     # every service restart, which previously made a plain redis/sshd restart look
-    # like a suspicious change.
+    # like a suspicious change. (Address:port is unique per bind, so a set is enough.)
     listener_diff = advanced_audit.compare_identity_sets(old.get("listeners"),
                                                           new.get("listeners"),
                                                           advanced_audit.listener_identity)
@@ -132,13 +153,15 @@ def analyze_change(previous, current):
     notes = []
     # Process and scheduled-task listings contain values that change on every
     # snapshot (PID, memory use, next run time), so comparing them line by line
-    # reported a change every single time. Compare what is running, not how.
+    # reported a change every single time. Compare what is running, not how - and
+    # COUNT instances: a second copy of the same program is a change the old set
+    # comparison could not see.
     for key, identity in (("processes", advanced_audit.process_identity),
                           ("scheduled_tasks", advanced_audit.task_identity)):
         if key == "processes" and old.get("process_arguments") != new.get("process_arguments"):
             notes.append("Process list not compared: command-line collection changed since the previous snapshot.")
             continue
-        difference = advanced_audit.compare_identity_sets(old.get(key), new.get(key), identity)
+        difference = advanced_audit.compare_identity_counts(old.get(key), new.get(key), identity)
         if difference:
             changes[key] = difference
     file_diff = advanced_audit.compare_file_baseline(previous.get("files", []), current.get("files", []))
@@ -176,9 +199,34 @@ def run_once(baseline_path, paths=None, include_process_args=False):
             f"Previous baseline was unreadable/corrupt and was quarantined to {quarantined}; "
             "this cycle was treated as an initial snapshot. Review the quarantined file before "
             "trusting subsequent change detection.")
-    baseline["schema"] = 1
+    # Host Integrity Monitoring: verify this snapshot against the stored integrity
+    # baseline (stable identities only) and keep a weighted, saturating risk score in
+    # the report. The baseline rolls forward each cycle, so the score answers "how
+    # severe is what changed since the last check", matching the agent's other
+    # cycle-to-cycle comparisons.
+    inner = current.get("endpoint", {}).get("snapshot", {})
+    integrity_inputs = {"files": current.get("files", []), "services": service_names(inner),
+                        "listeners": inner.get("listeners"), "tasks": inner.get("scheduled_tasks"),
+                        "processes": inner.get("processes")}
+    previous_integrity = baseline.get("integrity")
+    if previous_integrity:
+        verdict = advanced_audit.verify_integrity(previous_integrity, **integrity_inputs)
+        risk = {"score": verdict["risk_score"], "level": verdict["risk_level"]}
+        current["integrity"] = {"status": verdict["status"], "risk": risk,
+                                "findings": verdict.get("findings", [])}
+        if verdict["status"] == "changed":
+            current["comparison"]["integrity_risk"] = risk
+            # A high-severity integrity delta alone makes the cycle Suspicious even if
+            # the raw comparisons above folded it away (e.g. file churn inside the
+            # capped scan window).
+            if risk["level"] in ("HIGH", "CRITICAL"):
+                current["comparison"]["status"] = "Suspicious"
+    else:
+        current["integrity"] = {"status": "initial"}
+    baseline["schema"] = 2
     baseline["updated"] = utc_now()
     baseline["last_snapshot"] = current
+    baseline["integrity"] = advanced_audit.build_integrity_baseline(**integrity_inputs)
     save_baseline(baseline_path, baseline)
     return current
 
@@ -212,8 +260,11 @@ def main():
             "  changes. It only reads; it never modifies the system.\n\n"
             "COMPARISON\n"
             "  Listeners match by address:port (a restart that only changes the PID\n"
-            "  is not a change); processes match as an identity set; symlinks are\n"
-            "  recorded, not hashed. A corrupt baseline is quarantined, not lost.\n\n"
+            "  is not a change); processes and tasks compare INSTANCE COUNTS, so a\n"
+            "  second copy of the same program IS reported; services are diffed by\n"
+            "  name+state; symlinks are recorded, not hashed. Every cycle verifies a\n"
+            "  host-integrity baseline and reports a weighted risk score. A corrupt\n"
+            "  baseline is quarantined, not lost.\n\n"
             "QUICK START\n"
             "  netaudit-agent --once                 one snapshot, print, exit\n"
             "  netaudit-agent --path /etc --path /usr/bin   keep monitoring"

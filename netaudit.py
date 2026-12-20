@@ -25,6 +25,13 @@ Examples:
   python3 netaudit.py 192.168.1.0/24
   python3 netaudit.py 192.168.1.10 --ports all --check-default-creds -o report.json
 """
+# CONTINUE READING BY SECTION (search for these banner comments):
+#   constants/tables  ->  scanning (TCP)  ->  UDP scanning  ->  OS fingerprinting
+#   MAC/vendor lookup  ->  UPnP (SSDP)  ->  generic TLS  ->  analysis (classify /
+#   version / creds / shares)  ->  helpers [ignore-spec, port-spec, local network,
+#   targets, console+PDF]  ->  history/diff  ->  telegram  ->  cron  ->  HTML map
+#   ->  config file  ->  main()
+# One module on purpose (single-file CLI); these sections are the navigation aid.
 import argparse
 import csv
 import errno
@@ -267,7 +274,7 @@ VERSION_FLAGS = [
     # single-digit (\d) could not even read 10.x banners.
     (re.compile(r"OpenSSH_(\d+)\.(\d+)"), lambda m: (int(m.group(1)), int(m.group(2))) <= (7, 2),
      "OpenSSH 7.2 or older - check for known pre-auth and user-enum CVEs"),
-    (re.compile(r"vsFTPd (\d)\.(\d)\.(\d)"), lambda m: m.group(0) == "vsFTPd 2.3.4",
+    (re.compile(r"vsFTPd (\d+)\.(\d+)\.(\d+)"), lambda m: m.group(0) == "vsFTPd 2.3.4",
      "vsFTPd 2.3.4 - contains a well-known backdoor (CVE-2011-2523)"),
     (re.compile(r"ProFTPD (\d+)\.(\d+)\.(\d+)"), lambda m: tuple(map(int, m.groups())) < (1, 3, 5),
      "ProFTPD < 1.3.5 - multiple known RCEs"),
@@ -300,6 +307,27 @@ RISKY = {
     1723: ("LOW", "PPTP VPN (weak MS-CHAPv2)", "Migrate to WireGuard/OpenVPN/IPsec"),
     110: ("LOW", "POP3 plaintext", "Use POP3S (995)"),
     143: ("LOW", "IMAP plaintext", "Use IMAPS (993)"),
+}
+
+# Service-based risk indicators. A protocol CONFIRMED by banner/handshake evidence is
+# more trustworthy than a port number, and this catches risky services running on
+# non-standard ports (e.g. Redis on 6380). analyze_host only emits these when the port
+# itself was not already covered by RISKY, so a standard service never gets two findings.
+SERVICE_RISK = {
+    "redis": ("HIGH", "Redis reachable from the network", "Bind to localhost, enable requirepass, firewall the port"),
+    "mongodb": ("HIGH", "MongoDB reachable from the network", "Enable auth, bind to a private interface"),
+    "elasticsearch": ("HIGH", "Elasticsearch reachable from the network", "Enable security, restrict access"),
+    "memcached": ("MEDIUM", "Memcached reachable from the network", "Bind to localhost; memcached has no authentication"),
+    "mysql": ("HIGH", "MySQL reachable from the network", "Bind to localhost/private VLAN, firewall it"),
+    "postgres": ("HIGH", "PostgreSQL reachable from the network", "Restrict listen_addresses and pg_hba.conf"),
+    "mssql": ("HIGH", "MSSQL reachable from the network", "Bind to localhost/private VLAN, firewall it"),
+    "docker": ("HIGH", "Docker daemon API exposed (root-equivalent)", "Never expose 2375; use a Unix socket or TLS+auth"),
+    "k8s-api": ("HIGH", "Kubernetes API server exposed", "Restrict to the private network / authenticated access"),
+    "kubelet": ("HIGH", "kubelet API exposed", "Restrict kubelet to the cluster network"),
+    "etcd-client": ("HIGH", "etcd exposed (often unauthenticated)", "Restrict to the cluster network; enable auth"),
+    "influxdb": ("MEDIUM", "InfluxDB reachable from the network", "Enable auth and restrict access"),
+    "couchdb": ("MEDIUM", "CouchDB reachable from the network", "Enable admin auth, restrict access"),
+    "winrm-http": ("MEDIUM", "WinRM (HTTP) exposed", "Restrict to a management VLAN; prefer HTTPS (5986)"),
 }
 
 
@@ -444,39 +472,59 @@ def grab_banner(ip, port, timeout):
     return line if printable / max(1, len(line)) >= 0.75 else ""
 
 
+def _raw_first_line(raw):
+    """First non-empty line of a raw response, bounded; '' when there is none."""
+    lines = raw.decode(errors="replace").strip().splitlines()
+    return lines[0][:160] if lines else ""
+
+
+# Declarative, read-only service probes. Each port maps to (payload, matcher, evidence):
+#   payload  : bytes sent first to make the service reveal itself (None = it greets on
+#              its own). Only benign protocol handshakes - never an exploit or a
+#              credential attempt (this tool is detection-only).
+#   matcher  : predicate on the raw response bytes; True confirms the protocol.
+#   evidence : a fixed string, a callable(raw)->str, or None to return the raw first
+#              line (for text protocols whose banner IS the evidence).
+# Adding support for a new "silent" service = adding one row here (extensibility).
+SERVICE_PROBES = {
+    6379:  (b"PING\r\n",
+            lambda r: r.startswith(b"+PONG") or r.startswith(b"-NOAUTH"), None),
+    11211: (b"version\r\n", lambda r: r.startswith(b"VERSION"), None),
+    9200:  (b"GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            lambda r: r.startswith(b"HTTP/"), None),
+    3389:  (b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x03\x00\x00\x00",
+            lambda r: r.startswith(b"\x03\x00"), "RDP X.224 negotiation response"),
+    1883:  (b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x0a\x00\x00",
+            lambda r: r.startswith(b"\x20"), "MQTT CONNACK response"),
+    5432:  (b"\x00\x00\x00\x08\x04\xd2\x16\x2f",
+            lambda r: r[:1] in (b"S", b"N"),
+            lambda r: f"PostgreSQL SSL negotiation response ({r[:1].decode(errors='replace')})"),
+    5672:  (b"AMQP\x00\x00\x09\x01", lambda r: len(r) >= 8, "AMQP protocol response"),
+}
+
+
 def probe_service_signature(ip, port, timeout):
-    """Use a harmless, protocol-specific request to confirm selected services."""
-    probes = {
-        6379: b"PING\r\n",       # Redis: read-only health check
-        11211: b"version\r\n",   # Memcached: read-only version query
-        9200: b"GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        3389: b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x03\x00\x00\x00",
-        1883: b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x0a\x00\x00",  # MQTT CONNECT, no publish
-        5432: b"\x00\x00\x00\x08\x04\xd2\x16\x2f",  # PostgreSQL SSLRequest
-        5672: b"AMQP\x00\x00\x09\x01",              # AMQP protocol header
-    }
-    if port == 3306:
+    """Confirm selected services with a harmless, protocol-specific request.
+    Driven by the declarative SERVICE_PROBES registry - add a row to extend."""
+    if port == 3306:  # MySQL greets unprompted; parse protocol+version from the packet
         raw = grab_raw_banner(ip, port, timeout)
         if len(raw) > 5 and raw[4] in (0x0a, 0x0b):
             version = raw[5:].split(b"\x00", 1)[0].decode(errors="replace")[:80]
             return f"MySQL handshake protocol={raw[4]} version={version}"
-    payload = probes.get(port)
-    if payload is None:
         return ""
+    spec = SERVICE_PROBES.get(port)
+    if spec is None:
+        return ""
+    payload, matcher, evidence = spec
     try:
         raw = grab_raw_banner(ip, port, timeout, payload)
-        if port == 3389 and raw.startswith(b"\x03\x00"):
-            return "RDP X.224 negotiation response"
-        if port == 1883 and raw.startswith(b"\x20"):
-            return "MQTT CONNACK response"
-        if port == 5432 and raw[:1] in (b"S", b"N"):
-            return f"PostgreSQL SSL negotiation response ({raw[:1].decode(errors='replace')})"
-        if port == 5672 and raw:
-            return "AMQP protocol response"
-        # A banner of only CRLF/whitespace strips to "" and "".splitlines() is [],
-        # so [0] raised IndexError (not an OSError) and aborted the whole scan.
-        first_line = raw.decode(errors="replace").strip().splitlines()
-        return first_line[0][:160] if first_line else ""
+        if not matcher(raw):
+            return ""
+        if evidence is None:
+            # A banner of only CRLF/whitespace strips to "" and "".splitlines() is [],
+            # so indexing [0] raised IndexError and aborted the whole scan - guard it.
+            return _raw_first_line(raw)
+        return evidence(raw) if callable(evidence) else evidence
     except OSError:
         return ""
 
@@ -578,33 +626,78 @@ def scan_udp_ports(ip, ports, timeout, threads, retries=1):
 
 
 # ------------------------------------------------------- OS fingerprinting
-def os_fingerprint_ttl(ip, timeout):
+def os_guess_from_ttl(ttl):
+    """Infer the likely *initial* TTL (and OS family) from an observed TTL by rounding
+    up to the nearest of 64/128/255 and estimating hop loss. Returns
+    (initial_ttl, hops, family, label) or None when out of range.
+
+    More accurate than raw ranges because it models TTL decrement: every router
+    lowers TTL by one, so a Linux host 4 hops away reports 60, which still maps to an
+    initial of 64 (unix), not to a different OS."""
+    if not isinstance(ttl, int) or ttl <= 0 or ttl > 255:
+        return None
+    for initial, family, label in (
+        (64, "unix", "Linux/Unix/macOS"),
+        (128, "windows", "Windows"),
+        (255, "network", "Network device (router/switch/firewall)"),
+    ):
+        if ttl <= initial:
+            return initial, initial - ttl, family, label
+    return None
+
+
+def os_hint_from_banners(services):
+    """A concrete, higher-confidence OS signal than TTL: many service banners name
+    their platform. Returns (label, confidence) or None. Only unambiguous tokens are
+    matched, to avoid false positives."""
+    if not services:
+        return None
+    text = " ".join(str(s.get("banner", "")) for s in services.values()
+                    if isinstance(s, dict)).lower()
+    if not text:
+        return None
+    if "microsoft" in text or "iis/" in text or "iis " in text or "windows" in text:
+        return ("Windows", "medium (service banner)")
+    if "ubuntu" in text or "debian" in text or "gnu/linux" in text or "linux" in text:
+        return ("Linux", "medium (service banner)")
+    if "cisco-ios" in text or "cisco ios" in text:
+        return ("Cisco IOS (network device)", "medium (service banner)")
+    return None
+
+
+def os_fingerprint_ttl(ip, timeout, services=None):
     """
-    Rough OS guess from the TTL of a single ping reply. Heuristic only:
-    Linux/Unix commonly starts at TTL 64, Windows at 128, many routers at 255.
-    Needs the system 'ping' binary; returns None if unavailable or no reply.
+    OS guess for a host. Prefers concrete service-banner evidence (e.g. 'Ubuntu',
+    'IIS', 'Cisco IOS') over the weak TTL heuristic, and falls back to a
+    hop-normalized TTL guess. Needs the system 'ping' binary for the TTL part; if
+    neither source yields anything, returns None.
     """
-    # Reuse ping_command() so the reply-wait flag is correct per platform. The old
-    # inline command passed `-W <seconds>` on macOS/BSD, where `-W` is milliseconds,
-    # so the wait was ~1 ms and the fingerprint always returned None there.
-    ping_cmd = ping_command(ip, timeout)
+    result = {}
+    ttl = None
     try:
-        r = subprocess.run(ping_cmd, capture_output=True, text=True, timeout=timeout + 3)
-    except Exception:
-        return None
-    m = re.search(r"[Tt][Tt][Ll]=(\d+)", r.stdout)
-    if not m:
-        return None
-    ttl = int(m.group(1))
-    if ttl <= 64:
-        guess = "Linux/Unix/macOS (or close to the source)"
-    elif ttl <= 128:
-        guess = "Windows (or close to the source)"
-    else:
-        guess = "Network device / router (or close to the source)"
-    # Explicitly low confidence: TTL is routinely altered by hops, NAT and some
-    # firewalls, so this is a loose heuristic, never a confirmed identification.
-    return {"ttl": ttl, "guess": guess, "confidence": "low (TTL heuristic only)"}
+        r = subprocess.run(ping_command(ip, timeout), capture_output=True, text=True,
+                           timeout=timeout + 3)
+        m = re.search(r"[Tt][Tt][Ll]=(\d+)", r.stdout)
+        if m:
+            ttl = int(m.group(1))
+    except (OSError, subprocess.SubprocessError):
+        ttl = None
+    if ttl is not None:
+        inferred = os_guess_from_ttl(ttl)
+        if inferred:
+            initial, hops, family, label = inferred
+            result = {"ttl": ttl, "initial_ttl": initial, "hops_estimate": hops,
+                      "family": family, "guess": label,
+                      "confidence": "low (TTL heuristic only)", "method": "ttl"}
+    hint = os_hint_from_banners(services)
+    if hint:
+        label, conf = hint
+        # Banner evidence is stronger than TTL; keep any observed TTL for context.
+        result["guess"] = label
+        result["confidence"] = conf
+        result["method"] = "banner"
+        result.setdefault("ttl", ttl)
+    return result or None
 
 
 # --------------------------------------------------------- MAC/vendor lookup
@@ -666,7 +759,7 @@ def port_speaks_tls(ip, port, timeout):
         ctx.verify_mode = ssl.CERT_NONE
         with socket.create_connection((ip, port), timeout=timeout) as s, ctx.wrap_socket(s):
             return True
-    except Exception:
+    except (OSError, ssl.SSLError):
         return False
 
 
@@ -682,11 +775,14 @@ def check_http(ip, port, tls, timeout, add):
             conn = http.client.HTTPConnection(ip, port, timeout=timeout)
         conn.request("GET", "/", headers={"User-Agent": "NetAudit/1.0"})
         r = conn.getresponse()
-        headers = {k.lower(): v for k, v in r.getheaders()}
+        raw_headers = r.getheaders()
+        headers = {k.lower(): v for k, v in raw_headers}
+        # Keep every Set-Cookie (the dict above collapses duplicates to the last one).
+        set_cookies = [v for k, v in raw_headers if k.lower() == "set-cookie"]
         body = r.read(2048).decode(errors="replace")
         status = r.status
         conn.close()
-    except Exception:
+    except (OSError, http.client.HTTPException, ssl.SSLError, ValueError):
         return None
 
     server = headers.get("server", "")
@@ -700,12 +796,36 @@ def check_http(ip, port, tls, timeout, add):
         add("LOW", port, "Missing X-Content-Type-Options header", "Add X-Content-Type-Options: nosniff")
     if tls and "strict-transport-security" not in headers:
         add("LOW", port, "Missing HSTS header", "Add Strict-Transport-Security")
+    for cookie in set_cookies:
+        # Inspect only the attributes (after the first ';'), not the name/value, so a
+        # value containing the word "secure" cannot produce a false negative.
+        attrs = cookie.split(";", 1)[1].lower() if ";" in cookie else ""
+        name = cookie.split("=", 1)[0].strip()
+        if "httponly" not in attrs:
+            add("LOW", port, f"Session cookie '{name}' lacks HttpOnly",
+                "Set the HttpOnly flag so scripts cannot read the cookie")
+        if tls and "secure" not in attrs:
+            add("LOW", port, f"Session cookie '{name}' lacks the Secure flag",
+                "Set Secure so the cookie is only sent over HTTPS")
     if not tls and port == 80 and status not in (301, 302, 307, 308):
         add("LOW", port, "Site served over plain HTTP without redirect to HTTPS",
             "Redirect HTTP to HTTPS")
     if "<title>Index of /" in body or "Directory listing for" in body:
         add("MEDIUM", port, "Directory listing enabled", "Disable autoindex / directory browsing")
     return server
+
+
+def describe_cert_expiry(days):
+    """Map remaining certificate lifetime (in days) to a finding tuple
+    (severity, title, fix), or None when healthy. A negative value means the cert is
+    ALREADY expired and must be reported as such, not as 'expires in -12 days'."""
+    if days < 0:
+        return ("HIGH", f"TLS certificate EXPIRED {int(abs(days))} day(s) ago",
+                "Renew the certificate immediately")
+    if days < 30:
+        return ("MEDIUM", f"TLS certificate expires in {int(days)} days",
+                "Renew the certificate")
+    return None
 
 
 def check_tls(ip, port, timeout, add):
@@ -726,13 +846,16 @@ def check_tls(ip, port, timeout, add):
         with socket.create_connection((ip, port), timeout=timeout) as s, ctx2.wrap_socket(s) as ss:
             cert = ss.getpeercert()
             days = (ssl.cert_time_to_seconds(cert["notAfter"]) - time.time()) / 86400
-            if days < 30:
-                add("MEDIUM", port, f"TLS certificate expires in {int(days)} days",
-                    "Renew the certificate")
+            finding = describe_cert_expiry(days)
+            if finding:
+                add(finding[0], port, finding[1], finding[2])
     except ssl.SSLCertVerificationError as e:
         add("MEDIUM", port, f"TLS certificate not trusted: {e.verify_message}",
             "Install a valid certificate (e.g. Let's Encrypt) or fix the chain")
-    except Exception:
+    except (ssl.SSLError, OSError, ValueError, KeyError):
+        # Best-effort certificate inspection. SSLCertVerificationError is handled
+        # above; a reset/timeout/missing-notAfter here just means "could not inspect
+        # the cert" and must never abort the scan.
         pass
     return True
 
@@ -745,7 +868,7 @@ def check_ftp_anon(ip, port, timeout, add, shares):
         add("HIGH", port, "FTP allows anonymous login", "Disable anonymous access")
         try:
             names = ftp.nlst()
-        except Exception:
+        except (OSError, ftplib.Error, EOFError, ValueError):
             names = []
         ftp.quit()
         shares.append({
@@ -755,7 +878,9 @@ def check_ftp_anon(ip, port, timeout, add, shares):
         if names:
             add("HIGH", port, f"Anonymous FTP exposes {len(names)} item(s) at ftp://{ip}:{port}/",
                 "Disable anonymous access or restrict the exposed directory")
-    except Exception:
+    except (OSError, ftplib.Error, EOFError, ValueError):
+        # Anonymous-FTP probe is best-effort: any protocol/network failure simply
+        # means "anonymous login could not be confirmed", never a scan abort.
         pass
 
 
@@ -1000,8 +1125,8 @@ def check_default_creds_ftp(ip, port, timeout, add):
         finally:
             try:
                 ftp.close()
-            except Exception:
-                pass
+            except (OSError, ftplib.Error, EOFError):
+                pass  # best-effort close; the finding is already recorded
 
 
 def service_metadata(service, confidence, evidence, method):
@@ -1009,13 +1134,19 @@ def service_metadata(service, confidence, evidence, method):
               "evidence": evidence, "method": method}
     patterns = (
         (r"OpenSSH[_ ]([0-9][^\s,;]*)", "OpenSSH"),
+        (r"[Dd]ropbear[ _,]v?([0-9][^\s,;]*)", "Dropbear"),
         (r"(vsFTPd)\s+([0-9][^\s]*)", "vsFTPd"),
         (r"(ProFTPD)\s+([0-9][^\s]*)", "ProFTPD"),
+        (r"(Apache-Coyote/)([0-9][^\s]*)", "Tomcat"),
         (r"(Apache(?:/|\s+httpd/))([0-9][^\s]*)", "Apache"),
         (r"(nginx/)([0-9][^\s]*)", "nginx"),
+        (r"(lighttpd/)([0-9][^\s]*)", "lighttpd"),
+        (r"(?:HAProxy/|haproxy/)([0-9][^\s]*)", "HAProxy"),
         (r"(Microsoft-IIS/)([0-9][^\s]*)", "Microsoft IIS"),
         (r"redis_version:([0-9][^\s]*)", "Redis"),
         (r"MySQL handshake protocol=\d+ version=([^\s]+)", "MySQL"),
+        (r"PostgreSQL\s+([0-9][^\s,]*)", "PostgreSQL"),
+        (r"(?:OpenLDAP\s+)?slapd\s+([0-9][^\s]*)", "OpenLDAP"),
     )
     for pattern, product in patterns:
         match = re.search(pattern, evidence, re.IGNORECASE)
@@ -1039,6 +1170,12 @@ def classify_service(port, banner, tls_detected=False, http_detected=False,
     if banner.startswith("SSH-"):
         return service_metadata("ssh", "HIGH", f"SSH banner: {banner}", "ssh-banner")
     signature = banner.lower()
+    # memcached greets with "VERSION <ver>" at the very start. Anchoring it (rather than
+    # matching 'version' anywhere) stops banners that merely contain the word - e.g.
+    # "VMware Authentication Daemon Version 1.10" - from being misread as memcached.
+    if signature.startswith("version "):
+        return service_metadata("memcached", "HIGH",
+                                f"Protocol signature: {banner}", "protocol-signature")
     signature_services = (
         (("vmware authentication daemon", "vmware"), "vmware-auth"),
         (("http/1.0", "http/1.1"), "http"),
@@ -1047,19 +1184,29 @@ def classify_service(port, banner, tls_detected=False, http_detected=False,
         (("+ok", "pop3"), "pop3"),
         (("* ok", "imap"), "imap"),
         (("+pong", "-noauth", "redis_version"), "redis"),
-        (("version ",), "memcached"),
         (("mysql handshake",), "mysql"),
         (("rdp x.224",), "rdp"),
         (("mqtt connack",), "mqtt"),
         (("postgresql ssl",), "postgres"),
         (("amqp protocol",), "amqp"),
         (("rtsp/",), "rtsp"),
+        (("rfb 00",), "vnc"),
+        (("sip/2.0",), "sip"),
+        (("apache-coyote", "tomcat"), "tomcat"),
+        (("haproxy",), "haproxy"),
     )
     for markers, service_name in signature_services:
         if any(marker in signature for marker in markers):
             return service_metadata(service_name, "HIGH",
                                     f"Protocol signature: {banner}", "protocol-signature")
     if tls_detected:
+        # A TLS handshake on a port that maps to a known TLS-wrapped service is
+        # reported as that service (ldaps/smtps/imaps/pop3s/sips/mqtts/...), not a
+        # generic 'tls' - otherwise the specific protocol is silently lost.
+        if name != "unknown":
+            return service_metadata(name, "HIGH",
+                                    "TLS handshake succeeded on a known secure service port",
+                                    "tls-handshake")
         return service_metadata("tls", "HIGH", "TLS handshake succeeded", "tls-handshake")
     if banner:
         return service_metadata(name, "MEDIUM", f"Service banner: {banner}", "service-banner")
@@ -1175,6 +1322,14 @@ def analyze_host(ip, open_ports, timeout, check_creds=False, check_shares=False,
 
         service = classify_service(port, banner or "", tls_detected, http_detected, http_over_tls)
         services[port] = {"banner": banner or "", **service}
+        # Service-based risk indicator: a protocol confirmed by evidence is trustworthy
+        # even on a non-standard port. Skipped when the port already carries a RISKY
+        # finding, so a standard service is never reported twice.
+        svc = service.get("service")
+        if svc in SERVICE_RISK and port not in RISKY and service.get("confidence") == "HIGH":
+            sev, rtitle, rfix = SERVICE_RISK[svc]
+            add(sev, port, rtitle, rfix, "HIGH",
+                f"{svc} confirmed by protocol evidence on port {port}")
 
     if len(open_ports) > 15:
         add("MEDIUM", None, f"{len(open_ports)} open ports - host may lack firewall filtering",
@@ -1188,6 +1343,7 @@ class IgnoreSpecError(ValueError):
     pass
 
 
+# - ignore-spec parsing (-p/--ignore) ------------------------------------
 def parse_ignore_spec(spec):
     """
     Parse --ignore into (global_ports, host_ports):
@@ -1240,6 +1396,7 @@ class PortSpecError(ValueError):
     pass
 
 
+# - port-spec parsing ----------------------------------------------------
 def parse_ports(spec):
     """
     Parse a port spec ('common', 'all', '22,80,443', '1-1024'), raising a clear
@@ -1283,6 +1440,7 @@ def parse_ports(spec):
     return sorted(ports)
 
 
+# - local network / interface detection ---------------------------------
 def detect_local_ip():
     """Find this machine's LAN IP, preferring IPv4 and falling back to IPv6."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1399,7 +1557,9 @@ def detect_local_network():
                     match = re.search(r"inet6\s+([^\s]+)/([0-9]+)", line)
                     if match and match.group(1).split("%")[0].lower() == ip.split("%")[0].lower():
                         return str(ipaddress.ip_network(f"{match.group(1)}/{match.group(2)}", strict=False)), ip
-            except Exception:
+            except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+                # Could not read the IPv6 interface table (no `ip` binary, parse
+                # error): fall back to the /128 host route below.
                 pass
         return f"{ip}/128", ip
 
@@ -1454,6 +1614,7 @@ class IPv6NotSupportedError(ValueError):
     pass
 
 
+# - target resolution & expansion --------------------------------------
 def resolve_target(target):
     """
     Resolve a single target spec (IP, hostname, or CIDR) WITHOUT enumerating
@@ -1537,6 +1698,7 @@ def parse_targets(target, max_hosts=4096):
     return expand_target(resolved)
 
 
+# - console color + PDF report -----------------------------------------
 def paint(sev, text):
     return f"{COLORS[sev]}{text}{RESET}" if USE_COLOR else text
 
@@ -1690,9 +1852,12 @@ def build_pdf_report(report, path):
             host_title += f"  —  {esc(h.get('vendor', mac_vendor(h['mac'])))} ({esc(h['mac'])})"
         story.append(Paragraph(host_title, h2))
         if h.get("os_guess"):
+            g = h["os_guess"]
+            ttl_txt = g["ttl"] if g.get("ttl") is not None else "n/a"
             story.append(Paragraph(
-                f"OS guess: {esc(h['os_guess']['guess'])} "
-                f"(TTL {h['os_guess']['ttl']}, confidence: {esc(h['os_guess']['confidence'])})", body))
+                f"OS guess: {esc(g['guess'])} "
+                f"(method: {esc(g.get('method', 'ttl'))}, TTL {ttl_txt}, "
+                f"confidence: {esc(g['confidence'])})", body))
         if h.get("udp_ports"):
             story.append(Paragraph(
                 f"UDP open: {', '.join(str(p) + ' (' + UDP_NAMES.get(p, '?') + ')' for p in h['udp_ports'])}",
@@ -2190,12 +2355,26 @@ def build_sarif_report(report, path):
         json.dump(sarif, output, indent=2, ensure_ascii=False)
 
 
+def severity_rank(severity):
+    """Rank of a severity label (0 = most severe, per SEV_ORDER).
+
+    Unknown or missing labels rank as 0 (most severe) rather than raising, because this
+    drives a *visibility* filter in a security tool: a finding must never be silently
+    hidden just because its severity string is unexpected. A bare ``.index()`` here used
+    to crash the whole report render on any label outside the five known ones.
+    """
+    try:
+        return SEV_ORDER.index(severity)
+    except ValueError:
+        return 0
+
+
 def filter_report_findings(report, minimum_severity):
-    threshold = SEV_ORDER.index(minimum_severity)
-    for host in report["hosts"]:
+    threshold = SEV_ORDER.index(minimum_severity) if minimum_severity in SEV_ORDER else len(SEV_ORDER)
+    for host in report.get("hosts", []):
         host["findings"] = [
-            finding for finding in host["findings"]
-            if SEV_ORDER.index(finding["severity"]) <= threshold
+            finding for finding in host.get("findings", [])
+            if severity_rank(finding.get("severity")) <= threshold
         ]
 
 
@@ -2209,8 +2388,10 @@ def print_report(report):
         if host.get("mac"):
             extra_bits.append(f"MAC {host['mac']} ({mac_vendor(host['mac'])})")
         if host.get("os_guess"):
-            extra_bits.append(f"OS guess: {host['os_guess']['guess']} "
-                               f"(TTL {host['os_guess']['ttl']}, {host['os_guess']['confidence']})")
+            g = host["os_guess"]
+            ttl_txt = g["ttl"] if g.get("ttl") is not None else "n/a"
+            extra_bits.append(f"OS guess: {g['guess']} "
+                              f"(method: {g.get('method', 'ttl')}, TTL {ttl_txt}, {g['confidence']})")
         extra = f"  [{' | '.join(extra_bits)}]" if extra_bits else ""
         log(f"\n{paint('SUCCESS', '[+]')} {paint('ACCENT', host['ip'])}{extra}  "
             f"open ports: {sorted(host['services']) or 'none'}")
@@ -2648,7 +2829,19 @@ SEE ALSO
             if args.advisories:
                 try:
                     with open(args.advisories, "r", encoding="utf-8") as handle:
-                        advisories = json.load(handle)
+                        loaded = json.load(handle)
+                    # Accept BOTH shapes: an operator list [{product, below, cve}] or a
+                    # cve_database OSV cache {"advisories": [...]}. The latter is now
+                    # converted, so OSV data actually reaches the matcher (schema-2 caches
+                    # carry version boundaries; older ones contribute nothing).
+                    if isinstance(loaded, dict) and "advisories" in loaded:
+                        import cve_database
+                        advisories = cve_database.as_matchable_advisories(loaded)
+                    elif isinstance(loaded, list):
+                        advisories = loaded
+                    else:
+                        log(f"[!] --advisories '{args.advisories}' is neither a list nor an OSV cache; skipping matching.")
+                        advisories = []
                 except (OSError, ValueError) as error:
                     log(f"[!] Could not read --advisories '{args.advisories}': {error}. Continuing without advisory matching.")
                     advisories = []
@@ -2895,7 +3088,7 @@ SEE ALSO
                 host_entry["mac"] = mac
                 host_entry["vendor"] = mac_vendor(mac)
         if args.fingerprint_os:
-            guess = os_fingerprint_ttl(ip, args.timeout)
+            guess = os_fingerprint_ttl(ip, args.timeout, services)
             if guess:
                 host_entry["os_guess"] = guess
         return host_entry

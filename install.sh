@@ -23,6 +23,7 @@ set -euo pipefail
 INSTALL_DIR="/opt/netaudit"
 BIN_LINK="/usr/local/bin/netaudit"
 WEB_LINK="/usr/local/bin/netaudit-web"
+AGENT_LINK="/usr/local/bin/netaudit-agent"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -108,6 +109,16 @@ echo "[*] Linking $BIN_LINK -> $INSTALL_DIR/bin/netaudit ..."
 ln -sf "$INSTALL_DIR/bin/netaudit" "$BIN_LINK"
 echo "[*] Linking $WEB_LINK -> $INSTALL_DIR/bin/netaudit-web ..."
 ln -sf "$INSTALL_DIR/bin/netaudit-web" "$WEB_LINK"
+echo "[*] Linking $AGENT_LINK -> $INSTALL_DIR/bin/netaudit-agent ..."
+ln -sf "$INSTALL_DIR/bin/netaudit-agent" "$AGENT_LINK"
+
+# Post-install smoke check: prove the entry point actually runs (catches a broken
+# console-script or a module left out of py--modules) instead of only printing "Done".
+if ! "$INSTALL_DIR/bin/netaudit" --version >/dev/null 2>&1; then
+    echo "[!] Installed but 'netaudit --version' failed - the install is not usable."
+    echo "    Run '$INSTALL_DIR/bin/netaudit --version' to see the error."
+    exit 1
+fi
 
 echo "[*] Checking optional system tools used by --check-shares ..."
 for tool in smbclient showmount; do

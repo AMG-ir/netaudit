@@ -5,6 +5,7 @@ closed. Run with the rest of the suite via unittest.
 """
 
 import json
+import shutil
 import sys
 import tempfile
 import time
@@ -21,12 +22,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import firewall_adapters
 import endpoint_audit
+import agent_service
 import ids_engine
 import ids_storage
 import ids_agent
 import ids_signatures
 import advanced_audit
 import security_audit
+import cve_database
+import local_network_audit
+import signature_audit
 import netaudit
 import web_monitor
 
@@ -40,18 +45,29 @@ class _FakeResult:
 
 # Bug 1 -------------------------------------------------------------------
 class FirewallHandleMatchTests(unittest.TestCase):
+    _MARKER = 'comment "NetAudit-IDS-Temporary"'
+
     def test_exact_address_not_substring(self):
         out = ("chain input {\n"
-               "  ip saddr 10.0.0.10 drop handle 7\n"
-               "  ip saddr 10.0.0.1 drop handle 9\n"
+               f"  ip saddr 10.0.0.10 drop {self._MARKER} handle 7\n"
+               f"  ip saddr 10.0.0.1 drop {self._MARKER} handle 9\n"
                "}\n")
         runner = lambda cmd, **kw: _FakeResult(out)
         # 10.0.0.1 must return its OWN handle (9), not 10.0.0.10's (7).
         self.assertEqual(firewall_adapters.find_rule_handle("10.0.0.1", runner=runner), "9")
         self.assertEqual(firewall_adapters.find_rule_handle("10.0.0.10", runner=runner), "7")
 
-    def test_cidr_prefix_is_not_matched(self):
-        out = "ip saddr 10.0.0.128/25 drop handle 3\n"
+    def test_cidr_is_not_treated_as_exact_host(self):
+        # Reviewer's reproduced case: looking up 10.0.0.128 must NOT match the
+        # network rule 10.0.0.128/25 (a different rule).
+        out = f"ip saddr 10.0.0.128/25 drop {self._MARKER} handle 3\n"
+        runner = lambda cmd, **kw: _FakeResult(out)
+        self.assertIsNone(firewall_adapters.find_rule_handle("10.0.0.128", runner=runner))
+        self.assertIsNone(firewall_adapters.find_rule_handle("10.0.0.1", runner=runner))
+
+    def test_admin_rule_without_comment_is_not_matched(self):
+        # A hand-added operator rule on the same address must never be deleted.
+        out = "ip saddr 10.0.0.1 drop handle 9\n"
         runner = lambda cmd, **kw: _FakeResult(out)
         self.assertIsNone(firewall_adapters.find_rule_handle("10.0.0.1", runner=runner))
 
@@ -297,6 +313,10 @@ class FirewallBlockCommandTests(unittest.TestCase):
         self.assertIn("ip", v4)
         self.assertIn("ip6", v6)
         self.assertNotIn("ip", v6)  # must use ip6, not ip, for IPv6
+        # the rule is tagged with a NetAudit comment so unblock only removes our own
+        self.assertIn("comment", v4)
+        self.assertIn("NetAudit-IDS-Temporary", v4)
+        self.assertIn("comment", v6)
 
 
 class HistoryCorruptBackupTests(unittest.TestCase):
@@ -464,10 +484,17 @@ class AsBoolHelperTests(unittest.TestCase):
     def test_coercion(self):
         for value in ("false", "FALSE", "0", "no", "off", "none", "", "  False  "):
             self.assertFalse(ids_engine._as_bool(value), value)
-        for value in (True, "true", "1", "yes", "on", 1, "anything"):
+        for value in (True, "true", "1", "yes", "on", 1):
             self.assertTrue(ids_engine._as_bool(value), value)
         self.assertFalse(ids_engine._as_bool(False))
         self.assertFalse(ids_engine._as_bool(None))
+
+    def test_unknown_string_raises(self):
+        # bool("garbage") is True in Python; a strict parser must reject unknown
+        # strings rather than silently counting them as a failure / enabling a rule.
+        for value in ("garbage", "maybe", "2", "nope"):
+            with self.assertRaises(ValueError, msg=value):
+                ids_engine._as_bool(value)
 
 
 # Round 4: third reviewer's confirmed findings ---------------------------
@@ -1295,6 +1322,12 @@ class IdsStorageEnabledBoolTests(unittest.TestCase):
         self.assertTrue(ids_storage.normalize_rule({"rule_id": "R"})["enabled"])
         self.assertFalse(ids_storage.normalize_rule({"rule_id": "R", "enabled": False})["enabled"])
 
+    def test_unknown_enabled_string_raises(self):
+        # bool("garbage") is True; an unrecognized enabled value must be rejected,
+        # not silently stored as an enabled rule.
+        with self.assertRaises(ValueError):
+            ids_storage.normalize_rule({"rule_id": "R", "enabled": "garbage"})
+
 
 class BruteForceProtocolTests(unittest.TestCase):
     def _ev(self, ts, proto):
@@ -1409,6 +1442,1226 @@ class DashboardKeepAliveTests(unittest.TestCase):
                 server.shutdown(); server.server_close()
                 for p in patches:
                     p.stop()
+
+
+class NoSilentBroadExceptTests(unittest.TestCase):
+    def test_scanner_has_no_broad_silent_except(self):
+        # A bare `except:` or `except Exception:` whose whole body is `pass` hides real
+        # bugs. Best-effort probes must narrow to the expected exception types.
+        import ast as _ast
+        src = Path(netaudit.__file__).read_text(encoding="utf-8")
+        tree = _ast.parse(src)
+        offenders = []
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.ExceptHandler):
+                silent = len(node.body) == 1 and isinstance(node.body[0], _ast.Pass)
+                broad = node.type is None or (isinstance(node.type, _ast.Name)
+                                              and node.type.id == "Exception")
+                if silent and broad:
+                    offenders.append(node.lineno)
+        self.assertEqual(offenders, [], f"silent broad excepts at lines {offenders}")
+
+
+# Round 9: scanner ACCURACY (OS fingerprint, TLS cert, service detection) -------
+
+class OsFingerprintAccuracyTests(unittest.TestCase):
+    def test_ttl_hop_normalization(self):
+        # 64 unix, 128 windows, 255 network; hop loss rounds UP to the nearest boundary.
+        self.assertEqual(netaudit.os_guess_from_ttl(64)[:3], (64, 0, "unix"))
+        self.assertEqual(netaudit.os_guess_from_ttl(60)[:3], (64, 4, "unix"))
+        self.assertEqual(netaudit.os_guess_from_ttl(65)[:3], (128, 63, "windows"))
+        self.assertEqual(netaudit.os_guess_from_ttl(128)[:3], (128, 0, "windows"))
+        self.assertEqual(netaudit.os_guess_from_ttl(129)[:3], (255, 126, "network"))
+        self.assertEqual(netaudit.os_guess_from_ttl(252)[:3], (255, 3, "network"))
+        self.assertIsNone(netaudit.os_guess_from_ttl(0))
+        self.assertIsNone(netaudit.os_guess_from_ttl(256))
+
+    def test_banner_hint_stronger_than_ttl(self):
+        self.assertEqual(netaudit.os_hint_from_banners({22: {"banner": "SSH-2.0-OpenSSH_8.9p1 Ubuntu"}})[0], "Linux")
+        self.assertEqual(netaudit.os_hint_from_banners({80: {"banner": "Microsoft-IIS/10.0"}})[0], "Windows")
+        self.assertIsNone(netaudit.os_hint_from_banners({80: {"banner": "nginx/1.20.1"}}))
+        self.assertIsNone(netaudit.os_hint_from_banners({}))
+
+    def test_fingerprint_prefers_banner_and_keeps_ttl(self):
+        ping = type("R", (), {"stdout": "64 bytes from 10.0.0.1: ttl=60 time=1 ms"})()
+        with patch.object(netaudit, "ping_command", return_value=["ping", "10.0.0.1"]), \
+             patch.object(netaudit.subprocess, "run", return_value=ping):
+            g = netaudit.os_fingerprint_ttl("10.0.0.1", 1, services={80: {"banner": "nginx (Ubuntu)"}})
+        self.assertEqual(g["guess"], "Linux")
+        self.assertEqual(g["method"], "banner")
+        self.assertIn("medium", g["confidence"])
+        self.assertEqual(g["ttl"], 60)
+
+    def test_fingerprint_ttl_only_is_low_confidence(self):
+        ping = type("R", (), {"stdout": "ttl=128"})()
+        with patch.object(netaudit, "ping_command", return_value=["ping", "10.0.0.1"]), \
+             patch.object(netaudit.subprocess, "run", return_value=ping):
+            g = netaudit.os_fingerprint_ttl("10.0.0.1", 1, services={})
+        self.assertEqual(g["method"], "ttl")
+        self.assertEqual(g["guess"], "Windows")
+        self.assertIn("low", g["confidence"])
+
+    def test_fingerprint_none_when_no_signal(self):
+        with patch.object(netaudit, "ping_command", return_value=["ping", "10.0.0.1"]), \
+             patch.object(netaudit.subprocess, "run", side_effect=OSError()):
+            self.assertIsNone(netaudit.os_fingerprint_ttl("10.0.0.1", 1, services={}))
+
+
+class TlsCertExpiryAccuracyTests(unittest.TestCase):
+    def test_expired_reported_as_expired(self):
+        sev, title, fix = netaudit.describe_cert_expiry(-12)
+        self.assertEqual(sev, "HIGH")
+        self.assertIn("EXPIRED 12", title)
+        self.assertNotIn("-12", title)  # the old bug: "expires in -12 days"
+
+    def test_expiring_soon_is_medium(self):
+        sev, title, _ = netaudit.describe_cert_expiry(10)
+        self.assertEqual(sev, "MEDIUM")
+        self.assertIn("expires in 10 days", title)
+
+    def test_healthy_cert_no_finding(self):
+        self.assertIsNone(netaudit.describe_cert_expiry(90))
+        self.assertIsNone(netaudit.describe_cert_expiry(30))
+
+
+class ServiceDetectionAccuracyTests(unittest.TestCase):
+    def test_memcached_requires_anchored_version(self):
+        self.assertEqual(netaudit.classify_service(11211, "VERSION 1.6.22\r\n")["service"], "memcached")
+        # a banner that merely contains 'version' must NOT be memcached
+        self.assertNotEqual(
+            netaudit.classify_service(902, "220 VMware Authentication Daemon Version 1.10")["service"],
+            "memcached")
+
+    def test_vnc_signature(self):
+        self.assertEqual(netaudit.classify_service(5900, "RFB 003.008\n")["service"], "vnc")
+
+
+# Round 10: scanner POWER / EXTENSIBILITY (probe registry, version + checks) -----
+
+class ServiceProbeRegistryTests(unittest.TestCase):
+    def test_registry_is_the_single_extension_point(self):
+        for port in (6379, 11211, 9200, 3389, 1883, 5432, 5672):
+            self.assertIn(port, netaudit.SERVICE_PROBES)
+
+    def test_matchers_are_pure(self):
+        self.assertTrue(netaudit.SERVICE_PROBES[6379][1](b"+PONG\r\n"))
+        self.assertFalse(netaudit.SERVICE_PROBES[6379][1](b"-ERR bad\r\n"))
+        self.assertTrue(netaudit.SERVICE_PROBES[3389][1](b"\x03\x00\x00\x0b\xd0"))
+        self.assertFalse(netaudit.SERVICE_PROBES[3389][1](b"HTTP/1.1 200"))
+
+    def test_probe_returns_raw_first_line_for_text_protocols(self):
+        with patch.object(netaudit, "grab_raw_banner", return_value=b"+PONG\r\n"):
+            self.assertEqual(netaudit.probe_service_signature("10.0.0.1", 6379, 1), "+PONG")
+
+    def test_probe_returns_fixed_evidence_for_binary_protocols(self):
+        with patch.object(netaudit, "grab_raw_banner", return_value=b"\x03\x00\x00\x0b\xd0"):
+            self.assertEqual(netaudit.probe_service_signature("10.0.0.1", 3389, 1),
+                             "RDP X.224 negotiation response")
+        with patch.object(netaudit, "grab_raw_banner", return_value=b"S"):
+            self.assertIn("PostgreSQL SSL negotiation", netaudit.probe_service_signature("10.0.0.1", 5432, 1))
+
+    def test_probe_non_matching_response_is_empty(self):
+        with patch.object(netaudit, "grab_raw_banner", return_value=b"HTTP/1.1 400"):
+            self.assertEqual(netaudit.probe_service_signature("10.0.0.1", 6379, 1), "")
+
+    def test_probe_unknown_port_is_empty(self):
+        with patch.object(netaudit, "grab_raw_banner", return_value=b"anything"):
+            self.assertEqual(netaudit.probe_service_signature("10.0.0.1", 9999, 1), "")
+
+    def test_probe_mysql_handshake(self):
+        raw = b"\x0a\x00\x00\x00\x0a8.0.32\x00rest"
+        with patch.object(netaudit, "grab_raw_banner", return_value=raw):
+            out = netaudit.probe_service_signature("10.0.0.1", 3306, 1)
+        self.assertIn("MySQL handshake", out)
+        self.assertIn("8.0.32", out)
+
+
+class VersionExtractionPowerTests(unittest.TestCase):
+    def test_expanded_products(self):
+        self.assertEqual(netaudit.service_metadata("x", "HIGH", "Server: Apache-Coyote/1.1", "m")["product"], "Tomcat")
+        self.assertEqual(netaudit.service_metadata("x", "HIGH", "SSH-2.0-dropbear_2022.83", "m")["product"], "Dropbear")
+        self.assertEqual(netaudit.service_metadata("x", "HIGH", "PostgreSQL 14.2 on x86_64", "m")["product"], "PostgreSQL")
+        self.assertEqual(netaudit.service_metadata("x", "HIGH", "nginx/1.25.3", "m")["version"], "1.25.3")
+        self.assertEqual(netaudit.service_metadata("x", "HIGH", "lighttpd/1.4.71", "m")["product"], "lighttpd")
+
+
+class ClassifyExtraServicesTests(unittest.TestCase):
+    def test_sip_tomcat_haproxy(self):
+        self.assertEqual(netaudit.classify_service(5060, "SIP/2.0 200 OK")["service"], "sip")
+        self.assertEqual(netaudit.classify_service(8080, "Apache-Coyote/1.1")["service"], "tomcat")
+        self.assertEqual(netaudit.classify_service(8404, "Server: haproxy")["service"], "haproxy")
+
+
+class HttpCookieFlagTests(unittest.TestCase):
+    def test_missing_httponly_flagged_over_plain_http(self):
+        import http.server
+        findings = []
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Set-Cookie", "session=abc123; Path=/")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+            def log_message(self, *a):
+                return
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            netaudit.check_http("127.0.0.1", port, False, 3, lambda *a, **k: findings.append(a))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        titles = " ".join(str(f[2]) for f in findings)
+        self.assertIn("HttpOnly", titles)
+        # Secure is only required over TLS; tls=False here so it must not appear.
+        self.assertNotIn("Secure flag", titles)
+
+
+# Round 11: Service & Vulnerability Detection (module B) ------------------------
+
+class TlsServiceNamingTests(unittest.TestCase):
+    def test_secure_port_named_not_generic_tls(self):
+        # A TLS handshake on a known secure port must name the protocol, not 'tls'.
+        self.assertEqual(netaudit.classify_service(636, "", tls_detected=True)["service"], "ldaps")
+        self.assertEqual(netaudit.classify_service(465, "", tls_detected=True)["service"], "smtps")
+        self.assertEqual(netaudit.classify_service(993, "", tls_detected=True)["service"], "imaps")
+        # An unknown TLS port still falls back to generic 'tls'.
+        self.assertEqual(netaudit.classify_service(49152, "", tls_detected=True)["service"], "tls")
+
+
+class ServiceBasedRiskTests(unittest.TestCase):
+    def test_redis_on_nonstandard_port_flagged(self):
+        with patch.object(netaudit, "grab_banner", return_value="+PONG\r\n"), \
+             patch.object(netaudit, "probe_service_signature", return_value=""), \
+             patch.object(netaudit, "port_speaks_tls", return_value=False):
+            services, findings, _ = netaudit.analyze_host("10.0.0.1", [6380], 1)
+        self.assertEqual(services[6380]["service"], "redis")
+        self.assertIn("Redis reachable from the network", [f["title"] for f in findings])
+
+    def test_standard_port_not_double_flagged(self):
+        # 6379 is already in RISKY; the service-based pass must not add a second finding.
+        with patch.object(netaudit, "grab_banner", return_value="+PONG\r\n"), \
+             patch.object(netaudit, "probe_service_signature", return_value=""), \
+             patch.object(netaudit, "port_speaks_tls", return_value=False), \
+             patch.object(netaudit, "check_redis", side_effect=lambda *a, **k: None):
+            _, findings, _ = netaudit.analyze_host("10.0.0.1", [6379], 1)
+        titles = [f["title"] for f in findings]
+        self.assertEqual(titles.count("Redis reachable from network"), 1)
+        self.assertNotIn("Redis reachable from the network", titles)  # service-based skipped
+
+
+class VersionFlagRobustnessTests(unittest.TestCase):
+    def test_vsftpd_multidigit_and_only_234_flagged(self):
+        hit = []
+        netaudit.check_version_flags("220 (vsFTPd 2.3.4)", lambda *a, **k: hit.append(a), 21)
+        self.assertTrue(any("vsFTPd 2.3.4" in str(f) for f in hit))
+        miss = []
+        netaudit.check_version_flags("220 (vsFTPd 3.0.5)", lambda *a, **k: miss.append(a), 21)
+        self.assertEqual(miss, [])  # 3.0.5 is not the backdoored release
+
+
+# Round 12: Security Audit risk scoring (module C) -----------------------------
+
+class RiskScoringTests(unittest.TestCase):
+    def _score(self, sev, conf="HIGH", category=None):
+        f = {"severity": sev, "confidence": conf}
+        if category:
+            f["category"] = category
+        return security_audit.compute_risk([f])["score"]
+
+    def test_severity_ordering(self):
+        self.assertGreater(self._score("CRITICAL"), self._score("HIGH"))
+        self.assertGreater(self._score("HIGH"), self._score("MEDIUM"))
+        self.assertGreater(self._score("MEDIUM"), self._score("LOW"))
+        self.assertGreater(self._score("LOW"), self._score("INFO"))
+
+    def test_confidence_modulates(self):
+        self.assertGreater(security_audit.compute_risk(
+            [{"severity": "HIGH", "confidence": "HIGH"}])["score"],
+            security_audit.compute_risk([{"severity": "HIGH", "confidence": "LOW"}])["score"])
+
+    def test_category_emphasis(self):
+        self.assertGreater(self._score("HIGH", "HIGH", "backdoor-indicator"),
+                           self._score("HIGH", "HIGH", "anomaly"))
+
+    def test_saturates_not_a_count(self):
+        # 40 low-confidence port hits must NOT approach 100 (that was the count model).
+        many = security_audit.compute_risk(
+            [{"severity": "LOW", "confidence": "LOW"} for _ in range(40)])
+        self.assertLess(many["score"], 80)
+        # a single high-confidence critical lands in the HIGH band on its own
+        crit = security_audit.compute_risk([{"severity": "CRITICAL", "confidence": "HIGH"}])
+        self.assertGreaterEqual(crit["score"], 55)
+        self.assertIn(crit["level"], ("HIGH", "CRITICAL"))
+
+    def test_empty_is_none(self):
+        r = security_audit.compute_risk([])
+        self.assertEqual(r["score"], 0)
+        self.assertEqual(r["level"], "NONE")
+
+    def test_breakdown_sorted_and_counted(self):
+        r = security_audit.compute_risk([
+            {"severity": "LOW", "confidence": "LOW", "title": "small"},
+            {"severity": "CRITICAL", "confidence": "HIGH", "title": "big"},
+        ])
+        self.assertEqual(r["top_contributors"][0]["title"], "big")
+        self.assertEqual(r["finding_count"], 2)
+
+    def test_audit_report_attaches_risk(self):
+        report = {"hosts": [{"ip": "1.1.1.1",
+                             "services": {4444: {"service": "unknown"}}, "findings": []}]}
+        security_audit.audit_report(report)
+        self.assertIn("risk", report["security_audit"])
+        self.assertGreaterEqual(report["security_audit"]["risk"]["score"], 0)
+
+
+# Round 13: Endpoint Audit service-drift + persistence (module D) ---------------
+
+class ServiceDriftTests(unittest.TestCase):
+    def test_normalize_windows_pairs_name_and_state(self):
+        snap = {"platform": "windows", "services": [
+            "SERVICE_NAME: Foo",
+            "        STATE              : 4  RUNNING",
+            "SERVICE_NAME: Bar",
+            "        STATE              : 1  STOPPED",
+        ]}
+        self.assertEqual(endpoint_audit.normalize_services(snap),
+                         [{"name": "Foo", "state": "RUNNING"},
+                          {"name": "Bar", "state": "STOPPED"}])
+
+    def test_normalize_linux_handles_bullet_prefix(self):
+        snap = {"platform": "linux", "services": [
+            "UNIT LOAD ACTIVE SUB DESCRIPTION",
+            "● evil.service loaded failed failed /tmp/evil",
+            "ssh.service loaded active running OpenBSD Secure Shell server",
+        ]}
+        got = {s["name"]: s["state"] for s in endpoint_audit.normalize_services(snap)}
+        self.assertEqual(got.get("evil.service"), "FAILED")
+        self.assertEqual(got.get("ssh.service"), "ACTIVE")
+
+    def test_diff_detects_new_removed_changed(self):
+        base = [{"name": "ssh.service", "state": "ACTIVE"},
+                {"name": "old.service", "state": "ACTIVE"}]
+        cur = [{"name": "ssh.service", "state": "INACTIVE"},
+               {"name": "new.service", "state": "ACTIVE"}]
+        titles = {f["title"] for f in endpoint_audit.diff_services(cur, base)}
+        self.assertIn("New system service appeared", titles)
+        self.assertIn("Baseline system service disappeared", titles)
+        self.assertIn("System service state changed", titles)
+
+    def test_diff_is_factual_high_confidence_service_change(self):
+        cur = [{"name": "new.service", "state": "ACTIVE"}]
+        findings = endpoint_audit.diff_services(cur, [])
+        self.assertTrue(all(f["confidence"] == "HIGH" and f["category"] == "service-change"
+                            for f in findings))
+
+    def test_diff_no_change_is_empty(self):
+        same = [{"name": "a", "state": "ACTIVE"}]
+        self.assertEqual(endpoint_audit.diff_services(same, same), [])
+
+    def test_startup_in_temp_flagged_but_normal_path_not(self):
+        flagged = endpoint_audit.analyze_snapshot({
+            "listeners": [], "collection_warnings": [],
+            "startup": [{"type": "init.d", "target": "/tmp/mal"}]})
+        self.assertTrue(any("user-writable/temp location" in f["title"] for f in flagged))
+        clean = endpoint_audit.analyze_snapshot({
+            "listeners": [], "collection_warnings": [],
+            "startup": [{"type": "systemd-enabled", "target": "ssh.service"}]})
+        self.assertEqual(clean, [])
+
+    def test_audit_local_endpoint_uses_service_baseline(self):
+        snap = {"platform": "linux", "listeners": [], "collection_warnings": [],
+                "startup": [], "processes": [],
+                "services": ["ssh.service loaded active running x",
+                             "db.service loaded active running y"]}
+        with patch.object(endpoint_audit, "collect_snapshot", return_value=snap):
+            res = endpoint_audit.audit_local_endpoint(
+                baseline_services=[{"name": "ssh.service", "state": "ACTIVE"}])
+        self.assertIn("New system service appeared",
+                      {f["title"] for f in res["findings"]})
+
+
+# Round 14: Advanced Audit -> Host Integrity Monitoring (module E) --------------
+
+class HostIntegrityTests(unittest.TestCase):
+    def test_baseline_normalizes_identities(self):
+        b = advanced_audit.build_integrity_baseline(
+            files=[{"path": "/etc/passwd", "sha256": "aa"}, {"path": "/etc/hosts", "sha256": "bb"}],
+            services=[{"service": "ssh"}, {"service": "redis"}],
+            listeners=[{"address": "*", "port": 6379, "pid": 10}],
+            tasks=["BackupTask"], processes=["1 root sshd"])
+        self.assertEqual(b["files"], {"/etc/passwd": "aa", "/etc/hosts": "bb"})
+        self.assertIn("ssh", b["services"])
+        self.assertEqual(b["listeners"], ["*:6379"])       # PID dropped
+        self.assertEqual(b["processes"], ["root sshd"])    # PID collapsed
+
+    def test_verify_clean_when_only_pid_changes(self):
+        base = advanced_audit.build_integrity_baseline(
+            files=[{"path": "/a", "sha256": "x"}], services=[{"service": "ssh"}],
+            listeners=[{"address": "*", "port": 22, "pid": 1}], tasks=["T"], processes=["1 root sshd"])
+        v = advanced_audit.verify_integrity(
+            base, files=[{"path": "/a", "sha256": "x"}], services=[{"service": "ssh"}],
+            listeners=[{"address": "*", "port": 22, "pid": 999}], tasks=["T"], processes=["2 root sshd"])
+        self.assertEqual(v["status"], "clean")
+        self.assertEqual(v["findings"], [])
+        self.assertEqual(v["risk_score"], 0)
+
+    def test_verify_detects_all_change_kinds(self):
+        base = advanced_audit.build_integrity_baseline(
+            files=[{"path": "/a", "sha256": "x"}], services=[{"service": "ssh"}],
+            listeners=[{"address": "*", "port": 22}], tasks=[], processes=[])
+        v = advanced_audit.verify_integrity(
+            base, files=[{"path": "/a", "sha256": "CHANGED"}, {"path": "/new", "sha256": "n"}],
+            services=[{"service": "ssh"}, {"service": "evil"}],
+            listeners=[{"address": "*", "port": 22}, {"address": "*", "port": 4444}],
+            tasks=["NewTask"], processes=[])
+        self.assertEqual(v["status"], "changed")
+        self.assertEqual(v["files"]["changed"], ["/a"])
+        self.assertEqual(v["files"]["added"], ["/new"])
+        self.assertIn("evil", v["services"]["added"])
+        self.assertIn("*:4444", v["listeners"]["added"])
+        self.assertIn("NewTask", v["tasks"]["added"])
+        self.assertGreater(v["risk_score"], 0)
+        self.assertTrue(all(f["category"] == "integrity" for f in v["findings"]))
+
+    def test_new_service_riskier_than_process_churn(self):
+        base = advanced_audit.build_integrity_baseline(services=[], processes=[])
+        svc = advanced_audit.verify_integrity(base, services=[{"service": "evil"}])["risk_score"]
+        proc = advanced_audit.verify_integrity(base, processes=["1 u x"])["risk_score"]
+        self.assertGreater(svc, proc)
+
+    def test_two_high_findings_saturate_to_high(self):
+        # one file_changed alone is MEDIUM; adding a service_added (both HIGH/HIGH,
+        # integrity category factor 1.15) must push the noisy-OR score past 55.
+        base = advanced_audit.build_integrity_baseline(files=[{"path": "/a", "sha256": "x"}],
+                                                       services=[{"service": "ssh"}])
+        verdict = advanced_audit.verify_integrity(
+            base, files=[{"path": "/a", "sha256": "changed"}],
+            services=[{"service": "ssh"}, {"service": "evil"}])
+        self.assertEqual(verdict["status"], "changed")
+        self.assertEqual(verdict["risk_level"], "HIGH")
+        self.assertGreaterEqual(verdict["risk_score"], 55)
+
+    def test_build_agent_report_attaches_integrity(self):
+        base = advanced_audit.build_integrity_baseline(files=[{"path": "/a", "sha256": "x"}])
+        r = advanced_audit.build_agent_report(
+            endpoint={"listeners": []}, files=[{"path": "/a", "sha256": "y"}],
+            integrity_baseline=base)
+        self.assertIn("host_integrity", r)
+        self.assertEqual(r["host_integrity"]["files"]["changed"], ["/a"])
+
+
+# Round 15: Endpoint Agent (module F) ----------------------------------------
+class IdentityCountTests(unittest.TestCase):
+    def test_equal_counts_are_stable(self):
+        same = ["  1 root sshd", "  2 root cron"]
+        self.assertEqual(advanced_audit.compare_identity_counts(
+            same, ["  99 root sshd", "  88 root cron"], advanced_audit.process_identity), {})
+
+    def test_second_instance_of_same_program_is_detected(self):
+        before = ["  1 alice nc"]
+        after = ["  1 alice nc", "  2 alice nc"]
+        diff = advanced_audit.compare_identity_counts(before, after, advanced_audit.process_identity)
+        self.assertEqual(diff["changed_count"], [{"identity": "alice nc", "from": 1, "to": 2}])
+        # an identity that only exists on one side stays a plain add/remove
+        diff2 = advanced_audit.compare_identity_counts([], after, advanced_audit.process_identity)
+        self.assertEqual(diff2["added"], ["alice nc"])
+        self.assertNotIn("changed_count", diff2)
+
+
+class AgentProcessDuplicateTests(unittest.TestCase):
+    HEADER = "    PID USER     COMMAND"
+
+    def snapshot(self, processes):
+        return {"endpoint": {"snapshot": {"listeners": [], "processes": list(processes),
+                                          "services": [], "startup": [], "scheduled_tasks": [],
+                                          "process_arguments": "not-collected"},
+                             "findings": []}, "files": []}
+
+    def test_duplicate_process_makes_the_cycle_suspicious(self):
+        before = agent_service.analyze_change(self.snapshot([self.HEADER, "  1 alice nc"]),
+                                              self.snapshot([self.HEADER, "  1 alice nc"]))
+        self.assertEqual(before["status"], "Stable")
+        after = agent_service.analyze_change(
+            self.snapshot([self.HEADER, "  1 alice nc"]),
+            self.snapshot([self.HEADER, "  1 alice nc", "  2 alice nc"]))
+        self.assertEqual(after["status"], "Suspicious")
+        self.assertEqual(after["endpoint_changes"]["processes"]["changed_count"],
+                         [{"identity": "alice nc", "from": 1, "to": 2}])
+
+
+class AgentServiceDriftTests(unittest.TestCase):
+    def snap(self, services):
+        return {"endpoint": {"snapshot": {"platform": "linux", "listeners": [], "processes": [],
+                                          "services": list(services), "startup": [],
+                                          "scheduled_tasks": [], "process_arguments": "not-collected"},
+                             "findings": []}, "files": []}
+
+    def test_state_change_is_one_precise_finding_not_a_blob(self):
+        before = self.snap(["● ssh.service loaded active OpenBSD Secure Shell server"])
+        after = self.snap(["● ssh.service loaded inactive OpenBSD Secure Shell server"])
+        changes = agent_service.analyze_change(before, after)["endpoint_changes"]
+        self.assertEqual(len(changes["services"]), 1)
+        finding = changes["services"][0]["title"]
+        self.assertIn("state changed", finding)
+        self.assertIn("ssh.service", changes["services"][0]["evidence"])
+
+    def test_reordered_service_listing_is_not_a_change(self):
+        a = self.snap(["● ssh.service loaded active x", "● cron.service loaded active y"])
+        b = self.snap(["● cron.service loaded active y", "● ssh.service loaded active x"])
+        self.assertEqual(agent_service.analyze_change(a, b)["status"], "Stable")
+
+    def test_new_service_is_flagged_medium(self):
+        a = self.snap(["● ssh.service loaded active x"])
+        b = self.snap(["● ssh.service loaded active x", "● evil.service loaded active y"])
+        changes = agent_service.analyze_change(a, b)["endpoint_changes"]
+        titles = [(f["severity"], f["title"]) for f in changes["services"]]
+        self.assertIn(("MEDIUM", "New system service appeared"), titles)
+
+
+class AgentIntegrityWiringTests(unittest.TestCase):
+    def make_snapshot(self, file_hash):
+        def _snapshot(paths=None, include_process_args=False):
+            return {"created": "now", "files": [{"path": "/etc/passwd", "sha256": file_hash}],
+                    "endpoint": {"snapshot": {"platform": "linux", "listeners": [],
+                                              "processes": ["  1 root init"],
+                                              "services": ["● ssh.service loaded active x"],
+                                              "startup": [], "scheduled_tasks": [],
+                                              "process_arguments": "not-collected"},
+                                 "findings": []}}
+        return _snapshot
+
+    def test_first_cycle_initial_then_verified_risk(self):
+        agent_service = __import__("agent_service")
+        directory = tempfile.mkdtemp()
+        path = Path(directory) / "baseline.json"
+        try:
+            with patch.object(agent_service, "snapshot", self.make_snapshot("aaa")):
+                first = agent_service.run_once(str(path))
+                self.assertEqual(first["integrity"]["status"], "initial")
+                with patch.object(agent_service, "snapshot", self.make_snapshot("bbb")):
+                    second = agent_service.run_once(str(path))
+            self.assertEqual(second["integrity"]["status"], "changed")
+            # One confirmed file change is a MEDIUM fact (46/100), not proof of
+            # compromise; two or more HIGH/HIGH integrity deltas saturate to HIGH.
+            self.assertEqual(second["integrity"]["risk"]["level"], "MEDIUM")
+            self.assertGreaterEqual(second["integrity"]["risk"]["score"], 40)
+            self.assertIn("integrity_risk", second["comparison"])
+            self.assertEqual(second["comparison"]["status"], "Suspicious")  # via file_changes
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(stored["schema"], 2)
+            self.assertIn("integrity", stored)
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def test_identical_cycles_keep_integrity_clean(self):
+        agent_service = __import__("agent_service")
+        directory = tempfile.mkdtemp()
+        path = Path(directory) / "baseline.json"
+        try:
+            with patch.object(agent_service, "snapshot", self.make_snapshot("aaa")):
+                agent_service.run_once(str(path))
+                second = agent_service.run_once(str(path))
+            self.assertEqual(second["integrity"]["status"], "clean")
+            self.assertNotIn("integrity_risk", second["comparison"])
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+class IdsAccuracyTests(unittest.TestCase):
+    """Module G: IDS detection accuracy improvements (entropy DNS, robust beacon,
+    per-destination burst, accumulated brute-force, horizontal-scan, rule registry)."""
+
+    def test_high_entropy_short_label_fires_dns(self):
+        # A base32-style encoded subdomain is the real tunneling signature; the old
+        # length-only rule missed anything under 180 chars.
+        engine = ids_engine.IDSEngine(mode="detect")
+        encoded = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0.exfil.example"  # 41-char first label
+        out = engine.ingest({"timestamp": 1, "src_ip": "10.0.0.8", "dst_ip": "1.1.1.1",
+                             "dst_port": 53, "protocol": "udp", "metadata": encoded})
+        dns = [a for a in out if a["rule_id"] == "DNS-TUNNEL-INDICATOR"]
+        self.assertTrue(dns)
+        self.assertEqual(dns[0]["confidence"], "LOW")
+        self.assertEqual(dns[0]["evidence"]["trigger"], "encoded-label")
+
+    def test_normal_dns_answer_does_not_fire(self):
+        # A short, low-entropy, multi-label answer is ordinary DNS, not tunneling.
+        engine = ids_engine.IDSEngine(mode="detect")
+        out = engine.ingest({"timestamp": 1, "src_ip": "10.0.0.8", "dst_ip": "1.1.1.1",
+                             "dst_port": 53, "protocol": "udp",
+                             "metadata": "www.example.com is an alias for cdn.example.net"})
+        self.assertNotIn("DNS-TUNNEL-INDICATOR", [a["rule_id"] for a in out])
+
+    def test_legacy_long_payload_still_fires(self):
+        # Back-compat: a >=180 byte payload still triggers (length fallback).
+        engine = ids_engine.IDSEngine(mode="detect")
+        out = engine.ingest({"timestamp": 1, "src_ip": "10.0.0.8", "dst_ip": "1.1.1.1",
+                             "dst_port": 53, "protocol": "udp", "metadata": "x" * 200})
+        self.assertIn("DNS-TUNNEL-INDICATOR", [a["rule_id"] for a in out])
+
+    def test_beacon_survives_one_outlier_gap(self):
+        # Regular cadence with a single large gap: median/MAD is robust, still a beacon.
+        engine = ids_engine.IDSEngine(mode="detect", cooldown_seconds=1)
+        fired = []
+        for t in (1, 8, 15, 22, 29, 60, 43, 50):  # one 60s interloper
+            fired += [a["rule_id"] for a in engine.ingest(
+                {"timestamp": t, "src_ip": "10.0.0.7", "dst_ip": "10.0.0.9",
+                 "dst_port": 443, "protocol": "tcp"})]
+        self.assertIn("NET-BEACONING", fired)
+
+    def test_irregular_traffic_is_not_a_beacon(self):
+        # Wildly varying intervals must NOT be flagged as periodic.
+        engine = ids_engine.IDSEngine(mode="detect", cooldown_seconds=1)
+        fired = []
+        for t in (1, 2, 9, 10, 40, 41, 42, 90):
+            fired += [a["rule_id"] for a in engine.ingest(
+                {"timestamp": t, "src_ip": "10.0.0.7", "dst_ip": "10.0.0.9",
+                 "dst_port": 443, "protocol": "tcp"})]
+        self.assertNotIn("NET-BEACONING", fired)
+
+    def test_brute_force_fires_after_success_following_failures(self):
+        # Five failures then a non-failure: the accumulated burst is still reported.
+        engine = ids_engine.IDSEngine(mode="detect")
+        fired = []
+        for i in range(5):
+            fired += [a["rule_id"] for a in engine.ingest(
+                {"timestamp": i + 1, "src_ip": "10.0.0.5", "dst_ip": "10.0.0.1",
+                 "dst_port": 22, "protocol": "tcp", "auth_failed": True})]
+        # sixth event is a normal (success) connection to the same service
+        fired += [a["rule_id"] for a in engine.ingest(
+            {"timestamp": 6, "src_ip": "10.0.0.5", "dst_ip": "10.0.0.1",
+             "dst_port": 22, "protocol": "tcp", "auth_failed": False})]
+        self.assertIn("AUTH-BRUTE-FORCE", fired)
+
+    def test_horizontal_scan_detected(self):
+        # One source hitting many distinct hosts on the same port.
+        engine = ids_engine.IDSEngine(mode="detect")
+        fired = []
+        for i in range(ids_engine.HORIZONTAL_SCAN_MIN_DESTINATIONS):
+            fired += [a["rule_id"] for a in engine.ingest(
+                {"timestamp": i + 1, "src_ip": "10.0.0.50", "dst_ip": f"10.9.9.{i+1}",
+                 "dst_port": 445, "protocol": "tcp"})]
+        self.assertIn("NET-HORIZONTAL-SCAN", fired)
+
+    def test_few_destinations_is_not_horizontal_scan(self):
+        engine = ids_engine.IDSEngine(mode="detect")
+        fired = []
+        for i in range(3):
+            fired += [a["rule_id"] for a in engine.ingest(
+                {"timestamp": i + 1, "src_ip": "10.0.0.50", "dst_ip": f"10.9.9.{i+1}",
+                 "dst_port": 445, "protocol": "tcp"})]
+        self.assertNotIn("NET-HORIZONTAL-SCAN", fired)
+
+    def test_detector_registry_can_disable_new_rule(self):
+        # Registry integration: disabling a rule by id suppresses it, including the new one.
+        engine = ids_engine.IDSEngine(mode="detect")
+        engine.apply_rules([{"rule_id": "NET-HORIZONTAL-SCAN", "enabled": False}])
+        fired = []
+        for i in range(ids_engine.HORIZONTAL_SCAN_MIN_DESTINATIONS):
+            fired += [a["rule_id"] for a in engine.ingest(
+                {"timestamp": i + 1, "src_ip": "10.0.0.60", "dst_ip": f"10.8.8.{i+1}",
+                 "dst_port": 445, "protocol": "tcp"})]
+        self.assertNotIn("NET-HORIZONTAL-SCAN", fired)
+
+
+class CaptureAccuracyTests(unittest.TestCase):
+    """packet_capture.build_event is pure/scapy-free so extraction logic is testable."""
+
+    def _base(self, **kw):
+        args = dict(src_ip="10.0.0.5", dst_ip="10.0.0.9", src_port=51000,
+                    dst_port=22, protocol="tcp", timestamp=1000.0)
+        args.update(kw)
+        return args
+
+    def test_server_side_banner_gets_metadata(self):
+        # SSH server -> client: sport=22, dport ephemeral. Old code keyed on dport
+        # only and dropped this, so the SSH rule could never fire on live capture.
+        ev = packet_capture.build_event(**self._base(src_port=22, dst_port=51000,
+                                                     raw=b"SSH-2.0-OpenSSH_8.9"))
+        self.assertEqual(ev["metadata"], "SSH-2.0-OpenSSH_8.9")
+
+    def test_client_side_request_gets_metadata(self):
+        ev = packet_capture.build_event(**self._base(src_port=51000, dst_port=80,
+                                                     raw=b"GET /admin HTTP/1.1"))
+        self.assertIn("GET /admin", ev["metadata"])
+
+    def test_non_rule_port_has_no_metadata(self):
+        ev = packet_capture.build_event(**self._base(src_port=51000, dst_port=9999,
+                                                     raw=b"secret"))
+        self.assertNotIn("metadata", ev)
+
+    def test_metadata_is_capped(self):
+        big = b"A" * (packet_capture.METADATA_MAX_BYTES + 100)
+        ev = packet_capture.build_event(**self._base(dst_port=80, raw=big))
+        self.assertEqual(len(ev["metadata"]), packet_capture.METADATA_MAX_BYTES)
+
+    def test_invalid_utf8_does_not_crash(self):
+        ev = packet_capture.build_event(**self._base(dst_port=80, raw=b"\xff\xfe bad"))
+        self.assertIsInstance(ev["metadata"], str)
+
+    def test_ipv6_zone_stripped(self):
+        ev = packet_capture.build_event(src_ip="fe80::1%eth0", dst_ip="fe80::2%eth0",
+                                        src_port=51000, dst_port=80, protocol="tcp",
+                                        timestamp=1.0)
+        self.assertEqual(ev["src_ip"], "fe80::1")
+        self.assertEqual(ev["dst_ip"], "fe80::2")
+
+    def test_flags_and_length_carried(self):
+        ev = packet_capture.build_event(**self._base(flags="S", length=54))
+        self.assertEqual(ev["flags"], "S")
+        self.assertEqual(ev["length"], 54)
+
+    def test_no_flags_for_udp(self):
+        ev = packet_capture.build_event(**self._base(protocol="udp", flags=None))
+        self.assertNotIn("flags", ev)
+
+    def test_capture_events_default_bpf_unchanged(self):
+        params = inspect.signature(packet_capture.capture_events).parameters
+        self.assertEqual(params["bpf"].default, "ip")
+
+
+class SignatureCatalogTests(unittest.TestCase):
+    """Signatures are data (catalog) + a generic matcher, decoupled from the engine."""
+
+    def test_existing_behaviors_preserved(self):
+        self.assertEqual(ids_signatures.inspect_metadata({"dst_port": 443, "metadata": "cmd=whoami"}), [])
+        self.assertIn("HTTP-SUSPICIOUS-PATTERN",
+                      [h["rule_id"] for h in ids_signatures.inspect_metadata({"dst_port": 80, "metadata": "cmd=whoami"})])
+        self.assertIn("SSH-LEGACY-PROTOCOL",
+                      [h["rule_id"] for h in ids_signatures.inspect_metadata({"dst_port": 51000, "src_port": 22, "metadata": "SSH-1.99-OpenSSH"})])
+        self.assertEqual([h["rule_id"] for h in ids_signatures.inspect_metadata({"dst_port": 53, "metadata": "x" * 200})], ["DNS-LONG-QUERY"])
+
+    def test_direction_dst_does_not_match_source_port(self):
+        # HTTP rule is dst-only: an ephemeral source port 80 must NOT trigger it.
+        self.assertEqual(ids_signatures.inspect_metadata(
+            {"dst_port": 51234, "src_port": 80, "metadata": "cmd=whoami"}), [])
+
+    def test_telnet_cleartext_signature(self):
+        hits = ids_signatures.inspect_metadata({"dst_port": 23, "metadata": "login: admin"})
+        self.assertIn("TELNET-CLEARTEXT-AUTH", [h["rule_id"] for h in hits])
+
+    def test_ftp_anon_signature(self):
+        hits = ids_signatures.inspect_metadata({"dst_port": 51999, "src_port": 21, "metadata": "230 Login successful."})
+        self.assertIn("FTP-ANON-ACCESS", [h["rule_id"] for h in hits])
+
+    def test_register_signature_adds_without_touching_logic(self):
+        original = list(ids_signatures.SIGNATURES)
+        try:
+            ids_signatures.register_signature({
+                "rule_id": "TEST-MAGIC", "ports": (9999,), "direction": "dst",
+                "pattern": r"magic-token", "severity": "LOW",
+                "title": "Test", "confidence": "LOW",
+            })
+            self.assertIn("TEST-MAGIC",
+                          [h["rule_id"] for h in ids_signatures.inspect_metadata({"dst_port": 9999, "metadata": "magic-token"})])
+        finally:
+            ids_signatures.SIGNATURES[:] = original  # restore catalog
+
+    def test_register_signature_rejects_malformed(self):
+        with self.assertRaises(ValueError):
+            ids_signatures.register_signature({"rule_id": "BAD", "ports": (1,), "direction": "sideways", "pattern": "x", "severity": "LOW", "title": "t", "confidence": "LOW"})
+        with self.assertRaises(ValueError):
+            ids_signatures.register_signature({"rule_id": "BAD2"})  # missing fields
+
+    def test_rules_are_data_not_hardcoded_branches(self):
+        # Every catalog entry carries its own id/ports/severity/confidence.
+        for rule in ids_signatures.SIGNATURES:
+            for field in ("rule_id", "ports", "direction", "severity", "title", "confidence"):
+                self.assertIn(field, rule)
+
+
+class FirewallEnforcerSafetyTests(unittest.TestCase):
+    """Controlled shutdown must not leave firewall blocks behind (most sensitive module)."""
+
+    class _FakeNft:
+        def __init__(self):
+            self.blocked = {}   # address -> handle
+
+        def __call__(self, command, **kwargs):
+            class R:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+            r = R()
+            addr = command[command.index("saddr") + 1] if "saddr" in command else None
+            if command[:2] == ["nft", "insert"]:
+                self.blocked[addr] = str(len(self.blocked) + 1)
+                r.stdout = ""
+            elif command[:3] == ["nft", "-a", "list"]:
+                h = self.blocked.get(command[command.index("saddr") + 1] if "saddr" in command else addr)
+                # list output must reference the queried host; find_rule_handle passes
+                # an address, but the list command itself has no saddr -> we echo all.
+                r.stdout = "".join(
+                    f'ip saddr {a} drop comment "NetAudit-IDS-Temporary" # handle {hh}\n'
+                    for a, hh in self.blocked.items())
+            elif command[:2] == ["nft", "delete"]:
+                h = command[-1]
+                self.blocked = {a: hh for a, hh in self.blocked.items() if hh != h}
+            return r
+
+    def test_release_all_removes_every_block(self):
+        fake = self._FakeNft()
+        enf = firewall_adapters.FirewallEnforcer(enforce=True, runner=fake)
+        with patch("firewall_adapters.platform.system", return_value="Linux"):
+            enf.block("203.0.113.10", ttl=9999)
+            enf.block("203.0.113.11", ttl=9999)
+            self.assertEqual(len(enf.active_blocks()), 2)
+            released = enf.release_all()
+        self.assertEqual(sorted(released), ["203.0.113.10", "203.0.113.11"])
+        self.assertEqual(enf.active_blocks(), [])
+        self.assertEqual(fake.blocked, {}, "release_all must delete the nft rules")
+
+    def test_ledger_records_and_release_stale_cleans(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = os.path.join(d, "blocks.json")
+            fake = self._FakeNft()
+            enf = firewall_adapters.FirewallEnforcer(enforce=True, runner=fake, ledger_path=ledger)
+            with patch("firewall_adapters.platform.system", return_value="Linux"):
+                enf.block("203.0.113.20", ttl=9999)
+            # ledger persisted the address (not the handle)
+            with open(ledger, encoding="utf-8") as fh:
+                self.assertIn("203.0.113.20", json.load(fh)["blocked"])
+            # simulate a crash: forget in-memory state but leave the rule + ledger
+            enf._active.clear()
+            with patch("firewall_adapters.platform.system", return_value="Linux"):
+                released = firewall_adapters.FirewallEnforcer.release_stale_blocks(ledger, runner=fake)
+            self.assertEqual(released, ["203.0.113.20"])
+            self.assertEqual(fake.blocked, {}, "stale recovery must remove the leftover rule")
+            with open(ledger, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["blocked"], [])
+
+    def test_stale_recovery_re_resolves_by_comment_not_stored_handle(self):
+        # A handle stored before a firewall reload is meaningless; recovery must
+        # re-resolve via find_rule_handle (comment+exact host), never delete blindly.
+        with tempfile.TemporaryDirectory() as d:
+            ledger = os.path.join(d, "blocks.json")
+            with open(ledger, "w", encoding="utf-8") as fh:
+                json.dump({"blocked": ["203.0.113.30"]}, fh)
+            fake = self._FakeNft()
+            fake.blocked["203.0.113.30"] = "77"  # present with a NEW handle after reload
+            with patch("firewall_adapters.platform.system", return_value="Linux"):
+                released = firewall_adapters.FirewallEnforcer.release_stale_blocks(ledger, runner=fake)
+            self.assertEqual(released, ["203.0.113.30"])
+            self.assertEqual(fake.blocked, {})
+
+    def test_no_ledger_path_is_in_memory_only(self):
+        fake = self._FakeNft()
+        enf = firewall_adapters.FirewallEnforcer(enforce=True, runner=fake)  # no ledger
+        with patch("firewall_adapters.platform.system", return_value="Linux"):
+            self.assertTrue(enf.block("203.0.113.40", ttl=9999))
+        self.assertEqual(enf.active_blocks(), ["203.0.113.40"])  # must not crash on ledger write
+
+    def test_chain_constants_drive_commands(self):
+        with patch("firewall_adapters.platform.system", return_value="Linux"):
+            default = firewall_adapters.block_command("203.0.113.1")
+            orig = (firewall_adapters.NFT_HOOK_FAMILY, firewall_adapters.NFT_HOOK_TABLE, firewall_adapters.NFT_HOOK_CHAIN)
+            try:
+                firewall_adapters.NFT_HOOK_FAMILY = "inet"
+                firewall_adapters.NFT_HOOK_TABLE = "custom"
+                firewall_adapters.NFT_HOOK_CHAIN = "dropzone"
+                custom = firewall_adapters.block_command("203.0.113.1")
+            finally:
+                (firewall_adapters.NFT_HOOK_FAMILY, firewall_adapters.NFT_HOOK_TABLE,
+                 firewall_adapters.NFT_HOOK_CHAIN) = orig
+        self.assertEqual(default[3:6], ["inet", "filter", "input"])
+        self.assertEqual(custom[3:6], ["inet", "custom", "dropzone"])
+
+
+# Round 10 (Module K - Web Dashboard): filter robustness, session purge, history guard.
+
+class FilterSeverityTests(unittest.TestCase):
+    def test_unknown_severity_never_hidden(self):
+        # The visibility filter drives a security tool: an unexpected/missing severity
+        # must rank as most-severe (0) so a finding is never silently dropped. A bare
+        # .index() used to raise ValueError and crash the whole report render.
+        self.assertEqual(netaudit.severity_rank("BOGUS"), 0)
+        self.assertEqual(netaudit.severity_rank("CRITICAL"), 0)
+        self.assertEqual(netaudit.severity_rank("LOW"), netaudit.SEV_ORDER.index("LOW"))
+        report = {"hosts": [{"ip": "1.1.1.1", "findings": [
+            {"severity": "BOGUS", "title": "future label"},
+            {"title": "no severity key"},
+            {"severity": "LOW", "title": "low"},
+        ]}]}
+        netaudit.filter_report_findings(report, "HIGH")
+        kept = [f.get("title") for f in report["hosts"][0]["findings"]]
+        self.assertIn("future label", kept)   # unknown kept, not hidden
+        self.assertIn("no severity key", kept)  # missing kept, not hidden
+        self.assertNotIn("low", kept)          # LOW filtered when HIGH requested
+
+    def test_web_filter_report_delegates_without_crashing(self):
+        # web_monitor.filter_report now delegates to the CLI helper and must not raise
+        # on a malformed finding (previously a bad severity -> 500 on every request).
+        report = {"hosts": [{"findings": [{"severity": "WAT"}]}]}
+        web_monitor.filter_report(report, "MEDIUM")
+        self.assertEqual(len(report["hosts"][0]["findings"]), 1)
+
+
+class SessionPurgeTests(unittest.TestCase):
+    def test_expired_sessions_and_stale_buckets_dropped(self):
+        old_sess = dict(web_monitor.SESSIONS)
+        old_attempts = dict(web_monitor.LOGIN_ATTEMPTS)
+        try:
+            now = time.time()
+            web_monitor.SESSIONS.clear()
+            web_monitor.LOGIN_ATTEMPTS.clear()
+            web_monitor.SESSIONS["fresh"] = {"created": now, "csrf": "a", "role": "admin"}
+            web_monitor.SESSIONS["expired"] = {"created": now - web_monitor.SESSION_TTL - 100,
+                                               "csrf": "b", "role": "admin"}
+            web_monitor.LOGIN_ATTEMPTS["10.0.0.1"] = [now - 5]  # recent -> keep
+            web_monitor.LOGIN_ATTEMPTS["10.0.0.2"] = [now - web_monitor.LOGIN_WINDOW - 100]  # stale -> drop
+            web_monitor._purge_expired_state()
+            self.assertIn("fresh", web_monitor.SESSIONS)
+            self.assertNotIn("expired", web_monitor.SESSIONS)
+            self.assertIn("10.0.0.1", web_monitor.LOGIN_ATTEMPTS)
+            self.assertNotIn("10.0.0.2", web_monitor.LOGIN_ATTEMPTS)
+        finally:
+            web_monitor.SESSIONS.clear()
+            web_monitor.LOGIN_ATTEMPTS.clear()
+            web_monitor.SESSIONS.update(old_sess)
+            web_monitor.LOGIN_ATTEMPTS.update(old_attempts)
+
+
+class HistoryReportGuardTests(unittest.TestCase):
+    def _server(self):
+        import http.client, threading
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
+        tmp = tempfile.mkdtemp(); root = Path(tmp).resolve()
+        patches = []
+        for target, value in (("AUTH_FILE", root / "auth.json"), ("WEB_DATA_DIR", root / "web-data"),
+                              ("CVE_CACHE_FILE", root / "web-data" / "cve.json"),
+                              ("INTEGRITY_ROOTS", []), ("SECURE_COOKIES", False)):
+            p = patch.object(web_monitor, target, value); p.start(); patches.append(p)
+        os.makedirs(root / "web-data", exist_ok=True)
+        web_monitor.write_auth_record("pw-for-history-test")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), web_monitor.MonitorHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, patches, http.client
+
+    def _get(self, client_mod, port, path, cookie):
+        conn = client_mod.HTTPConnection("127.0.0.1", port, timeout=20)
+        conn.request("GET", path, headers={"Cookie": cookie})
+        r = conn.getresponse(); body = r.read().decode(); conn.close()
+        return r.status, body
+
+    def test_malformed_history_entry_returns_404_not_500(self):
+        server, patches, client_mod = self._server()
+        old_hist = web_monitor.HISTORY
+        try:
+            port = server.server_address[1]
+            conn = client_mod.HTTPConnection("127.0.0.1", port, timeout=20)
+            conn.request("POST", "/api/login", json.dumps({"password": "pw-for-history-test"}),
+                         {"Content-Type": "application/json"})
+            r = conn.getresponse(); hdr = dict(r.getheaders()); r.read(); conn.close()
+            cookie = hdr["Set-Cookie"].split(";")[0]
+            # entry with an id but NO "report" key, plus an entry with no id at all
+            web_monitor.HISTORY = [{"id": "no-report"}, {"status": "complete"}]
+            status_missing, _ = self._get(client_mod, port, "/api/history/report?id=no-report", cookie)
+            self.assertEqual(status_missing, 404)  # was: KeyError inside handler -> 500
+            status_none, _ = self._get(client_mod, port, "/api/history/report?id=ghost", cookie)
+            self.assertEqual(status_none, 404)
+            # a well-formed entry returns the report
+            web_monitor.HISTORY = [{"id": "good", "report": {"hosts": []}}]
+            status_ok, body = self._get(client_mod, port, "/api/history/report?id=good", cookie)
+            self.assertEqual(status_ok, 200)
+            self.assertIn("report", json.loads(body))
+        finally:
+            web_monitor.HISTORY = old_hist
+            server.shutdown(); server.server_close()
+            for p in patches:
+                p.stop()
+
+
+# Round 11 (Module L - SQLite Storage): queryable alert log + corrupt-row guard.
+
+def _mk_alert(i, severity="LOW", rule_id="R", source="10.0.0.1", created=None, status="Needs Review"):
+    return {"id": f"a{i}", "created": created if created is not None else float(i),
+            "severity": severity, "rule_id": rule_id, "source": source, "title": f"t{i}",
+            "evidence": {"k": i}, "action": "alert-only", "confidence": "HIGH",
+            "risk_score": float(i), "status": status}
+
+
+class AlertQueryTests(unittest.TestCase):
+    def _db(self, d):
+        return ids_storage.open_store(Path(d) / "ids.sqlite3")
+
+    def test_query_filters_by_severity_and_rule_and_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = self._db(d)
+            try:
+                ids_storage.save_alert(db, _mk_alert(1, severity="HIGH", rule_id="SWEEP", source="1.1.1.1"))
+                ids_storage.save_alert(db, _mk_alert(2, severity="LOW", rule_id="BRUTE", source="2.2.2.2"))
+                ids_storage.save_alert(db, _mk_alert(3, severity="HIGH", rule_id="BRUTE", source="3.3.3.3"))
+                self.assertEqual({a["id"] for a in ids_storage.query_alerts(db, severity="HIGH")}, {"a1", "a3"})
+                self.assertEqual({a["id"] for a in ids_storage.query_alerts(db, rule_id="BRUTE")}, {"a2", "a3"})
+                self.assertEqual({a["id"] for a in ids_storage.query_alerts(db, source="2.2.2.2")}, {"a2"})
+                self.assertEqual({a["id"] for a in ids_storage.query_alerts(db, severity="HIGH", rule_id="BRUTE")}, {"a3"})
+            finally:
+                db.close()
+
+    def test_query_time_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = self._db(d)
+            try:
+                for i in range(1, 6):
+                    ids_storage.save_alert(db, _mk_alert(i, created=100.0 + i))
+                window = ids_storage.query_alerts(db, since=102.0, until=105.0)
+                self.assertEqual({a["id"] for a in window}, {"a2", "a3", "a4"})  # [since, until)
+            finally:
+                db.close()
+
+    def test_corrupt_evidence_row_does_not_break_list(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = self._db(d)
+            try:
+                ids_storage.save_alert(db, _mk_alert(1))
+                ids_storage.save_alert(db, _mk_alert(2))
+                # corrupt one row's JSON directly, as a partially-written/attacked DB would
+                db.execute("UPDATE ids_alerts SET evidence_json='{not valid json' WHERE id='a1'")
+                db.commit()
+                rows = ids_storage.list_alerts(db)  # previously: json.loads raised -> whole list dead
+                self.assertEqual(len(rows), 2)
+                corrupt = next(r for r in rows if r["id"] == "a1")
+                self.assertEqual(corrupt["evidence"], {})  # degrades safely
+                self.assertEqual(next(r for r in rows if r["id"] == "a2")["evidence"], {"k": 2})
+            finally:
+                db.close()
+
+
+class AlertSummaryTests(unittest.TestCase):
+    def test_summary_counts_beyond_page_limit(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = ids_storage.open_store(Path(d) / "ids.sqlite3")
+            try:
+                # Insert 1005 rows in one transaction (fast), so we prove the summary is not
+                # capped at the list page limit (1000) the old dashboard path used.
+                rows = [(f"a{i}", float(i), "HIGH" if i % 2 else "LOW", "R", "1.1.1.1", "t",
+                         "{}", "alert-only", "HIGH", 1.0, "Needs Review") for i in range(1005)]
+                db.executemany("INSERT INTO ids_alerts VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+                db.commit()
+                self.assertEqual(len(ids_storage.list_alerts(db, 1000)), 1000)  # page is capped
+                self.assertEqual(ids_storage.count_alerts(db), 1005)           # total is not
+                summary = ids_storage.severity_summary(db)
+                self.assertEqual(sum(summary.values()), 1005)
+                self.assertEqual(summary["HIGH"], 502)   # odd i in 0..1004
+                self.assertEqual(summary["LOW"], 503)    # even i in 0..1004
+                self.assertEqual(ids_storage.count_alerts(db, severity="LOW"), 503)
+            finally:
+                db.close()
+
+
+class AlertStatusTests(unittest.TestCase):
+    def test_set_status_updates_validates_and_flags_unknown(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = ids_storage.open_store(Path(d) / "ids.sqlite3")
+            try:
+                ids_storage.save_alert(db, _mk_alert(1, status="Needs Review"))
+                self.assertTrue(ids_storage.set_alert_status(db, "a1", "Acknowledged"))
+                self.assertEqual(ids_storage.list_alerts(db)[0]["status"], "Acknowledged")
+                # filtered query can now find by triage state
+                self.assertEqual({a["id"] for a in ids_storage.query_alerts(db, status="Acknowledged")}, {"a1"})
+                with self.assertRaises(ValueError):
+                    ids_storage.set_alert_status(db, "a1", "rm -rf /")   # not a real status token
+                self.assertFalse(ids_storage.set_alert_status(db, "ghost", "Dismissed"))  # unknown id
+            finally:
+                db.close()
+
+
+class AlertIndexTests(unittest.TestCase):
+    def test_open_store_creates_query_indexes(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = ids_storage.open_store(Path(d) / "ids.sqlite3")
+            try:
+                names = {r[0] for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='ids_alerts'")}
+                self.assertTrue({"idx_ids_alerts_created", "idx_ids_alerts_severity",
+                                 "idx_ids_alerts_rule", "idx_ids_alerts_status"} <= names)
+            finally:
+                db.close()
+
+
+# Round 12 (Modules M + N): OSV->service connection, and richer local-network evidence.
+
+_OSV_VULN = {
+    "id": "GHSA-4x3r-example",
+    "summary": "Example package flaw",
+    "modified": "2024-05-01T00:00:00Z",
+    "aliases": ["CVE-2024-9999", "GHSA-4x3r-example"],
+    "affected": [
+        {"package": {"name": "example-pkg", "ecosystem": "PyPI"},
+         "ranges": [{"type": "ECOSYSTEM", "events": [
+             {"introduced": "0"}, {"fixed": "1.2.3"}]}],
+         "versions": ["1.0.0", "1.2.0", "1.2.2"]},
+    ],
+}
+
+
+class OsvAdvisoryTests(unittest.TestCase):
+    def test_osv_to_advisory_keeps_version_boundaries(self):
+        rec = cve_database.osv_to_advisory(_OSV_VULN)
+        self.assertEqual(rec["package"], "example-pkg")
+        self.assertEqual(rec["ecosystem"], "PyPI")
+        self.assertEqual(rec["fixed"], "1.2.3")
+        self.assertEqual(rec["fixed_versions"], ["1.2.3"])
+        self.assertIn("CVE-2024-9999", rec["cves"])
+        self.assertEqual(rec["introduced"], "0")
+
+    def test_as_matchable_advisories_shape_matches_the_matcher(self):
+        database = {"schema": 2, "advisories": [cve_database.osv_to_advisory(_OSV_VULN)]}
+        advisories = cve_database.as_matchable_advisories(database)
+        self.assertEqual(advisories, [{"product": "example-pkg", "below": "1.2.3",
+                                       "cve": "CVE-2024-9999", "source": "OSV",
+                                       "ecosystem": "PyPI"}])
+
+    def test_osv_cache_end_to_end_matches_a_detected_service(self):
+        # The whole point: OSV data now reaches the matcher against a detected service.
+        database = {"advisories": [cve_database.osv_to_advisory(_OSV_VULN)]}
+        advisories = cve_database.as_matchable_advisories(database)
+        services = [{"product": "example-pkg", "version": "1.2.0"}]
+        matches = advanced_audit.match_cve_advisories(services, advisories)
+        self.assertEqual([m["cve"] for m in matches], ["CVE-2024-9999"])
+        # a version at/above the fix must NOT match
+        self.assertEqual(advanced_audit.match_cve_advisories(
+            [{"product": "example-pkg", "version": "1.2.3"}], advisories), [])
+
+    def test_update_osv_query_stores_version_data(self):
+        import urllib.request
+        from unittest.mock import patch, MagicMock
+        payload = json.dumps({"vulns": [_OSV_VULN]}).encode("utf-8")
+        fake = MagicMock()
+        fake.read.return_value = payload
+        fake.__enter__.return_value = fake
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "cve.json")
+            with patch.object(urllib.request, "urlopen", return_value=fake):
+                db = cve_database.update_osv(path, "example-pkg", "PyPI")
+            adv = db["advisories"][0]
+            self.assertEqual(adv["fixed_versions"], ["1.2.3"])
+            self.assertEqual(db["schema"], 2)
+
+    def test_ecosystem_gate_is_single_source(self):
+        # The dashboard allowlist must equal the gate update_osv actually enforces.
+        self.assertEqual(set(web_monitor.CVE_ECOSYSTEMS), set(cve_database.OSV_ECOSYSTEMS))
+        self.assertIn("RubyGems", cve_database.OSV_ECOSYSTEMS)
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                cve_database.update_osv(Path(d) / "cve.json", "pkg", "TotallyBogus")
+
+
+class LocalNetworkAuditTests(unittest.TestCase):
+    def test_ipv6_arp_parsed_without_mistaking_mac_for_ip(self):
+        rows = local_network_audit._parse_arp(
+            "fe80::1 dev eth0 lladdr aa:bb:cc:dd:ee:ff REACHABLE")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["ip"], "fe80::1")
+        self.assertEqual(rows[0]["mac"], "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(rows[0]["interface"], "eth0")
+        self.assertEqual(rows[0]["state"], "reachable")
+        # a bare MAC (no address) must not be turned into a bogus IPv6 host entry
+        self.assertEqual(local_network_audit._parse_arp("aa:bb:cc:dd:ee:ff"), [])
+
+    def test_windows_arp_interface_header_carried(self):
+        rows = local_network_audit._parse_arp(
+            "Interface: 192.168.1.5 --- 0xb\n"
+            "  192.168.1.1          aa-bb-cc-dd-ee-ff     dynamic")
+        self.assertEqual(rows[0]["interface"], "192.168.1.5")
+        self.assertEqual(rows[0]["mac"], "aa:bb:cc:dd:ee:ff")
+
+    def test_ipv6_dns_resolvers_captured(self):
+        resolvers = local_network_audit._parse_resolvers(
+            "nameserver 2001:db8::1\nnameserver 192.0.2.1")
+        self.assertIn("2001:db8::1", resolvers)
+        self.assertIn("192.0.2.1", resolvers)
+
+    def test_linux_dhcp_from_lease_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            lease = Path(d) / "dhclient-eth0.leases"
+            lease.write_text("lease {\n  option dhcp-server-identifier 10.0.0.1;\n}\n",
+                             encoding="utf-8")
+            with patch.object(local_network_audit, "_LEASE_GLOBS",
+                              [str(Path(d) / "dhclient*.leases")]):
+                servers, sources = local_network_audit._read_linux_dhcp()
+            self.assertEqual(servers, ["10.0.0.1"])
+            self.assertEqual(len(sources), 1)
+
+    def test_collect_reports_availability(self):
+        from unittest.mock import patch
+        with patch.object(local_network_audit, "platform") as pm, \
+             patch.object(local_network_audit, "command", side_effect=[
+                 "DNS Servers . . . . . . : 192.168.1.1\n   DHCP Server . . . . . . . . . : 192.168.1.254",
+                 "  192.168.1.1          aa-bb-cc-dd-ee-ff     dynamic"]):
+            pm.system.return_value = "Windows"
+            result = local_network_audit.collect_local_network()
+        self.assertEqual(result["dns"][0]["resolver"], "192.168.1.1")
+        self.assertEqual(result["dhcp"][0]["server"], "192.168.1.254")
+        self.assertTrue(result["availability"]["dns"])
+        self.assertTrue(result["availability"]["arp"])
+        self.assertTrue(result["availability"]["dhcp"])
+
+
+# Round 13 (Modules O + P): signature backends + packaging entry-point wiring.
+
+class SignatureAuditTests(unittest.TestCase):
+    def test_unsigned_when_no_detached_signature(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "app.bin"
+            target.write_bytes(b"data")
+            result = signature_audit.verify_gpg_signature(str(target))
+        self.assertEqual(result["status"], "unsigned")
+
+    def test_gpg_good_signature_maps_to_valid_with_signer(self):
+        from unittest.mock import patch, MagicMock
+        run = MagicMock(return_value=MagicMock(returncode=0, stdout="",
+                         stderr="gpg: Good signature from \"Bob <b@example>\" [ultimate]"))
+        with patch.object(signature_audit.os.path, "isfile", return_value=True), \
+             patch.object(signature_audit.shutil, "which", return_value="/usr/bin/gpg"), \
+             patch.object(signature_audit.subprocess, "run", run):
+            result = signature_audit.verify_gpg_signature("/tmp/app.tar.gz")
+        self.assertEqual(result["status"], "Valid")
+        self.assertEqual(result["signer"], "Bob <b@example>")
+
+    def test_gpg_bad_signature_maps_to_invalid(self):
+        from unittest.mock import patch, MagicMock
+        run = MagicMock(return_value=MagicMock(returncode=1, stdout="", stderr="gpg: BAD signature"))
+        with patch.object(signature_audit.os.path, "isfile", return_value=True), \
+             patch.object(signature_audit.shutil, "which", return_value="/usr/bin/gpg"), \
+             patch.object(signature_audit.subprocess, "run", run):
+            result = signature_audit.verify_gpg_signature("/tmp/app.tar.gz")
+        self.assertEqual(result["status"], "Invalid")
+
+    def test_windows_non_object_json_does_not_crash(self):
+        from unittest.mock import patch, MagicMock
+        run = MagicMock(return_value=MagicMock(stdout="5", stderr=""))  # ConvertTo-Json scalar
+        with patch.object(signature_audit.shutil, "which", return_value="powershell.exe"), \
+             patch.object(signature_audit.subprocess, "run", run):
+            result = signature_audit.verify_windows_signature("C:\\x.exe")
+        self.assertEqual(result["status"], "Unknown")
+
+    def test_verify_paths_aggregates_summary(self):
+        from unittest.mock import patch
+        with patch.object(signature_audit, "verify_signature", side_effect=[
+                {"path": "a", "status": "Valid"}, {"path": "b", "status": "unsigned"},
+                {"path": "c", "status": "Valid"}]):
+            out = signature_audit.verify_paths(["a", "b", "c"])
+        self.assertEqual(out["total"], 3)
+        self.assertEqual(out["summary"], {"Valid": 2, "unsigned": 1})
+
+
+class PackagingEntryPointTests(unittest.TestCase):
+    def test_install_links_agent_and_smoke_checks(self):
+        text = (Path(__file__).resolve().parent.parent / "install.sh").read_text(encoding="utf-8")
+        self.assertIn('AGENT_LINK="/usr/local/bin/netaudit-agent"', text)
+        self.assertIn('ln -sf "$INSTALL_DIR/bin/netaudit-agent" "$AGENT_LINK"', text)
+        # post-install smoke check must actually run the entry point
+        self.assertIn('"$INSTALL_DIR/bin/netaudit" --version', text)
+
+    def test_uninstall_removes_agent_link(self):
+        text = (Path(__file__).resolve().parent.parent / "uninstall.sh").read_text(encoding="utf-8")
+        self.assertIn('AGENT_LINK="/usr/local/bin/netaudit-agent"', text)
+        self.assertIn('rm -f "$AGENT_LINK"', text)
 
 
 if __name__ == "__main__":
