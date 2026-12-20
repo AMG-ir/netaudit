@@ -262,8 +262,17 @@ def find_rule_handle(address, rule_name=DEFAULT_RULE_NAME, runner=subprocess.run
     return None
 
 
+def _platform_supported():
+    return platform.system().lower() in ("windows", "linux")
+
+
 def apply_block(address, enforce=False, runner=subprocess.run):
     address = validate_address(address)
+    if not _platform_supported():
+        # No verified backend for this OS (e.g. macOS uses pf/ipfw, which NetAudit does
+        # not implement). Refuse cleanly rather than issuing a bogus nft command.
+        return {"enforced": False, "command": None, "reason": "unsupported-platform",
+                "detail": f"no firewall backend for {platform.system()}"}
     if is_protected_address(address):
         return {"enforced": False, "command": None, "reason": "protected-address",
                 "detail": f"{address} is this host or loopback - refusing to block it"}
@@ -287,6 +296,8 @@ def apply_block(address, enforce=False, runner=subprocess.run):
 
 def apply_unblock(address, rule_name="NetAudit-IDS-Temporary", handle=None, runner=subprocess.run):
     address = validate_address(address)
+    if not _platform_supported():
+        return {"enforced": False, "command": None, "reason": "unsupported-platform"}
     is_windows = platform.system().lower() == "windows"
     if not is_windows and handle is None:
         handle = find_rule_handle(address, runner=runner)

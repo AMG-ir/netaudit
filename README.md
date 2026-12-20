@@ -111,6 +111,31 @@ pip install .[pdf]
 netaudit --help
 ```
 
+## macOS
+
+NetAudit runs on macOS from source (it is Python 3.9+ and macOS is BSD-derived). There
+are no `.deb`/`.rpm` packages for macOS; use the venv/run-from-source path above.
+
+```bash
+python3 -m venv venv && source venv/bin/activate
+pip install .            # add [pdf] for --pdf, [ids] for capture
+python3 netaudit.py 192.168.1.0/24 --all
+```
+
+Support on macOS (best-effort; validate on your own Mac):
+
+| Feature | macOS | Notes |
+|---|---|---|
+| Network scan, ports, banners, TLS, OS/TTL, ARP/MAC | supported | uses BSD `ping`/`arp`/`ifconfig` paths |
+| Endpoint audit (listeners, processes) | supported | uses `lsof` and `ps -axo` |
+| Endpoint services / startup persistence | supported | uses `launchctl list` + `/Library/Launch*` plists |
+| Local network audit (DNS/DHCP) | supported | DNS from `scutil --dns`, DHCP from `ipconfig getpacket` |
+| File signature check | supported | uses `codesign` (signature presence/authority, not notarization) |
+| Dashboard web UI | supported | same as Linux |
+| IDS packet capture | needs setup | requires Scapy + BPF (root / ChmodBPF); experimental |
+| Firewall enforcement | not supported | no `pf`/`ipfw` backend yet; NetAudit reports `unsupported-platform` |
+| Scheduled cron install / `.deb`/`.rpm` | not applicable | Linux-only |
+
 ## Quick start
 
 ```bash
@@ -465,6 +490,11 @@ MAC/vendor, and OS guesses are attached to the per-host dict alongside
   macOS/Windows, auto-detection falls back to a single best-guess IP/subnet,
   which can occasionally be wrong if multiple interfaces (e.g. a VPN) are up
   at once — pass the target explicitly to avoid ambiguity on those platforms.
+- **macOS support is best-effort and not lab-validated.** The core scanner and the
+  read-only collectors use documented BSD/macOS tools (`lsof`, `launchctl`, `scutil`,
+  `codesign`, `ifconfig`) and are unit-tested with mocked output, but have not been run
+  against a real Mac by the maintainers; validate on your own machine. Firewall
+  enforcement has no macOS backend (NetAudit reports `unsupported-platform`).
 - **MAC/vendor lookup and OS fingerprinting are heuristics**, not
   confirmations — ARP only works on the same local link, and TTL-based OS
   guessing is explicitly labeled low-confidence in the output.

@@ -2,6 +2,7 @@
 """Local web dashboard for NetAudit."""
 
 import argparse
+import errno
 import getpass
 import hashlib
 import hmac
@@ -174,6 +175,20 @@ def get_active_job_id():
 # OSV ecosystems the dashboard will query. Bounding this prevents an arbitrary
 # client string from reaching the advisory-fetch logic / outbound request.
 CVE_ECOSYSTEMS = set(cve_database.OSV_ECOSYSTEMS)
+
+# A client (browser refresh, keep-alive idle close, or a test client) disconnecting
+# mid-request is NOT a server fault. socketserver's default handle_error prints a full
+# traceback for it, which floods the log with scary-looking noise. Treat these as normal.
+_BENIGN_SOCKET_ERRORS = (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError)
+_BENIGN_SOCKET_ERRNOS = {errno.ECONNRESET, errno.EPIPE, errno.ECONNABORTED, errno.ETIMEDOUT}
+
+
+def _log_server_error(context, exc):
+    """One concise stderr line for a handled server-side error; a full traceback only when
+    NETAUDIT_DEBUG is set. Keeps normal logs readable without losing the failure signal."""
+    print(f"[!] {context}: {type(exc).__name__}: {exc}", file=sys.stderr)
+    if os.environ.get("NETAUDIT_DEBUG"):
+        traceback.print_exc()
 IDS_ENGINE = ids_engine.IDSEngine(mode="detect")
 IDS_AGENT = None          # ids_agent.IDSAgent, created in main() after ensure_state_dir()
 IDS_LOCK = threading.Lock()
@@ -945,12 +960,12 @@ def process_job(job_id, options, cancel_event):
                 if job:
                     job["history_id"] = entry["id"]
             update_state(history_id=entry["id"], job_id=job_id)
-        except Exception:
-            traceback.print_exc()
+        except Exception as error:
+            _log_server_error("history update failed", error)
         try:
             send_monitor_alert(report, report.get("changes", []))
-        except Exception:
-            traceback.print_exc()
+        except Exception as error:
+            _log_server_error("monitor alert failed", error)
     except ScanCancelled as error:
         with JOB_LOCK:
             job = JOBS.get(job_id)
@@ -1252,6 +1267,18 @@ class DashboardServer(ThreadingHTTPServer):
             except OSError:
                 pass
 
+    def handle_error(self, request, client_address):
+        # Override socketserver's default (which prints a full traceback for any error).
+        # Client-aborted connections are routine here (browser refresh, keep-alive close,
+        # test clients) and must not spam the log; only surface genuinely unexpected
+        # errors, and then concisely.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, _BENIGN_SOCKET_ERRORS):
+            return
+        if isinstance(exc, OSError) and getattr(exc, "errno", None) in _BENIGN_SOCKET_ERRNOS:
+            return
+        _log_server_error("dashboard request error", exc)
+
 
 class MonitorHandler(BaseHTTPRequestHandler):
     server_version = "NetAuditWeb/1.0"
@@ -1373,7 +1400,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
         elif isinstance(error, ValueError):
             self.send_json({"error": str(error)}, status)
         else:
-            traceback.print_exc()
+            _log_server_error("unhandled request error", error)
             self.send_json({"error": localize("internal_error", request_lang(self))}, 500)
 
     def do_GET(self):

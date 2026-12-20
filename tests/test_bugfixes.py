@@ -2929,5 +2929,129 @@ class CliModuleWiringTests(unittest.TestCase):
         self.assertIn("signature_audit.verify_paths(args.check_signatures)", text)
 
 
+class DashboardLogNoiseTests(unittest.TestCase):
+    """A client disconnecting mid-request must not spew a traceback; handled server
+    errors log one concise line. (The reviewer's 'output is messy' complaint.)"""
+
+    def _capture(self, exc, fn):
+        import io, contextlib
+        try:
+            raise exc
+        except type(exc):
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                fn()
+            return buf.getvalue()
+
+    def test_handle_error_silences_client_abort(self):
+        out = self._capture(ConnectionResetError("client gone"),
+                            lambda: web_monitor.DashboardServer.handle_error(None, None, ("1.2.3.4", 1)))
+        self.assertEqual(out, "")  # routine abort -> nothing printed
+
+    def test_handle_error_logs_unexpected_concisely(self):
+        out = self._capture(ValueError("real bug"),
+                            lambda: web_monitor.DashboardServer.handle_error(None, None, ("1.2.3.4", 1)))
+        self.assertIn("dashboard request error", out)
+        self.assertNotIn("Traceback", out)  # one line, not a stack (unless NETAUDIT_DEBUG)
+
+    def test_log_server_error_is_single_line(self):
+        out = self._capture(RuntimeError("boom"),
+                            lambda: web_monitor._log_server_error("ctx", RuntimeError("boom")))
+        self.assertIn("[!] ctx: RuntimeError: boom", out)
+        self.assertNotIn("Traceback", out)
+
+
+class MacOSSupportTests(unittest.TestCase):
+    """macOS (BSD) paths: lsof listeners, launchctl services, scutil DNS, codesign,
+    firewall unsupported-platform guard. Verified with mocked command output (no real Mac)."""
+
+    LSOF = ("COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
+            "Finder    500 matin   30u  IPv4  12345      0t0  TCP 127.0.0.1:22 (LISTEN)\n"
+            "Python   1234 matin    5u  IPv6  67890      0t0  TCP [::1]:8080 (LISTEN)\n")
+
+    def test_parse_lsof_listeners(self):
+        rows = endpoint_audit.parse_lsof_listeners(self.LSOF)
+        got = {(r["address"], r["port"]) for r in rows}
+        self.assertIn(("127.0.0.1", 22), got)
+        self.assertIn(("::1", 8080), got)
+        self.assertEqual(next(r for r in rows if r["port"] == 22)["pid"], 500)
+
+    def test_parse_launchctl_services(self):
+        out = endpoint_audit.parse_launchctl_services(
+            "PID\tStatus\tLabel\n-\t0\tcom.apple.WindowServer\n123\t0\tcom.apple.finder")
+        self.assertEqual(out, [{"name": "com.apple.WindowServer", "state": "STOPPED"},
+                               {"name": "com.apple.finder", "state": "RUNNING"}])
+
+    def test_normalize_services_darwin(self):
+        snap = {"platform": "darwin", "services":
+                ["PID\tStatus\tLabel", "-\t0\tcom.apple.a", "9\t0\tcom.apple.b"]}
+        self.assertEqual(endpoint_audit.normalize_services(snap),
+                         [{"name": "com.apple.a", "state": "STOPPED"},
+                          {"name": "com.apple.b", "state": "RUNNING"}])
+
+    def test_collect_snapshot_darwin_uses_macos_commands(self):
+        from unittest.mock import patch
+        with patch.object(endpoint_audit.platform, "system", return_value="Darwin"), \
+             patch.object(endpoint_audit, "_available", return_value=True), \
+             patch.object(endpoint_audit, "run_readonly_command",
+                          side_effect=[self.LSOF, "", "PID USER COMM\n500 matin Finder",
+                                       "PID\tStatus\tLabel\n9\t0\tcom.apple.x"]) as rr:
+            snap = endpoint_audit.collect_snapshot()
+        self.assertEqual(snap["platform"], "darwin")
+        self.assertTrue(any(l["port"] == 22 for l in snap["listeners"]))
+        self.assertIn("com.apple.x", [s["name"] for s in endpoint_audit.normalize_services(snap)])
+        # macOS uses lsof/launchctl, never ss/netstat -lntup
+        called = [c.args[0][0] for c in rr.call_args_list]
+        self.assertIn("lsof", called)
+        self.assertIn("launchctl", called)
+        self.assertNotIn("ss", called)
+
+    def test_local_network_darwin_dns_and_dhcp(self):
+        from unittest.mock import patch
+        with patch.object(local_network_audit.platform, "system", return_value="Darwin"), \
+             patch.object(local_network_audit, "command", side_effect=[
+                 "DNS configuration\n  nameserver[0] : 192.168.1.1",
+                 "? (192.168.1.20) at aa:bb:cc:dd:ee:ff on en0 ifa4",
+                 "route to: default\ninterface: en0",
+                 "server_identifier (ip): 192.168.1.1"]) as cmd:
+            result = local_network_audit.collect_local_network()
+        self.assertEqual(result["dns"][0]["resolver"], "192.168.1.1")
+        self.assertEqual(result["arp"][0]["mac"], "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(result["dhcp"][0]["server"], "192.168.1.1")
+
+    def test_verify_macos_signature_signed(self):
+        from unittest.mock import patch, MagicMock
+        run = MagicMock(return_value=MagicMock(returncode=0, stdout="",
+                         stderr="Authority=Apple Mac OS Application Signing\nTeamIdentifier=ABCD"))
+        with patch.object(signature_audit.shutil, "which", return_value="/usr/bin/codesign"), \
+             patch.object(signature_audit.subprocess, "run", run):
+            r = signature_audit.verify_macos_signature("/Applications/Foo.app")
+        self.assertEqual(r["status"], "Valid")
+        self.assertIn("Apple", r["signer"])
+
+    def test_verify_macos_signature_unsigned(self):
+        from unittest.mock import patch, MagicMock
+        run = MagicMock(return_value=MagicMock(returncode=1, stdout="",
+                         stderr="code object is not signed at all"))
+        with patch.object(signature_audit.shutil, "which", return_value="/usr/bin/codesign"), \
+             patch.object(signature_audit.subprocess, "run", run):
+            r = signature_audit.verify_macos_signature("/tmp/x")
+        self.assertEqual(r["status"], "NotSigned")
+
+    def test_verify_signature_dispatches_darwin_to_codesign(self):
+        from unittest.mock import patch
+        with patch.object(signature_audit, "verify_macos_signature", return_value={"status": "Valid"}) as m, \
+             patch("platform.system", return_value="Darwin"):
+            signature_audit.verify_signature("/Applications/Foo.app")
+        m.assert_called_once()
+
+    def test_firewall_unsupported_on_macos(self):
+        from unittest.mock import patch
+        with patch.object(firewall_adapters.platform, "system", return_value="Darwin"):
+            r = firewall_adapters.apply_block("198.51.100.9", enforce=True)
+        self.assertFalse(r["enforced"])
+        self.assertEqual(r["reason"], "unsupported-platform")
+
+
 if __name__ == "__main__":
     unittest.main()

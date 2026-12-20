@@ -64,6 +64,64 @@ def _available(command):
     return shutil.which(command) is not None
 
 
+def parse_lsof_listeners(text):
+    """Parse `lsof -nP -iTCP -sTCP:LISTEN` / `lsof -nP -iUDP` output into listeners.
+
+    macOS/BSD has no `ss`, and GNU `netstat -lntup` flags are not valid on BSD netstat;
+    `lsof` is the standard tool there. The NAME column holds the local address:port
+    (IPv6 bracketed, wildcard as `*:port`), and a TCP listener line ends with `(LISTEN)`.
+    The PID is the second column. Header/blank lines are skipped."""
+    listeners = []
+    seen = set()
+    addr_re = re.compile(r"(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<v4>\d{1,3}(?:\.\d{1,3}){3}))?:(?P<port>\d+)")
+    for line in str(text).splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[0] == "COMMAND":
+            continue
+        token = next((p for p in reversed(parts) if ":" in p), "")
+        match = addr_re.search(token)
+        if not match:
+            continue
+        address = match.group("v6") or match.group("v4") or "*"
+        if address in ("*", "0.0.0.0", "::"):
+            address = "*"
+        port = int(match.group("port"))
+        pid = int(parts[1]) if parts[1].isdigit() else None
+        key = (address, port, pid)
+        if key in seen:
+            continue
+        seen.add(key)
+        listeners.append({"address": address, "port": port, "pid": pid})
+    return listeners
+
+
+def parse_launchctl_services(text):
+    """Parse `launchctl list` (columns: PID, Status, Label) into {name, state}.
+
+    A label with a numeric PID is running; `-` means loaded but not running. The header
+    row is skipped."""
+    out = []
+    for line in str(text).splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] != "Label":
+            out.append({"name": parts[2], "state": "RUNNING" if parts[0] != "-" else "STOPPED"})
+    return out
+
+
+def collect_macos_startup():
+    """List launchd persistence plists (read-only) from the standard macOS locations."""
+    items = []
+    for directory in ("/Library/LaunchDaemons", "/Library/LaunchAgents",
+                      os.path.expanduser("~/Library/LaunchAgents")):
+        path = Path(directory)
+        try:
+            if path.is_dir():
+                items.extend(str(child) for child in sorted(path.glob("*.plist")))
+        except OSError:
+            continue
+    return items
+
+
 def collect_snapshot(timeout=8, include_args=False):
     """Collect local listeners, processes, services and persistence evidence."""
     system = platform.system().lower()
@@ -82,6 +140,26 @@ def collect_snapshot(timeout=8, include_args=False):
                                 if "SERVICE_NAME:" in line or "STATE" in line]
         tasks = run_readonly_command(["schtasks.exe", "/query", "/fo", "csv", "/nh"], timeout)
         snapshot["scheduled_tasks"] = [line for line in tasks.splitlines() if line.strip()]
+    elif system == "darwin":
+        # macOS is BSD-derived: no ss, and GNU netstat flags are invalid. Use lsof for
+        # listeners, ps -axo for processes, launchctl for services, and launchd plists
+        # for persistence. All read-only; each guarded by tool availability.
+        if _available("lsof"):
+            tcp = run_readonly_command(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], timeout)
+            udp = run_readonly_command(["lsof", "-nP", "-iUDP"], timeout)
+            snapshot["listeners"] = parse_lsof_listeners(tcp + "\n" + udp)
+        else:
+            snapshot["collection_warnings"].append("No lsof command available")
+        if _available("ps"):
+            if include_args:
+                lines = run_readonly_command(["ps", "-axo", "pid,user,comm,args"], timeout).splitlines()
+                snapshot["processes"] = [redact_command_line(line) for line in lines]
+            else:
+                snapshot["processes"] = run_readonly_command(["ps", "-axo", "pid,user,comm"], timeout).splitlines()
+        if _available("launchctl"):
+            snapshot["services"] = run_readonly_command(["launchctl", "list"], timeout).splitlines()
+        snapshot["startup"] = collect_macos_startup()
+        snapshot["scheduled_tasks"] = []
     else:
         if _available("ss"):
             listeners = run_readonly_command(["ss", "-lntup"], timeout)
@@ -207,6 +285,9 @@ def normalize_services(snapshot):
             if state and current:
                 out.append({"name": current, "state": state.group(1).upper()})
                 current = None
+    elif snapshot.get("platform") == "darwin":
+        # macOS `launchctl list` -> {name, state} via the dedicated parser.
+        out = parse_launchctl_services("\n".join(snapshot.get("services", [])))
     else:
         for line in snapshot.get("services", []):
             parts = line.split()

@@ -158,6 +158,20 @@ def collect_local_network():
         dhcp_text = net_text
         dhcp_servers = _parse_dhcp_servers(dhcp_text)
         availability["dhcp"] = bool(dhcp_text.strip())
+    elif system == "darwin":
+        # macOS: DNS resolvers come from `scutil --dns` (not resolv.conf); the neighbor
+        # table from `arp -a`; the DHCP server from `ipconfig getpacket <iface>` for the
+        # default interface. All read-only, best-effort.
+        resolver_text = command(["scutil", "--dns"])
+        arp_text = command(["arp", "-a"])
+        dhcp_servers = []
+        route = command(["route", "-n", "get", "default"])
+        match = re.search(r"interface:\s*(\S+)", route)
+        if match:
+            packet = command(["ipconfig", "getpacket", match.group(1)])
+            dhcp_servers = sorted(set(re.findall(
+                r"server_identifier \(ip\):\s*(" + _IPV4 + r")", packet)))
+        availability["dhcp"] = bool(dhcp_servers)
     else:
         if shutil.which("resolvectl"):
             resolver_text = command(["resolvectl", "status"])

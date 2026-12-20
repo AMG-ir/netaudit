@@ -107,11 +107,42 @@ def verify_gpg_signature(path, timeout=15):
     return {"path": p, "status": "error"}
 
 
+def verify_macos_signature(path, timeout=15):
+    """Check a macOS code signature with `codesign -dvvv` (read-only).
+
+    macOS signs bundles with codesign (not Authenticode/GPG). This reports whether the
+    item is signed and its signing authority. It is a signature PRESENCE/identity check,
+    not a full notarization/Gatekeeper trust verdict."""
+    if not shutil.which("codesign"):
+        return {"path": str(path), "status": "unavailable", "reason": "codesign not found"}
+    try:
+        result = subprocess.run(["codesign", "-dvvv", str(path)],
+                                capture_output=True, text=True, timeout=timeout, check=False,
+                                shell=False, encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return {"path": str(path), "status": "error"}
+    output = (result.stderr or "") + (result.stdout or "")
+    if "not signed at all" in output.lower() or "code object is not signed" in output.lower():
+        return {"path": str(path), "status": "NotSigned"}
+    authority = None
+    match = re.search(r"Authority=(.+)", output)
+    if match:
+        authority = match.group(1).strip()
+    if result.returncode == 0 and authority:
+        return {"path": str(path), "status": "Valid", "signer": authority}
+    if authority:
+        return {"path": str(path), "status": "Signed", "signer": authority}
+    return {"path": str(path), "status": "Unknown"}
+
+
 def verify_signature(path):
     """Dispatch to the platform's best available read-only verifier."""
     import platform
-    if platform.system().lower() == "windows":
+    system = platform.system().lower()
+    if system == "windows":
         return verify_windows_signature(path)
+    if system == "darwin":
+        return verify_macos_signature(path)
     return verify_gpg_signature(path)
 
 
