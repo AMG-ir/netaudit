@@ -430,11 +430,14 @@ class ProcessComparisonTests(unittest.TestCase):
         after["endpoint"]["findings"] = [coverage, indicator]
         self.assertEqual(agent_service.analyze_change(before, after)["status"], "Suspicious")
 
-    def test_a_new_program_is_still_flagged(self):
+    def test_a_new_program_is_still_recorded(self):
+        # A brand-new process is recorded (still detected), but on its own it is
+        # low-signal churn on a live OS -> "Review", not "Suspicious". A new LISTENER or
+        # SERVICE (see other tests) is what escalates to Suspicious.
         before = self.snapshot([self.HEADER, "  1 root systemd", "  42 alice bash"])
         after = self.snapshot([self.HEADER, "  1 root systemd", " 977 alice bash", "1300 alice nc"])
         result = agent_service.analyze_change(before, after)
-        self.assertEqual(result["status"], "Suspicious")
+        self.assertEqual(result["status"], "Review")
         self.assertEqual(result["endpoint_changes"]["processes"], {"added": ["alice nc"], "removed": []})
 
     def test_a_program_that_stopped_is_reported(self):

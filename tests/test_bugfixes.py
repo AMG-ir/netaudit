@@ -953,7 +953,7 @@ class HelpStructureTests(unittest.TestCase):
     """The --help / --version output must be a clean, structured reference."""
 
     def _run(self, argv):
-        import io
+        import io, re
         from contextlib import redirect_stdout
         buf = io.StringIO()
         with patch.object(sys, "argv", argv):
@@ -961,7 +961,10 @@ class HelpStructureTests(unittest.TestCase):
                 with redirect_stdout(buf):
                     netaudit.main()
         self.assertEqual(ctx.exception.code, 0)
-        return buf.getvalue()
+        # Strip ANSI color codes so the assertions are terminal-independent: in a real
+        # tty the section headings are colorized, which would otherwise break exact
+        # substring checks like "Help & version:".
+        return re.sub(r"\x1b\[[0-9;]*m", "", buf.getvalue())
 
     def test_version_flag(self):
         out = self._run(["netaudit", "--version"])
@@ -1881,16 +1884,30 @@ class AgentProcessDuplicateTests(unittest.TestCase):
                                           "process_arguments": "not-collected"},
                              "findings": []}, "files": []}
 
-    def test_duplicate_process_makes_the_cycle_suspicious(self):
+    def test_duplicate_process_is_review_not_suspicious(self):
+        # A duplicate process COUNT is low-signal churn (common on a live OS): it is still
+        # DETECTED and recorded, but no longer escalates the whole cycle to "Suspicious".
         before = agent_service.analyze_change(self.snapshot([self.HEADER, "  1 alice nc"]),
                                               self.snapshot([self.HEADER, "  1 alice nc"]))
         self.assertEqual(before["status"], "Stable")
         after = agent_service.analyze_change(
             self.snapshot([self.HEADER, "  1 alice nc"]),
             self.snapshot([self.HEADER, "  1 alice nc", "  2 alice nc"]))
-        self.assertEqual(after["status"], "Suspicious")
+        self.assertEqual(after["status"], "Review")
         self.assertEqual(after["endpoint_changes"]["processes"]["changed_count"],
                          [{"identity": "alice nc", "from": 1, "to": 2}])
+
+    def test_new_listener_still_suspicious(self):
+        # A newly LISTENING port is high-signal (new exposure) -> Suspicious, not Review.
+        before = self.snapshot([self.HEADER, "  1 alice init"])
+        after = {"endpoint": {"snapshot": {"platform": "linux",
+                                          "listeners": [{"address": "0.0.0.0", "port": 4444, "pid": 9}],
+                                          "processes": ["  1 alice init"], "services": [],
+                                          "startup": [], "scheduled_tasks": [],
+                                          "process_arguments": "not-collected"},
+                              "findings": []}, "files": []}
+        result = agent_service.analyze_change(before, after)
+        self.assertEqual(result["status"], "Suspicious")
 
 
 class AgentServiceDriftTests(unittest.TestCase):
@@ -2663,6 +2680,28 @@ class SignatureAuditTests(unittest.TestCase):
             result = signature_audit.verify_windows_signature("C:\\x.exe")
         self.assertEqual(result["status"], "Unknown")
 
+    def test_parse_authenticode_string_status(self):
+        self.assertEqual(signature_audit._parse_authenticode({"status": "Valid", "signer": "CN=Foo"})["status"], "Valid")
+        self.assertEqual(signature_audit._parse_authenticode({"status": "NotSigned"})["status"], "NotSigned")
+
+    def test_parse_authenticode_numeric_status(self):
+        # ConvertTo-Json can emit the SignatureStatus enum as its integer value.
+        self.assertEqual(signature_audit._parse_authenticode({"status": 0})["status"], "Valid")
+        self.assertEqual(signature_audit._parse_authenticode({"status": 2})["status"], "NotSigned")
+
+    def test_parse_authenticode_empty_is_unknown(self):
+        self.assertEqual(signature_audit._parse_authenticode({})["status"], "Unknown")
+        self.assertEqual(signature_audit._parse_authenticode(None)["status"], "Unknown")
+
+    def test_windows_real_signed_system_file(self):
+        import platform, shutil as _sh
+        if platform.system().lower() != "windows" or not (_sh.which("powershell.exe") or _sh.which("pwsh.exe")):
+            self.skipTest("Windows + PowerShell required")
+        # This is the regression: the old $args[0] form returned "Unknown" for EVERY file.
+        result = signature_audit.verify_windows_signature(r"C:\Windows\System32\cmd.exe")
+        self.assertEqual(result["status"], "Valid", f"cmd.exe must be Valid, got {result}")
+        self.assertIn("Microsoft", result.get("signer") or "")
+
     def test_verify_paths_aggregates_summary(self):
         from unittest.mock import patch
         with patch.object(signature_audit, "verify_signature", side_effect=[
@@ -2790,18 +2829,21 @@ class IntegrityFrozenBaselineTests(unittest.TestCase):
         directory = tempfile.mkdtemp()
         path = Path(directory) / "baseline.json"
         try:
+            # Every cycle must use a PATCHED snapshot: leaving a run_once() outside the
+            # patch would collect the REAL host state, making the test non-deterministic
+            # (a process/file change on the machine between cycles flipped "clean").
             with patch.object(agent_service, "snapshot", snap):
                 agent_service.run_once(str(path))            # initial -> trusted=aaa
             with patch.object(agent_service, "snapshot", snap_b):
                 second = agent_service.run_once(str(path))   # changed vs trusted
                 third = agent_service.run_once(str(path))    # SAME bbb, trusted frozen -> still changed
-            self.assertEqual(second["integrity"]["status"], "changed")
-            self.assertEqual(third["integrity"]["status"], "changed")  # the fix: keeps alerting
-            # operator rebases -> trusted becomes bbb, next cycle clean
-            fourth = agent_service.run_once(str(path), rebase=True)
-            self.assertEqual(fourth["integrity"]["status"], "rebased")
-            fifth = agent_service.run_once(str(path))
-            self.assertEqual(fifth["integrity"]["status"], "clean")
+                self.assertEqual(second["integrity"]["status"], "changed")
+                self.assertEqual(third["integrity"]["status"], "changed")  # the fix: keeps alerting
+                # operator rebases -> trusted becomes bbb, next cycle clean
+                fourth = agent_service.run_once(str(path), rebase=True)
+                self.assertEqual(fourth["integrity"]["status"], "rebased")
+                fifth = agent_service.run_once(str(path))
+                self.assertEqual(fifth["integrity"]["status"], "clean")
         finally:
             shutil.rmtree(directory, ignore_errors=True)
 

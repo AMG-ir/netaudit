@@ -17,26 +17,55 @@ import shutil
 import subprocess
 
 
+_AUTHENTICODE_STATUS_NAMES = {
+    0: "Valid", 1: "UnknownError", 2: "NotSigned", 3: "HashMismatch",
+    4: "NotTrusted", 5: "Suspicious",
+}
+
+
+def _parse_authenticode(value):
+    """Normalize the parsed PowerShell payload into {status, signer}.
+
+    Handles both the enum name string ("Valid") and the numeric enum value (0), since
+    ConvertTo-Json serializes the SignatureStatus enum as an integer unless cast to a
+    string. A non-dict payload degrades to Unknown rather than raising."""
+    if not isinstance(value, dict):
+        return {"status": "Unknown", "signer": None}
+    raw = value.get("status")
+    if isinstance(raw, bool):
+        status = "Unknown"
+    elif isinstance(raw, int):
+        status = _AUTHENTICODE_STATUS_NAMES.get(raw, "Unknown")
+    else:
+        status = str(raw) if raw else "Unknown"
+    return {"status": status, "signer": value.get("signer")}
+
+
 def verify_windows_signature(path, timeout=15):
     powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
     if not powershell:
         return {"path": str(path), "status": "unavailable", "reason": "PowerShell not found"}
-    # The path is passed as a positional argument bound to $args[0], NOT interpolated
-    # into the command string, so a crafted filename cannot inject PowerShell.
-    script = "Get-AuthenticodeSignature -LiteralPath $args[0] | ConvertTo-Json -Compress"
+    # Pass the path via an ENVIRONMENT VARIABLE, not a positional $args: with
+    # `powershell -Command "<script>" <arg>` the arg is NOT reliably bound to $args[0],
+    # so the earlier form passed a null LiteralPath, Get-AuthenticodeSignature errored,
+    # stdout came back empty, and EVERY file (even a signed one) reported "Unknown".
+    # Env-var binding is both reliable and injection-safe (the path is never interpolated
+    # into the script text). Emit Status as a string so we get "Valid", not the enum int.
+    script = ("$s = Get-AuthenticodeSignature -LiteralPath $env:NETAUDIT_SIG_TARGET; "
+              "[pscustomobject]@{ status = [string]$s.Status; "
+              "signer = $s.SignerCertificate.Subject } | ConvertTo-Json -Compress")
+    env = dict(os.environ)
+    env["NETAUDIT_SIG_TARGET"] = str(path)
     try:
-        result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script, str(path)],
+        result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
                                 capture_output=True, text=True, timeout=timeout, check=False,
-                                shell=False, encoding="utf-8", errors="replace")
+                                shell=False, encoding="utf-8", errors="replace", env=env)
         value = json.loads(result.stdout) if result.stdout.strip() else {}
     except (OSError, subprocess.SubprocessError, ValueError):
         return {"path": str(path), "status": "error"}
-    if not isinstance(value, dict):
-        # ConvertTo-Json of an unexpected scalar/array shape - don't crash, report unknown.
-        return {"path": str(path), "status": "Unknown"}
-    cert = value.get("SignerCertificate")
-    signer = cert.get("Subject") if isinstance(cert, dict) else None
-    return {"path": str(path), "status": value.get("Status", "Unknown"), "signer": signer}
+    out = _parse_authenticode(value)
+    out["path"] = str(path)
+    return out
 
 
 def verify_gpg_signature(path, timeout=15):

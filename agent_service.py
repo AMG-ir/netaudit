@@ -174,9 +174,53 @@ def analyze_change(previous, current):
     threats = [item for item in findings if item.get("category") != "coverage"]
     if gaps:
         notes.append("Inventory incomplete (" + "; ".join(gaps) + "): a Stable result only covers what could be collected.")
-    suspicious = bool(changes or file_diff["added"] or file_diff["changed"] or threats)
-    return {"detected_at": utc_now(), "status": "Suspicious" if suspicious else "Stable",
-            "confidence": "HIGH" if not suspicious and not gaps else "MEDIUM", "endpoint_changes": changes,
+    # Decide the status by the SEVERITY of what changed, not merely whether anything
+    # changed. A live OS churns constantly (an updater service starting, svchost going
+    # 72->73, a transient background-task host appearing); treating every such change as
+    # "Suspicious" made the agent cry wolf on every run and buried the changes that
+    # actually matter. High-signal events escalate to "Suspicious"; low-signal churn is
+    # reported under a new "Review" tier - still fully visible in endpoint_changes, so
+    # nothing is hidden, it just is not over-alarming.
+    high_signal = False   # -> Suspicious
+    low_signal = False    # -> Review
+    listeners = changes.get("listeners", {})
+    if listeners.get("added"):
+        high_signal = True            # new network exposure
+    if listeners.get("removed"):
+        low_signal = True
+    for key in ("startup", "scheduled_tasks"):
+        block = changes.get(key, {})
+        if block.get("added"):
+            high_signal = True        # new persistence mechanism
+        if block.get("removed") or block.get("changed_count"):
+            low_signal = True
+    for finding in changes.get("services", []):
+        if finding.get("severity") in ("CRITICAL", "HIGH", "MEDIUM"):
+            high_signal = True        # a new service appeared
+        else:
+            low_signal = True         # state flip / removal of an existing service
+    if changes.get("processes"):
+        low_signal = True             # process churn is near-constant on a live OS
+    if file_diff.get("added") or file_diff.get("changed"):
+        high_signal = True            # integrity-relevant file change
+    if file_diff.get("removed"):
+        low_signal = True
+    for finding in threats:
+        if finding.get("severity") in ("CRITICAL", "HIGH", "MEDIUM"):
+            high_signal = True
+        else:
+            low_signal = True
+    if high_signal:
+        status = "Suspicious"
+    elif low_signal:
+        status = "Review"
+        notes.append("Only low-signal churn observed (process/service state changes); "
+                     "typically routine on a live OS - review if unexpected.")
+    else:
+        status = "Stable"
+    return {"detected_at": utc_now(), "status": status,
+            "confidence": "HIGH" if status == "Stable" and not gaps else "MEDIUM",
+            "endpoint_changes": changes,
             "file_changes": file_diff, "indicators": findings, "notes": notes}
 
 

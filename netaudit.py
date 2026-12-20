@@ -184,7 +184,7 @@ COLORS = {"CRITICAL": "\033[1;31m", "HIGH": "\033[31m", "MEDIUM": "\033[33m",
           "LOW": "\033[36m", "INFO": "\033[37m", "ACCENT": "\033[1;36m",
           "SUCCESS": "\033[1;32m", "DIM": "\033[2m"}
 RESET = "\033[0m"
-USE_COLOR = sys.stdout.isatty()
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
 COMMON_PORTS = {
     21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "dns", 80: "http",
@@ -2844,12 +2844,29 @@ SEE ALSO
     g_safety = ap.add_argument_group("Safety")
     g_safety.add_argument("-y", "--yes", action="store_true", help="skip the permission prompt")
 
+    global QUIET, USE_COLOR
+    # --help/--version are handled inside parse_args() and exit BEFORE the normal
+    # USE_COLOR assignment, so decide color from argv + NO_COLOR up front. This makes
+    # `netaudit --help --color never` (and NO_COLOR=1) print without ANSI codes, and keeps
+    # help output deterministic regardless of whether stdout happens to be a tty.
+    _argv = sys.argv[1:]
+    for _i, _tok in enumerate(_argv):
+        if _tok == "--color" and _i + 1 < len(_argv):
+            _val = _argv[_i + 1]
+            USE_COLOR = _val == "always" or (_val == "auto" and sys.stdout.isatty())
+            break
+        if _tok.startswith("--color="):
+            _val = _tok.split("=", 1)[1]
+            USE_COLOR = _val == "always" or (_val == "auto" and sys.stdout.isatty())
+            break
+    if os.environ.get("NO_COLOR"):
+        USE_COLOR = False
+
     if config_defaults:
         ap.set_defaults(**config_defaults)  # CLI flags on sys.argv still override these
     args = ap.parse_args()
     apply_scan_profile(args)
 
-    global QUIET, USE_COLOR
     QUIET = args.quiet
     USE_COLOR = args.color == "always" or (args.color == "auto" and sys.stdout.isatty())
 
