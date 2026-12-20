@@ -164,9 +164,11 @@ def services_from_scan(report):
 def match_cve_advisories(services, advisories):
     """Match caller-supplied product/version records to local advisories.
 
-    Advisory format: {"product": "OpenSSH", "below": "8.0", "cve": "CVE-..."}.
-    Version matching is conservative and numeric; unknown versions never match.
-    """
+    Advisory format: {"product": "OpenSSH", "below": "8.0", "cve": "CVE-..."} and
+    optionally "introduced" (first vulnerable version) and/or "last_affected" (inclusive
+    upper bound). A version is vulnerable only when it is >= introduced (if given) and
+    < below (if given), or <= last_affected (if that is the upper bound). Version matching
+    is conservative and numeric; unknown versions never match."""
     results = []
     for service in services or []:
         product = str(service.get("product") or service.get("service") or "").lower()
@@ -176,16 +178,34 @@ def match_cve_advisories(services, advisories):
             continue
         for advisory in advisories or []:
             wanted = str(advisory.get("product", "")).lower()
-            threshold = _version_tuple(advisory.get("below", ""))
             # Match the product on whole tokens, not as a substring: `wanted in product`
             # let advisory "http" match service "https" and "ssh" match "openssh".
             product_tokens = re.split(r"[^a-z0-9]+", product)
             product_matches = bool(wanted) and (wanted == product or wanted in product_tokens)
-            if product_matches and threshold and _version_lt(current, threshold):
+            if not product_matches:
+                continue
+            intro = _version_tuple(advisory.get("introduced", "")) if advisory.get("introduced") else ()
+            below = _version_tuple(advisory.get("below", "")) if advisory.get("below") else ()
+            last = _version_tuple(advisory.get("last_affected", "")) if advisory.get("last_affected") else ()
+            if intro and not _version_ge(current, intro):
+                continue  # below the version that introduced the flaw - not affected
+            if below:
+                vulnerable = _version_lt(current, below)
+            elif last:
+                vulnerable = _version_le(current, last)
+            else:
+                vulnerable = False  # no upper bound -> cannot claim a range
+            if vulnerable:
+                evidence = f"{product} {version}"
+                if intro:
+                    evidence += f" >= {advisory['introduced']}"
+                if below:
+                    evidence += f" < {advisory['below']}"
+                elif last:
+                    evidence += f" <= {advisory['last_affected']}"
                 results.append({"cve": advisory.get("cve", "unknown"),
                                 "product": product, "version": version,
-                                "evidence": f"{product} {version} < {advisory['below']}",
-                                "confidence": "MEDIUM"})
+                                "evidence": evidence, "confidence": "MEDIUM"})
     return results
 
 
@@ -194,16 +214,26 @@ def _version_tuple(value):
     return tuple(int(item) for item in match[:4]) if match else ()
 
 
-def _version_lt(current, threshold):
-    """Compare two version tuples, right-padding the shorter one with zeros.
+def _version_cmp(a, b):
+    """Compare two version tuples with zero right-padding, returning -1/0/1.
+    Plain tuple compare is wrong: (8,) < (8, 0) is True, so a service reported as "8"
+    would be flagged against an advisory "below 8.0" even though they are the same."""
+    length = max(len(a), len(b))
+    pa = a + (0,) * (length - len(a))
+    pb = b + (0,) * (length - len(b))
+    return (pa > pb) - (pa < pb)
 
-    Plain tuple comparison is wrong here: (8,) < (8, 0) is True in Python, so a
-    service reported as version "8" would be flagged vulnerable against an advisory
-    for "below 8.0" even though they are the same release."""
-    length = max(len(current), len(threshold))
-    padded_current = current + (0,) * (length - len(current))
-    padded_threshold = threshold + (0,) * (length - len(threshold))
-    return padded_current < padded_threshold
+
+def _version_lt(current, threshold):
+    return _version_cmp(current, threshold) < 0
+
+
+def _version_le(current, threshold):
+    return _version_cmp(current, threshold) <= 0
+
+
+def _version_ge(current, threshold):
+    return _version_cmp(current, threshold) >= 0
 
 
 def analyze_dns_observations(observations, approved_resolvers=None):

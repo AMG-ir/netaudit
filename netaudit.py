@@ -2765,10 +2765,18 @@ SEE ALSO
     g_check.add_argument("--integrity-path", action="append", default=[], metavar="PATH",
                      help="file or directory to hash for --advanced-audit; repeatable")
     g_check.add_argument("--advisories", metavar="JSON",
-                      help="local JSON advisory list for --advanced-audit")
+                      help="local JSON advisory list (or a cve_database OSV cache) to match "
+                           "detected service versions against; works with a normal scan and "
+                           "with --advanced-audit")
     g_check.add_argument("--baseline", metavar="JSON",
                       help="a previous --advanced-audit / agent JSON report to diff the "
                            "current file-integrity snapshot against (enables file_integrity.diff)")
+    g_check.add_argument("--local-network", action="store_true",
+                      help="collect read-only local DNS/ARP/DHCP evidence (resolvers, neighbor "
+                           "table incl. IPv6, DHCP server from lease files) and include it in the report")
+    g_check.add_argument("--check-signatures", action="append", default=[], metavar="PATH",
+                      help="verify the digital signature of a file (Windows Authenticode / "
+                           "Linux GPG detached .sig) and include the result; repeatable")
 
     g_report = ap.add_argument_group("Reporting & output")
     g_report.add_argument("-o", "--output", metavar="FILE", help="save JSON report to this file")
@@ -3122,6 +3130,29 @@ SEE ALSO
         if not args.quiet and report["cve_matches"]:
             log(f"\n[*] {len(report['cve_matches'])} advisory/CVE match(es) against detected "
                 f"service versions from --advisories (indicators - verify before acting).")
+
+    # Local network evidence (read-only resolvers / neighbor table incl. IPv6 / DHCP server).
+    # Opt-in via --local-network so a normal scan doesn't shell out unprompted; a failure
+    # here must never abort the scan.
+    if args.local_network:
+        import local_network_audit
+        try:
+            report["local_network"] = local_network_audit.collect_local_network()
+        except Exception as error:  # noqa: BLE001 - evidence collection is best-effort
+            report["local_network"] = {"error": str(error)}
+            log(f"[!] --local-network collection failed: {error}")
+
+    # File signature verification (Windows Authenticode / Linux GPG detached signature).
+    if args.check_signatures:
+        import signature_audit
+        try:
+            report["signature_check"] = signature_audit.verify_paths(args.check_signatures)
+            if not args.quiet:
+                summary = report["signature_check"].get("summary", {})
+                log(f"[*] Signature check: {', '.join(f'{k}={v}' for k, v in summary.items()) or 'none'}")
+        except Exception as error:  # noqa: BLE001
+            report["signature_check"] = {"error": str(error)}
+            log(f"[!] --check-signatures failed: {error}")
 
     changes = []
     if args.history:

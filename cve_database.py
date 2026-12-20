@@ -73,19 +73,34 @@ def osv_to_advisory(vuln, package=None, ecosystem=None):
     fixed_versions = set()
     last_affected_versions = set()
     introduced = None
+    intervals = []
     for item in affected:
         for rng in item.get("ranges") or []:
             if not isinstance(rng, dict):
                 continue
+            # A range's events are an ordered sequence like
+            # [{"introduced":"0"},{"fixed":"1.2.3"},{"introduced":"2.0"},{"fixed":"2.1"}]:
+            # each introduced..fixed (or introduced..last_affected) pair is ONE affected
+            # interval. Treating every fixed as "all versions below are vulnerable" (the
+            # old behavior) would wrongly flag versions BELOW `introduced`.
+            pending_introduced = None
             for event in rng.get("events") or []:
                 if not isinstance(event, dict):
                     continue
-                if "fixed" in event and event["fixed"]:
+                if "introduced" in event:
+                    pending_introduced = str(event["introduced"]) if event.get("introduced") else None
+                    if introduced is None and event.get("introduced"):
+                        introduced = str(event["introduced"])
+                elif "fixed" in event and event["fixed"]:
                     fixed_versions.add(str(event["fixed"]))
-                if "last_affected" in event and event["last_affected"]:
+                    intervals.append({"introduced": pending_introduced,
+                                      "fixed": str(event["fixed"]), "last_affected": None})
+                    pending_introduced = None
+                elif "last_affected" in event and event["last_affected"]:
                     last_affected_versions.add(str(event["last_affected"]))
-                if introduced is None and event.get("introduced"):
-                    introduced = str(event["introduced"])
+                    intervals.append({"introduced": pending_introduced,
+                                      "fixed": None, "last_affected": str(event["last_affected"])})
+                    pending_introduced = None
     versions = []
     for item in affected:
         for version in (item.get("versions") or [])[:500]:
@@ -94,18 +109,19 @@ def osv_to_advisory(vuln, package=None, ecosystem=None):
     return {"id": vuln_id, "summary": vuln.get("summary", ""), "modified": vuln.get("modified"),
             "source": "OSV", "package": name, "ecosystem": eco, "cves": cves,
             "introduced": introduced, "fixed": lowest_fixed,
+            "intervals": intervals,
             "fixed_versions": sorted(fixed_versions, key=_version_key),
             "last_affected_versions": sorted(last_affected_versions, key=_version_key),
             "versions": sorted(set(versions))[:500]}
 
 
 def as_matchable_advisories(database, product=None):
-    """Convert a stored OSV cache into the {product, below, cve} shape the matcher
-    (advanced_audit.match_cve_advisories) consumes.
+    """Convert a stored OSV cache into advisory records the matcher (advanced_audit.
+    match_cve_advisories) consumes.
 
-    Each affected "fixed" boundary becomes one advisory meaning 'vulnerable below that
-    version'. This is the missing link that connects OSV data to detected services;
-    without it the matcher never saw a version. Returns [] for an empty/unknown cache."""
+    Prefers the precise affected INTERVALS (introduced..fixed / introduced..last_affected)
+    so a version below `introduced` is NOT flagged. Falls back to flat fixed versions for
+    older caches that lack intervals. Returns [] for an empty/unknown cache."""
     advisories = database.get("advisories") if isinstance(database, dict) else database
     out = []
     seen = set()
@@ -116,17 +132,24 @@ def as_matchable_advisories(database, product=None):
         if not prod or (product and prod != str(product).lower()):
             continue
         cve_ids = advisory.get("cves") or [advisory.get("id")]
-        fixed_list = advisory.get("fixed_versions") or (
-            [advisory["fixed"]] if advisory.get("fixed") else [])
-        for below in fixed_list:
-            if not below:
+        intervals = advisory.get("intervals")
+        if intervals:
+            bounds = [(iv.get("introduced"), iv.get("fixed"), iv.get("last_affected"))
+                      for iv in intervals if isinstance(iv, dict) and (iv.get("fixed") or iv.get("last_affected"))]
+        else:
+            fixed_list = advisory.get("fixed_versions") or (
+                [advisory["fixed"]] if advisory.get("fixed") else [])
+            bounds = [(advisory.get("introduced"), below, None) for below in fixed_list]
+        for intro, below, last in bounds:
+            if not below and not last:
                 continue
             for cve in cve_ids:
-                key = (prod, below, cve)
+                key = (prod, intro, below, last, cve)
                 if key in seen:
                     continue
                 seen.add(key)
-                out.append({"product": prod, "below": below, "cve": cve,
+                out.append({"product": prod, "introduced": intro, "below": below,
+                            "last_affected": last, "cve": cve,
                             "source": "OSV", "ecosystem": advisory.get("ecosystem")})
     return out
 

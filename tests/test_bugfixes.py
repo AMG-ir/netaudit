@@ -2512,9 +2512,32 @@ class OsvAdvisoryTests(unittest.TestCase):
     def test_as_matchable_advisories_shape_matches_the_matcher(self):
         database = {"schema": 2, "advisories": [cve_database.osv_to_advisory(_OSV_VULN)]}
         advisories = cve_database.as_matchable_advisories(database)
-        self.assertEqual(advisories, [{"product": "example-pkg", "below": "1.2.3",
+        # now carries the introduced lower bound too, so a version BELOW introduced is
+        # not falsely flagged (the reviewer's CVE-accuracy point).
+        self.assertEqual(advisories, [{"product": "example-pkg", "introduced": "0",
+                                       "below": "1.2.3", "last_affected": None,
                                        "cve": "CVE-2024-9999", "source": "OSV",
                                        "ecosystem": "PyPI"}])
+
+    def test_introduced_lower_bound_prevents_false_positive(self):
+        # A range introduced at 2.0, fixed at 2.1: version 1.0 (predates the flaw) must
+        # NOT be flagged, while 2.0.x IS.
+        vuln = {"id": "GHSA-r", "aliases": ["CVE-2024-1"],
+                "affected": [{"package": {"name": "lib", "ecosystem": "PyPI"},
+                              "ranges": [{"events": [{"introduced": "2.0"}, {"fixed": "2.1"}]}]}]}
+        advisories = cve_database.as_matchable_advisories({"advisories": [cve_database.osv_to_advisory(vuln)]})
+        self.assertEqual(advanced_audit.match_cve_advisories([{"product": "lib", "version": "1.0"}], advisories), [])
+        self.assertEqual([m["cve"] for m in advanced_audit.match_cve_advisories(
+            [{"product": "lib", "version": "2.0.5"}], advisories)], ["CVE-2024-1"])
+
+    def test_last_affected_inclusive_upper_bound(self):
+        # last_affected is INCLUSIVE: 1.5 == last_affected is vulnerable; 1.6 is not.
+        vuln = {"id": "GHSA-la", "aliases": ["CVE-2024-2"],
+                "affected": [{"package": {"name": "sock", "ecosystem": "PyPI"},
+                              "ranges": [{"events": [{"introduced": "1.0"}, {"last_affected": "1.5"}]}]}]}
+        advisories = cve_database.as_matchable_advisories({"advisories": [cve_database.osv_to_advisory(vuln)]})
+        self.assertTrue(advanced_audit.match_cve_advisories([{"product": "sock", "version": "1.5"}], advisories))
+        self.assertEqual(advanced_audit.match_cve_advisories([{"product": "sock", "version": "1.6"}], advisories), [])
 
     def test_osv_cache_end_to_end_matches_a_detected_service(self):
         # The whole point: OSV data now reaches the matcher against a detected service.
@@ -2792,6 +2815,19 @@ class DnsQnameTests(unittest.TestCase):
         raw = bytes(12) + b"\x0fgooglecomple"  # length byte says 15 but only 10 present
         self.assertIsNone(packet_capture.parse_dns_query_name(raw))
 
+    def test_parse_dns_query_name_over_tcp(self):
+        # DNS-over-TCP prepends a 2-byte length; the parser must skip it when told.
+        msg = bytes(12) + b"\x06google\x03com\x00" + b"\x00\x01\x00\x01"
+        tcp = b"\x00\x14" + msg
+        self.assertEqual(packet_capture.parse_dns_query_name(tcp, over_tcp=True), "google.com")
+        # without over_tcp the 2-byte prefix shifts everything -> not parsed as google.com
+        self.assertNotEqual(packet_capture.parse_dns_query_name(tcp, over_tcp=False), "google.com")
+
+    def test_build_event_tcp_dns_uses_tcp_framing(self):
+        msg = bytes(12) + b"\x06google\x03com\x00" + b"\x00\x01\x00\x01"
+        ev = packet_capture.build_event("10.0.0.5", "10.0.0.1", 51000, 53, "tcp", 1, raw=b"\x00\x14" + msg)
+        self.assertEqual(ev.get("dns_qname"), "google.com")
+
     def test_build_event_attaches_dns_qname(self):
         raw = bytes(12) + b"\x06google\x03com\x00" + b"\x00\x01\x00\x01"
         event = packet_capture.build_event("10.0.0.5", "10.0.0.1", 51000, 53, "udp", 1, raw=raw)
@@ -2835,6 +2871,20 @@ class ScannerCveConnectionTests(unittest.TestCase):
             self.assertEqual(converted[0]["product"], "example-pkg")
             self.assertEqual(converted[0]["cve"], "CVE-2024-9999")
         self.assertEqual(netaudit.load_advisories(None), [])
+
+
+class CliModuleWiringTests(unittest.TestCase):
+    # The reviewer's P2: local_network_audit and signature_audit existed but were never
+    # called in the main flow. These assert the CLI now invokes them (guarded, opt-in).
+    def test_cli_wires_local_network(self):
+        text = (Path(__file__).resolve().parent.parent / "netaudit.py").read_text(encoding="utf-8")
+        self.assertIn('"--local-network"', text)
+        self.assertIn("local_network_audit.collect_local_network()", text)
+
+    def test_cli_wires_signature_check(self):
+        text = (Path(__file__).resolve().parent.parent / "netaudit.py").read_text(encoding="utf-8")
+        self.assertIn('"--check-signatures"', text)
+        self.assertIn("signature_audit.verify_paths(args.check_signatures)", text)
 
 
 if __name__ == "__main__":
