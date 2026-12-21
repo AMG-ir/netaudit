@@ -138,9 +138,10 @@ def _default_gateways():
             for args in (["route", "print", "0.0.0.0"], ["route", "print", "-6"]):
                 try:
                     out = subprocess.run(args, capture_output=True, text=True,
+                                         encoding="utf-8", errors="replace",
                                          timeout=COMMAND_TIMEOUT).stdout
                     _collect(out, windows=True)
-                except (OSError, subprocess.SubprocessError):
+                except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
                     pass
         else:
             # `ip route` is IPv4; the IPv6 default route needs a separate `ip -6 route`.
@@ -148,11 +149,12 @@ def _default_gateways():
                          ["ip", "-6", "route", "show", "default"]):
                 try:
                     out = subprocess.run(args, capture_output=True, text=True,
+                                         encoding="utf-8", errors="replace",
                                          timeout=COMMAND_TIMEOUT).stdout
                     _collect(out, windows=False)
-                except (OSError, subprocess.SubprocessError):
+                except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
                     pass
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         gateways = set()
     _GATEWAYS = gateways
     _GATEWAYS_AT = time.time()
@@ -234,7 +236,8 @@ def find_rule_handle(address, rule_name=DEFAULT_RULE_NAME, runner=subprocess.run
     address = validate_address(address)
     try:
         result = runner(["nft", "-a", "list", "chain", *_nft_hook()],
-                        capture_output=True, text=True, check=False, timeout=COMMAND_TIMEOUT)
+                        capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        check=False, timeout=COMMAND_TIMEOUT)
     except (OSError, FileNotFoundError, subprocess.TimeoutExpired):
         return None
     try:
@@ -280,11 +283,16 @@ def apply_block(address, enforce=False, runner=subprocess.run):
     if not enforce:
         return {"enforced": False, "command": command, "reason": "dry-run"}
     try:
-        result = runner(command, capture_output=True, text=True, check=False,
-                        shell=False, timeout=COMMAND_TIMEOUT)
+        result = runner(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        check=False, shell=False, timeout=COMMAND_TIMEOUT)
     except subprocess.TimeoutExpired:
         return {"enforced": False, "command": command, "reason": "command-timeout",
                 "detail": f"firewall command exceeded {COMMAND_TIMEOUT}s"}
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        # Missing firewall binary (FileNotFoundError), spawn failure, or an undecodable
+        # stream must degrade to a structured result, never crash the caller.
+        return {"enforced": False, "command": command, "reason": "command-error",
+                "detail": f"{type(error).__name__}: {error}"}
     enforced = {"enforced": result.returncode == 0, "command": command,
                 "returncode": result.returncode, "stderr": result.stderr[-500:]}
     if enforced["enforced"] and platform.system().lower() != "windows":
@@ -307,10 +315,13 @@ def apply_unblock(address, rule_name="NetAudit-IDS-Temporary", handle=None, runn
             return {"enforced": True, "command": None, "reason": "no-matching-rule"}
     command = unblock_command(address, rule_name=rule_name, handle=handle)
     try:
-        result = runner(command, capture_output=True, text=True, check=False,
-                        shell=False, timeout=COMMAND_TIMEOUT)
+        result = runner(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        check=False, shell=False, timeout=COMMAND_TIMEOUT)
     except subprocess.TimeoutExpired:
         return {"enforced": False, "command": command, "reason": "command-timeout"}
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        return {"enforced": False, "command": command, "reason": "command-error",
+                "detail": f"{type(error).__name__}: {error}"}
     return {"enforced": result.returncode == 0, "command": command,
             "returncode": result.returncode, "stderr": result.stderr[-500:]}
 

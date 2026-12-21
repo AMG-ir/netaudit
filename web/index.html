@@ -68,8 +68,48 @@
     .auth-error { min-height:20px; color:var(--red); font-size:12px; margin-top:10px; }
     @keyframes pulse { 50% { opacity:.45; transform:scale(.82); } }
     @media (max-width:980px) { header { flex-wrap:wrap; } .grid { grid-template-columns:1fr; } .panel:first-child { position:static; } }
-    @media (max-width:600px) { main { padding:15px 11px 35px; } header { padding:17px; border-radius:15px; } .cards { grid-template-columns:repeat(2,1fr); } .filters { grid-template-columns:1fr; } .panel { padding:16px; border-radius:14px; } }
-  </style>
+@media (max-width:600px) { main { padding:15px 11px 35px; } header { padding:17px; border-radius:15px; } .cards { grid-template-columns:repeat(2,1fr); } .filters { grid-template-columns:1fr; } .panel { padding:16px; border-radius:14px; } }
+/* Network Topology */
+.topo-controls { display:flex; flex-wrap:wrap; gap:9px; margin:14px 0; }
+.topo-controls input { flex:1 1 220px; margin:0; }
+.topo-wrap { display:grid; grid-template-columns:1fr 260px; gap:14px; }
+@media (max-width:820px) { .topo-wrap { grid-template-columns:1fr; } }
+.topo-stage { position:relative; background:radial-gradient(1200px 600px at 50% -10%, #10233b 0%, #070f1b 60%); border:1px solid #1b2d45; border-radius:14px; height:clamp(440px,62vh,680px); overflow:hidden; }
+.topo-stage:fullscreen { height:100vh; border-radius:0; }
+#topoSvg { width:100%; height:100%; display:block; cursor:grab; touch-action:none; user-select:none; }
+#topoSvg.panning { cursor:grabbing; }
+#topoSvg:fullscreen { width:100vw; height:100vh; }
+.topo-mapctl { position:absolute; top:12px; inset-inline-end:12px; display:flex; flex-direction:column; gap:6px; z-index:3; }
+.topo-mapctl button { width:38px; height:38px; margin:0; padding:0; border-radius:10px; background:#0e1c30e6; border:1px solid #274266; color:#cfe4ff; font-size:16px; line-height:1; cursor:pointer; display:flex; align-items:center; justify-content:center; }
+.topo-mapctl button:hover { background:#163155; border-color:#3a5f8f; }
+.topo-zoomlabel { position:absolute; bottom:12px; inset-inline-start:12px; background:#0e1c30cc; border:1px solid #274266; border-radius:8px; padding:3px 9px; font-size:11px; color:#9fb8d4; z-index:3; }
+.topo-tip { position:absolute; pointer-events:none; z-index:4; background:#0b1828f0; border:1px solid #2f4d75; border-radius:8px; padding:6px 9px; font-size:11.5px; color:#dbeeff; max-width:230px; box-shadow:0 6px 20px #0006; display:none; }
+.topo-tip b { color:#fff; }
+.topo-empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:#5b7699; font-size:13px; text-align:center; padding:20px; }
+.topo-side { display:flex; flex-direction:column; gap:12px; }
+.topo-legend { display:flex; flex-direction:column; gap:8px; background:#0a1422; border:1px solid #21324a; border-radius:12px; padding:12px; }
+.lg { display:flex; align-items:center; gap:9px; font-size:12px; color:#9fb8d4; }
+.dot-node { width:14px; height:14px; border-radius:50%; display:inline-block; flex:0 0 auto; }
+.dot-node.local { background:#22d3ee; box-shadow:0 0 8px #22d3ee88; }
+.dot-node.gateway { background:#f59e0b; border-radius:3px; transform:rotate(45deg); }
+.dot-node.host { background:#3b82f6; }
+.dot-node.observed { background:#8b5cf6; }
+.dot-node.changed { background:#22c55e; box-shadow:0 0 8px #22c55e; }
+.dot-line { width:20px; height:0; border-top:2px solid #64748b; display:inline-block; flex:0 0 auto; }
+.dot-line.observed { border-top:2px solid #8b5cf6; }
+.dot-line.lan { border-top:2px dashed #f59e0b; }
+.topo-stats { display:flex; flex-wrap:wrap; gap:8px; }
+.topo-stats .chip { background:#0a1422; border:1px solid #21324a; border-radius:20px; padding:5px 11px; font-size:12px; color:#b8d2e8; }
+.topo-detail { background:#0a1422; border:1px solid #21324a; border-radius:12px; padding:13px; font-size:12.5px; color:#b8d2e8; min-height:70px; line-height:1.7; }
+.topo-detail .dt-title { font-weight:700; font-size:14px; color:#e6f1ff; margin-bottom:6px; }
+.topo-svg-node { cursor:grab; }
+.topo-svg-node.dragging { cursor:grabbing; }
+.topo-svg-node text { fill:#cfe4ff; font:11px system-ui,Segoe UI,sans-serif; pointer-events:none; paint-order:stroke; stroke:#070f1b; stroke-width:3px; stroke-linejoin:round; }
+.topo-svg-node.dim { opacity:0.18; }
+.topo-svg-node.hit circle.core { stroke:#22d3ee; stroke-width:3; }
+.topo-svg-link { stroke-opacity:0.55; }
+.topo-svg-link.dim { opacity:0.08; }
+</style>
 </head>
 <body>
 <section id="authScreen" class="auth-screen">
@@ -102,6 +142,7 @@
     <button class="tab" data-section="reportsSection" data-click="selectTool">Reports</button>
     <button class="tab" data-section="idsSection" data-click="selectTool">IDS / IPS</button>
     <button class="tab" data-section="agentSection" data-click="selectTool">Agent / CVE</button>
+    <button class="tab" data-section="topologySection" data-click="selectTool">Topology</button>
   </nav>
   <div class="grid">
     <section id="networkSection" class="panel tool-section active">
@@ -187,6 +228,46 @@
       <button data-click="updateCVE">Update OSV Database</button>
       <div id="agentOutput" class="tool-output">No operation has been run yet.</div>
     </section>
+    <section id="topologySection" class="panel tool-section">
+      <h2 id="topologyTitle">Network Topology</h2>
+      <div id="topologyDescription" class="subtle">Graphical map of discovered devices, gateways and observed connections. Build it after a scan; IDS flows add real edges.</div>
+      <div class="topo-controls">
+        <button data-click="rescanTopology" id="topoRescanBtn">Scan &amp; update</button>
+        <button class="secondary" data-click="loadTopology" id="topoRefreshBtn">Reload last scan</button>
+        <input id="topoSearch" type="text" data-input="topoSearch" placeholder="Search IP, vendor, MAC or OS">
+        <button class="secondary" data-click="topoSearch" id="topoSearchBtn">Search</button>
+        <button class="secondary" data-click="saveTopologyBaseline" id="topoSaveBtn">Set as baseline</button>
+      </div>
+      <div id="topoHint" class="subtle" style="margin:-4px 0 10px">The map reflects the latest scan. After connecting a new device, press “Scan &amp; update”.</div>
+      <div class="topo-wrap">
+        <div class="topo-stage">
+          <svg id="topoSvg" viewBox="0 0 900 600" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Network topology graph"></svg>
+          <div class="topo-mapctl">
+            <button data-click="topoZoomIn" title="Zoom in" aria-label="Zoom in">+</button>
+            <button data-click="topoZoomOut" title="Zoom out" aria-label="Zoom out">&minus;</button>
+            <button data-click="topoFit" title="Fit to screen" aria-label="Fit to screen">&#8862;</button>
+            <button data-click="topoReset" title="Reset zoom" aria-label="Reset zoom">&#8634;</button>
+            <button data-click="topoFullscreen" title="Full screen" aria-label="Full screen">&#9974;</button>
+          </div>
+          <div id="topoZoomLabel" class="topo-zoomlabel">100%</div>
+          <div id="topoTip" class="topo-tip"></div>
+          <div id="topoEmpty" class="topo-empty">No topology yet. Run a scan, then press “Refresh map”.</div>
+        </div>
+        <aside class="topo-side">
+          <div class="topo-legend">
+            <span class="lg"><i class="dot-node local"></i><b id="lgLocal">This host</b></span>
+            <span class="lg"><i class="dot-node gateway"></i><b id="lgGateway">Gateway</b></span>
+            <span class="lg"><i class="dot-node host"></i><b id="lgHost">Device</b></span>
+            <span class="lg"><i class="dot-node observed"></i><b id="lgObserved">Observed only</b></span>
+            <span class="lg"><i class="dot-line observed"></i><b id="lgObservedLink">Observed flow</b></span>
+            <span class="lg"><i class="dot-line lan"></i><b id="lgLanLink">Same subnet</b></span>
+            <span class="lg"><i class="dot-node changed"></i><b id="lgChanged">New since baseline</b></span>
+          </div>
+          <div id="topoStats" class="topo-stats"></div>
+          <div id="topoDetail" class="topo-detail">Select a node to see details.</div>
+        </aside>
+      </div>
+    </section>
     <section class="panel">
       <div class="status"><span id="dot" class="dot"></span><div><b id="status">Ready</b><div id="message" class="subtle">Ready to start a scan</div></div></div>
       <div class="progress"><span id="bar"></span></div>
@@ -228,6 +309,20 @@ async function apiFetch(url, options, timeoutMs) {
   finally { if (timerId) clearTimeout(timerId); }
   if (response.status === 401) { showLogin(); throw new Error(t('authRequired')); }
   return response;
+}
+// Parse a JSON API response without ever surfacing a cryptic "not valid JSON" error.
+// A stale backend (no such route) returns a 404 HTML body; we turn that into a clear hint.
+async function readJson(response) {
+  const text = await response.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (e) { data = null; }
+  if (data === null) {
+    throw new Error(response.status >= 400
+      ? t('serverMissing') + ' (' + response.status + ')'
+      : t('error'));
+  }
+  if (!response.ok) throw new Error(data.error || t('serverMissing') + ' (' + response.status + ')');
+  return data;
 }
 function showLogin() { $('authScreen').style.display='grid'; document.querySelector('main').style.display='none'; }
 function showDashboard() { $('authScreen').style.display='none'; document.querySelector('main').style.display='block'; }
@@ -275,7 +370,15 @@ const translations = {
     vendor:'Vendor', os:'OS', services:'سرویس‌ها', fix:'راه‌حل', confidence:'اطمینان', evidence:'شواهد',
     complete:'کامل شد', running:'در حال اسکن', error:'خطا', cancelled:'لغو شد', historical:'گزارش تاریخی', historicalMessage:'نمایش گزارش ذخیره‌شده',
     phaseDiscovery:'در حال کشف هدف‌ها', phaseScanning:'در حال اسکن Hostها', phaseComplete:'اسکن کامل شد', phaseCancelled:'اسکن لغو شد', phaseError:'اسکن با خطا متوقف شد',
-    reconnecting:'در حال اتصال دوباره…', pollFailed:'اتصال به سرور برقرار نشد؛ دوباره تلاش کنید.', reportUnavailable:'گزارش در دسترس نیست؛ صفحه را تازه‌سازی کنید.'
+    reconnecting:'در حال اتصال دوباره…', pollFailed:'اتصال به سرور برقرار نشد؛ دوباره تلاش کنید.', reportUnavailable:'گزارش در دسترس نیست؛ صفحه را تازه‌سازی کنید.',
+    topologyTab:'نقشهٔ شبکه', topologyTitle:'نقشهٔ توپولوژی شبکه',
+    topologyDescription:'نمایش گرافیکی دستگاه‌ها، Gatewayها و ارتباطات مشاهده‌شده. بعد از اسکن بسازید؛ جریان‌های IDS یال واقعی اضافه می‌کنند.',
+    topoSearchPh:'جست‌وجوی IP، Vendor، MAC یا OS', topoRefresh:'به‌روزرسانی نقشه', topoSearchBtn:'جست‌وجو', topoSave:'ثبت به‌عنوان Baseline',
+    topoEmpty:'هنوز نقشه‌ای نیست. یک اسکن اجرا کنید، سپس «به‌روزرسانی نقشه» را بزنید.',
+    lgLocal:'این سیستم', lgGateway:'Gateway', lgHost:'دستگاه', lgObserved:'فقط مشاهده‌شده', lgObservedLink:'جریان مشاهده‌شده', lgLanLink:'هم‌ساب‌نت', lgChanged:'جدید از آخرین Baseline',
+    topoNodes:'گره‌ها', topoEdges:'یال‌ها', topoHosts:'دستگاه', topoGateways:'Gateway', topoObserved:'یال مشاهده‌شده',
+    topoDetailEmpty:'برای دیدن جزئیات روی یک گره کلیک کنید.', topoType:'نوع', topoPorts:'پورت‌ها', topoFindings:'یافته‌ها', topoNone:'—',
+    topoAdded:'گره‌های جدید', topoRemoved:'گره‌های حذف‌شده', topoBaselineSaved:'Baseline ذخیره شد.', topoNoBaseline:'هنوز Baseline ثبت نشده؛ «ثبت به‌عنوان Baseline» را بزنید تا تغییرات مشخص شود.', topoLoading:'در حال ساخت نقشه…', serverMissing:'سرور این مسیر را نمی‌شناسد؛ نسخهٔ داشبورد قدیمی است؟', topoZoomIn:'بزرگ‌نمایی', topoZoomOut:'کوچک‌نمایی', topoFit:'نمایش کامل', topoReset:'بازنشانی زوم', topoFull:'تمام‌صفحه', topoRescan:'اسکن و به‌روزرسانی', topoReload:'بارگذاری آخرین اسکن', topoScanningNow:'در حال اسکن شبکه…', topoScanFailed:'اسکن کامل نشد؛ دوباره امتحان کنید.', topoHint:'نقشه بر پایهٔ آخرین اسکن است. بعد از اتصال دستگاه جدید، «اسکن و به‌روزرسانی» را بزنید.'
   },
   en: {
     brand:'NetAudit Monitor', authSubtitle:'Sign in to the local network monitoring dashboard', passwordPh:'Password', signIn:'Sign in',
@@ -309,7 +412,15 @@ const translations = {
     vendor:'Vendor', os:'OS', services:'Services', fix:'Fix', confidence:'Confidence', evidence:'Evidence',
     complete:'Complete', running:'Scanning', error:'Error', cancelled:'Cancelled', historical:'Historical report', historicalMessage:'Showing a saved report',
     phaseDiscovery:'Discovering targets', phaseScanning:'Scanning hosts', phaseComplete:'Scan completed', phaseCancelled:'Scan cancelled', phaseError:'Scan stopped with an error',
-    reconnecting:'Reconnecting…', pollFailed:'Lost contact with the server; please retry.', reportUnavailable:'Report unavailable; refresh the page.'
+    reconnecting:'Reconnecting…', pollFailed:'Lost contact with the server; please retry.', reportUnavailable:'Report unavailable; refresh the page.',
+    topologyTab:'Topology', topologyTitle:'Network Topology',
+    topologyDescription:'Graphical map of discovered devices, gateways and observed connections. Build it after a scan; IDS flows add real edges.',
+    topoSearchPh:'Search IP, vendor, MAC or OS', topoRefresh:'Refresh map', topoSearchBtn:'Search', topoSave:'Set as baseline',
+    topoEmpty:'No topology yet. Run a scan, then press “Refresh map”.',
+    lgLocal:'This host', lgGateway:'Gateway', lgHost:'Device', lgObserved:'Observed only', lgObservedLink:'Observed flow', lgLanLink:'Same subnet', lgChanged:'New since baseline',
+    topoNodes:'Nodes', topoEdges:'Edges', topoHosts:'Devices', topoGateways:'Gateways', topoObserved:'Observed links',
+    topoDetailEmpty:'Select a node to see details.', topoType:'Type', topoPorts:'Ports', topoFindings:'Findings', topoNone:'—',
+    topoAdded:'Added nodes', topoRemoved:'Removed nodes', topoBaselineSaved:'Baseline saved.', topoNoBaseline:'No baseline yet; press “Set as baseline” to start tracking changes.', topoLoading:'Building map…', serverMissing:'The server does not recognize this path; is the dashboard version outdated?', topoZoomIn:'Zoom in', topoZoomOut:'Zoom out', topoFit:'Fit to screen', topoReset:'Reset zoom', topoFull:'Full screen', topoRescan:'Scan & update', topoReload:'Reload last scan', topoScanningNow:'Scanning the network…', topoScanFailed:'Scan did not complete; please try again.', topoHint:'The map reflects the latest scan. After connecting a new device, press “Scan & update”.'
   }
 };
 function t(key) { return (translations[language] && translations[language][key]) || translations.en[key] || key; }
@@ -325,6 +436,7 @@ async function changePassword() {
 function selectTool(sectionId, button) {
   document.querySelectorAll('.tool-section').forEach(section => section.classList.toggle('active', section.id === sectionId));
   document.querySelectorAll('.tab').forEach(tab => tab.classList.toggle('active', tab === button));
+  if (sectionId === 'topologySection' && !topoData) { loadTopology(); }
 }
 async function runEndpointAudit(advanced) {
   const output = advanced ? $('advancedOutput') : $('endpointOutput');
@@ -394,7 +506,7 @@ function applyLanguage(selected) {
   const checkMap = {udp:'checkUdp',shares:'checkShares',upnp:'checkUpnp',os:'checkOs',mac:'checkMac',creds:'checkCreds',history:'checkHistory',skip:'checkSkip',audit:'checkAudit'};
   document.querySelectorAll('.check').forEach(el => { const input = el.querySelector('input'); const key = input && checkMap[input.id]; el.textContent=''; if (input) el.appendChild(input); el.append(' ' + (key ? t(key) : '')); });
   // Tabs
-  const tabKeys = ['networkTab','endpointTab','advancedTab','reportsTab','idsTab','agentTab'];
+  const tabKeys = ['networkTab','endpointTab','advancedTab','reportsTab','idsTab','agentTab','topologyTab'];
   document.querySelectorAll('.tab').forEach((tab, i) => { if (tabKeys[i]) tab.textContent = t(tabKeys[i]); });
   // Section titles + descriptions + buttons
   $('settingsTitle').textContent = t('settings');
@@ -403,6 +515,19 @@ function applyLanguage(selected) {
   $('reportsTitle').textContent = t('reportsTitle'); $('reportsDescription').textContent = t('reportsDescription');
   $('idsTitle').textContent = t('idsTab'); $('idsDescription').textContent = t('idsDescription');
   $('agentTitle').textContent = t('agentTab'); $('agentDescription').textContent = t('agentDescription');
+  // Topology tab
+  $('topologyTitle').textContent = t('topologyTitle'); $('topologyDescription').textContent = t('topologyDescription');
+  $('topoSearch').placeholder = t('topoSearchPh'); $('topoSearchBtn').textContent = t('topoSearchBtn');
+  const topoRescanBtn = $('topoRescanBtn'); if (topoRescanBtn) topoRescanBtn.textContent = t('topoRescan');
+  $('topoRefreshBtn').textContent = t('topoReload'); $('topoSaveBtn').textContent = t('topoSave');
+  const topoHintEl = $('topoHint'); if (topoHintEl) topoHintEl.textContent = t('topoHint');
+  const topoCtlTitles = { topoZoomIn:'topoZoomIn', topoZoomOut:'topoZoomOut', topoFit:'topoFit', topoReset:'topoReset', topoFullscreen:'topoFull' };
+  Object.keys(topoCtlTitles).forEach(fn => { const b = document.querySelector(`.topo-mapctl [data-click="${fn}"]`); if (b) { b.title = t(topoCtlTitles[fn]); b.setAttribute('aria-label', t(topoCtlTitles[fn])); } });
+  $('lgLocal').textContent = t('lgLocal'); $('lgGateway').textContent = t('lgGateway'); $('lgHost').textContent = t('lgHost');
+  $('lgObserved').textContent = t('lgObserved'); $('lgObservedLink').textContent = t('lgObservedLink'); $('lgLanLink').textContent = t('lgLanLink'); $('lgChanged').textContent = t('lgChanged');
+  if (topoData && topoData.nodes.length) { topoDraw(); }
+  else { const te = $('topoEmpty'); if (te && te.textContent && te.dataset.touched !== '1') te.textContent = t('topoEmpty'); }
+  const td = $('topoDetail'); if (td && !topoData) td.textContent = t('topoDetailEmpty');
   const epBtn = document.querySelector('#endpointSection button'); if (epBtn) epBtn.textContent = t('endpointRun');
   const adBtn = document.querySelector('#advancedSection button'); if (adBtn) adBtn.textContent = t('advancedRun');
   $('idsRuleId').placeholder = t('ruleIdPh'); $('idsThreshold').placeholder = t('thresholdPh');
@@ -466,6 +591,7 @@ async function refresh() {
     $('message').textContent = status.error || status.message || (phaseKey ? t(phaseKey) : t('readyMessage'));
     $('bar').style.width = `${status.progress || 0}%`;
     $('dot').className = `dot ${status.status}`;
+    if (topoAwaitScan) { const te = $('topoEmpty'); if (te) { te.style.display = 'flex'; te.textContent = t('topoScanningNow') + ' ' + Math.round(status.progress || 0) + '%'; } }
     const logText = (status.log || []).join('\n');
     $('activity').dataset.filled = logText ? '1' : '0';
     $('activity').textContent = logText || t('noActivity');
@@ -473,6 +599,7 @@ async function refresh() {
       if (timer) { clearInterval(timer); timer = null; }
       $('start').disabled = false; $('cancel').disabled = true;
       if (status.status === 'complete') await loadReport();
+      if (topoAwaitScan) { topoAwaitScan = false; if (status.status === 'complete') loadTopology(); else { const te = $('topoEmpty'); if (te) { te.style.display = 'flex'; te.textContent = t('topoScanFailed'); } } }
     }
   } catch (error) {
     // A transient failure (server momentarily saturated by a scan, brief network blip)
@@ -523,6 +650,314 @@ async function loadHistory() {
 }
 async function loadHistorical(id) { const data = await (await apiFetch(`/api/history/report?id=${encodeURIComponent(id)}`)).json(); if (data.report) { render(data.report); $('status').textContent=t('historical'); $('message').textContent=t('historicalMessage'); } }
 function escapeHtml(value) { return String(value).replace(/[&<>'"]/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char])); }
+
+// --------------------------------------------------------- Network Topology map
+let topoData = null;
+let topoAwaitScan = false;   // set when a scan was started from the Topology tab
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function topoLayout(nodes, edges, width, height) {
+  // Fruchterman-Reingold style force layout: deterministic circular seeding, bounded
+  // iterations, positions clamped to the viewport. No external library (CSP-safe, offline).
+  const n = nodes.length;
+  const pos = {};
+  const cx = width / 2, cy = height / 2;
+  nodes.forEach((node, i) => {
+    const angle = (i / Math.max(1, n)) * Math.PI * 2;
+    const radius = Math.min(width, height) * 0.32;
+    pos[node.id] = { x: cx + radius * Math.cos(angle), y: cy + radius * Math.sin(angle), vx: 0, vy: 0 };
+  });
+  if (!n) return pos;
+  const k = Math.sqrt((width * height) / n) * 0.85;
+  const iterations = Math.min(300, 80 + n * 3);
+  for (let it = 0; it < iterations; it++) {
+    const temp = 1 - it / iterations;
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const a = pos[nodes[i].id], b = pos[nodes[j].id];
+        let dx = a.x - b.x, dy = a.y - b.y;
+        let dist = Math.sqrt(dx * dx + dy * dy) || 0.01;
+        const force = (k * k) / dist;
+        const fx = (dx / dist) * force, fy = (dy / dist) * force;
+        a.vx += fx; a.vy += fy; b.vx -= fx; b.vy -= fy;
+      }
+    }
+    edges.forEach(e => {
+      const a = pos[e.from], b = pos[e.to];
+      if (!a || !b) return;
+      let dx = a.x - b.x, dy = a.y - b.y;
+      let dist = Math.sqrt(dx * dx + dy * dy) || 0.01;
+      const force = (dist * dist) / k * (e.kind === 'lan' ? 0.7 : 1);
+      const fx = (dx / dist) * force, fy = (dy / dist) * force;
+      a.vx -= fx; a.vy -= fy; b.vx += fx; b.vy += fy;
+    });
+    nodes.forEach(node => {
+      const p = pos[node.id];
+      p.vx += (cx - p.x) * 0.03; p.vy += (cy - p.y) * 0.03;
+      const disp = Math.sqrt(p.vx * p.vx + p.vy * p.vy) || 0.01;
+      const scale = Math.min(disp, 45 * temp + 1) / disp;
+      p.x += p.vx * scale; p.y += p.vy * scale;
+      p.x = Math.max(34, Math.min(width - 34, p.x));
+      p.y = Math.max(34, Math.min(height - 40, p.y));
+      p.vx = 0; p.vy = 0;
+    });
+  }
+  return pos;
+}
+
+// Interactive map state: world coords == viewBox space (900x600). The viewport <g>
+// carries translate/scale so pan+zoom never recompute the (expensive) force layout.
+const WORLD_W = 900, WORLD_H = 600;
+let topoView = null;      // { s, tx, ty }
+let topoSvgBound = false;
+let topoNodeEls = {}, topoLinkEls = [];
+const topoPointers = new Map();
+let topoDrag = null, topoPinch = null, topoMoved = false;
+
+function topoApplyView() {
+  const vp = $('topoViewport'); if (vp && topoView) vp.setAttribute('transform', `translate(${topoView.tx},${topoView.ty}) scale(${topoView.s})`);
+  const zl = $('topoZoomLabel'); if (zl && topoView) zl.textContent = Math.round(topoView.s * 100) + '%';
+}
+function topoClientToVB(evt) {
+  const svg = $('topoSvg'); const pt = svg.createSVGPoint(); pt.x = evt.clientX; pt.y = evt.clientY;
+  const m = svg.getScreenCTM(); if (!m) return { x: WORLD_W / 2, y: WORLD_H / 2 };
+  const p = pt.matrixTransform(m.inverse()); return { x: p.x, y: p.y };
+}
+function topoZoomAt(vx, vy, factor) {
+  if (!topoView) topoView = { s: 1, tx: 0, ty: 0 };
+  const s2 = Math.max(0.3, Math.min(4, topoView.s * factor)); const f = s2 / topoView.s;
+  topoView.tx = vx - f * (vx - topoView.tx); topoView.ty = vy - f * (vy - topoView.ty); topoView.s = s2;
+  topoApplyView();
+}
+function topoZoomIn() { topoZoomAt(WORLD_W / 2, WORLD_H / 2, 1.25); }
+function topoZoomOut() { topoZoomAt(WORLD_W / 2, WORLD_H / 2, 0.8); }
+function topoReset() { topoView = { s: 1, tx: 0, ty: 0 }; topoApplyView(); }
+function topoFit() {
+  const pos = topoData && topoData._pos; if (!pos) return;
+  const ids = Object.keys(pos); if (!ids.length) { topoView = { s: 1, tx: 0, ty: 0 }; topoApplyView(); return; }
+  let minx = 1e9, miny = 1e9, maxx = -1e9, maxy = -1e9;
+  ids.forEach(id => { const p = pos[id]; minx = Math.min(minx, p.x); maxx = Math.max(maxx, p.x); miny = Math.min(miny, p.y); maxy = Math.max(maxy, p.y); });
+  const pad = 70; const bw = (maxx - minx) + pad * 2, bh = (maxy - miny) + pad * 2;
+  const s = Math.max(0.3, Math.min(2.5, Math.min(WORLD_W / bw, WORLD_H / bh)));
+  const cx = (minx + maxx) / 2, cy = (miny + maxy) / 2;
+  topoView = { s, tx: WORLD_W / 2 - s * cx, ty: WORLD_H / 2 - s * cy }; topoApplyView();
+}
+function topoCenterOn(id) {
+  const p = topoData && topoData._pos && topoData._pos[id]; if (!p || !topoView) return;
+  if (topoView.s < 1.2) topoView.s = 1.5;
+  topoView.tx = WORLD_W / 2 - topoView.s * p.x; topoView.ty = WORLD_H / 2 - topoView.s * p.y; topoApplyView();
+}
+function topoFullscreen() {
+  const stage = document.querySelector('.topo-stage'); if (!stage) return;
+  if (document.fullscreenElement) { document.exitFullscreen(); } else if (stage.requestFullscreen) { stage.requestFullscreen(); }
+}
+function topoMoveNode(id, dx, dy) {
+  const p = topoData && topoData._pos && topoData._pos[id]; if (!p) return;
+  p.x += dx; p.y += dy;
+  const el = topoNodeEls[id]; if (el) el.setAttribute('transform', `translate(${p.x},${p.y})`);
+  topoLinkEls.forEach(l => {
+    if (l.from === id) { l.el.setAttribute('x1', p.x); l.el.setAttribute('y1', p.y); }
+    if (l.to === id) { l.el.setAttribute('x2', p.x); l.el.setAttribute('y2', p.y); }
+  });
+}
+function topoPinchState() {
+  const pts = [...topoPointers.values()]; const dx = pts[0].x - pts[1].x, dy = pts[0].y - pts[1].y;
+  return { dist: Math.hypot(dx, dy) || 1, mid: { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 } };
+}
+function topoPointerDown(evt) {
+  const svg = $('topoSvg'); if (!svg || !topoData) return;
+  try { svg.setPointerCapture(evt.pointerId); } catch (e) {}
+  topoPointers.set(evt.pointerId, topoClientToVB(evt));
+  topoMoved = false;
+  if (topoPointers.size === 2) { topoDrag = null; topoPinch = topoPinchState(); return; }
+  const nodeEl = evt.target.closest ? evt.target.closest('.topo-svg-node') : null;
+  if (nodeEl) { topoDrag = { mode: 'node', id: nodeEl.dataset.id, el: nodeEl, lastVB: topoPointers.get(evt.pointerId) }; nodeEl.classList.add('dragging'); }
+  else { topoDrag = { mode: 'pan', lastVB: topoPointers.get(evt.pointerId) }; svg.classList.add('panning'); }
+}
+function topoPointerMove(evt) {
+  if (!topoPointers.has(evt.pointerId)) return;
+  const vb = topoClientToVB(evt); topoPointers.set(evt.pointerId, vb);
+  if (topoPointers.size >= 2) { const st = topoPinchState(); if (topoPinch) { const f = st.dist / (topoPinch.dist || 1); topoZoomAt(st.mid.x, st.mid.y, f); } topoPinch = st; topoMoved = true; return; }
+  if (!topoDrag) return;
+  const dx = vb.x - topoDrag.lastVB.x, dy = vb.y - topoDrag.lastVB.y; topoDrag.lastVB = vb;
+  if (Math.abs(dx) + Math.abs(dy) > 2) topoMoved = true;
+  if (topoDrag.mode === 'pan') { topoView.tx += dx; topoView.ty += dy; topoApplyView(); }
+  else topoMoveNode(topoDrag.id, dx / (topoView.s || 1), dy / (topoView.s || 1));
+}
+function topoPointerUp(evt) {
+  const svg = $('topoSvg');
+  topoPointers.delete(evt.pointerId);
+  if (topoDrag) {
+    if (topoDrag.mode === 'node' && topoDrag.el) topoDrag.el.classList.remove('dragging');
+    else if (svg) svg.classList.remove('panning');
+    topoDrag = null;
+  }
+  if (topoPointers.size < 2) topoPinch = null;
+}
+function topoWheel(evt) { evt.preventDefault(); const vb = topoClientToVB(evt); topoZoomAt(vb.x, vb.y, evt.deltaY < 0 ? 1.15 : 1 / 1.15); }
+function topoShowTip(evt, node) {
+  const tip = $('topoTip'), stage = document.querySelector('.topo-stage'); if (!tip || !stage) return;
+  tip.textContent = '';
+  const b = document.createElement('b'); b.textContent = node.label; tip.appendChild(b);
+  const bits = []; if (node.vendor) bits.push(node.vendor); if (node.os) bits.push(node.os); if (node.type) bits.push(node.type);
+  if (bits.length) tip.appendChild(document.createTextNode(' · ' + bits.join(' · ')));
+  tip.style.display = 'block';
+  const r = stage.getBoundingClientRect();
+  tip.style.left = Math.min(evt.clientX - r.left + 14, r.width - 240) + 'px';
+  tip.style.top = Math.min(evt.clientY - r.top + 14, r.height - 64) + 'px';
+}
+function topoHideTip() { const tip = $('topoTip'); if (tip) tip.style.display = 'none'; }
+function topoBindSvg() {
+  const svg = $('topoSvg'); if (!svg || topoSvgBound) return; topoSvgBound = true;
+  svg.addEventListener('pointerdown', topoPointerDown);
+  svg.addEventListener('pointermove', topoPointerMove);
+  svg.addEventListener('pointerup', topoPointerUp);
+  svg.addEventListener('pointercancel', topoPointerUp);
+  svg.addEventListener('pointerleave', topoPointerUp);
+  svg.addEventListener('wheel', topoWheel, { passive: false });
+  svg.addEventListener('dblclick', evt => { const vb = topoClientToVB(evt); topoZoomAt(vb.x, vb.y, 1.6); });
+}
+
+function topoDraw() {
+  const svg = $('topoSvg'); if (!svg) return;
+  topoBindSvg();
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  const empty = $('topoEmpty');
+  if (!topoData || !topoData.nodes || !topoData.nodes.length) {
+    if (empty) { empty.style.display = 'flex'; empty.textContent = t('topoEmpty'); }
+    $('topoStats').textContent = ''; topoNodeEls = {}; topoLinkEls = []; return;
+  }
+  if (empty) empty.style.display = 'none';
+  const nodes = topoData.nodes, edges = topoData.edges;
+  if (!topoData._pos) topoData._pos = topoLayout(nodes, edges, WORLD_W, WORLD_H);
+  const pos = topoData._pos;
+  if (!topoView) topoFit();
+  const defs = document.createElementNS(SVG_NS, 'defs');
+  const mk = document.createElementNS(SVG_NS, 'marker');
+  mk.setAttribute('id', 'topoArrow'); mk.setAttribute('viewBox', '0 0 10 10'); mk.setAttribute('refX', '8.5'); mk.setAttribute('refY', '5');
+  mk.setAttribute('markerWidth', '6'); mk.setAttribute('markerHeight', '6'); mk.setAttribute('orient', 'auto-start-reverse');
+  const arrow = document.createElementNS(SVG_NS, 'path'); arrow.setAttribute('d', 'M0,0 L10,5 L0,10 z'); arrow.setAttribute('fill', '#8b5cf6');
+  mk.appendChild(arrow); defs.appendChild(mk); svg.appendChild(defs);
+  const vp = document.createElementNS(SVG_NS, 'g'); vp.setAttribute('id', 'topoViewport'); svg.appendChild(vp);
+  const gLinks = document.createElementNS(SVG_NS, 'g'); vp.appendChild(gLinks);
+  topoLinkEls = [];
+  edges.forEach(e => {
+    const a = pos[e.from], b = pos[e.to]; if (!a || !b) return;
+    const line = document.createElementNS(SVG_NS, 'line');
+    line.setAttribute('x1', a.x); line.setAttribute('y1', a.y);
+    line.setAttribute('x2', b.x); line.setAttribute('y2', b.y);
+    line.setAttribute('class', 'topo-svg-link ' + e.kind);
+    line.setAttribute('stroke', e.changed ? '#22c55e' : (e.kind === 'observed' ? '#8b5cf6' : '#f59e0b'));
+    line.setAttribute('stroke-width', e.kind === 'observed' ? '2' : '1.5');
+    if (e.kind === 'lan') line.setAttribute('stroke-dasharray', '6 6');
+    if (e.kind === 'observed') line.setAttribute('marker-end', 'url(#topoArrow)');
+    line.dataset.from = e.from; line.dataset.to = e.to;
+    gLinks.appendChild(line); topoLinkEls.push({ el: line, from: e.from, to: e.to });
+  });
+  const gNodes = document.createElementNS(SVG_NS, 'g'); vp.appendChild(gNodes);
+  topoNodeEls = {};
+  nodes.forEach(node => {
+    const p = pos[node.id]; if (!p) return;
+    const g = document.createElementNS(SVG_NS, 'g');
+    g.setAttribute('class', 'topo-svg-node');
+    g.setAttribute('transform', `translate(${p.x},${p.y})`);
+    g.dataset.id = node.id;
+    const r = node.type === 'gateway' ? 15 : node.type === 'local' ? 14 : 11;
+    let shape;
+    if (node.type === 'gateway') {
+      shape = document.createElementNS(SVG_NS, 'rect');
+      shape.setAttribute('x', -r); shape.setAttribute('y', -r);
+      shape.setAttribute('width', r * 2); shape.setAttribute('height', r * 2);
+      shape.setAttribute('rx', 3); shape.setAttribute('transform', 'rotate(45)');
+      shape.setAttribute('fill', '#f59e0b');
+    } else {
+      shape = document.createElementNS(SVG_NS, 'circle');
+      shape.setAttribute('r', r);
+      shape.setAttribute('fill', node.type === 'local' ? '#22d3ee' : node.type === 'observed' ? '#8b5cf6' : '#3b82f6');
+    }
+    shape.setAttribute('class', 'core');
+    if (node.changed === 'added') { shape.setAttribute('stroke', '#22c55e'); shape.setAttribute('stroke-width', '3'); }
+    g.appendChild(shape);
+    const label = document.createElementNS(SVG_NS, 'text');
+    label.setAttribute('text-anchor', 'middle'); label.setAttribute('dy', r + 15);
+    label.textContent = node.label;
+    g.appendChild(label);
+    g.addEventListener('click', () => { if (!topoMoved) topoSelect(node.id); });
+    g.addEventListener('pointerenter', ev => topoShowTip(ev, node));
+    g.addEventListener('pointermove', ev => { if (!topoDrag) topoShowTip(ev, node); });
+    g.addEventListener('pointerleave', topoHideTip);
+    gNodes.appendChild(g); topoNodeEls[node.id] = g;
+  });
+  topoApplyView();
+  const s = topoData.summary || {};
+  const chips = [['topoNodes', s.nodes], ['topoHosts', s.hosts], ['topoGateways', s.gateways], ['topoEdges', s.edges], ['topoObserved', s.observed]];
+  $('topoStats').innerHTML = chips.map(([key, val]) => `<span class="chip">${escapeHtml(t(key))}: <b>${Number(val) || 0}</b></span>`).join('');
+  topoSearch();
+}
+
+function topoSelect(id) {
+  const node = topoData && topoData.nodes.find(x => x.id === id);
+  if (!node) return;
+  const ports = (node.ports && node.ports.length) ? node.ports.join(', ') : t('topoNone');
+  const detail = $('topoDetail');
+  detail.textContent = '';
+  const title = document.createElement('div'); title.className = 'dt-title'; title.textContent = node.label; detail.appendChild(title);
+  const add = (label, value) => { const row = document.createElement('div'); row.textContent = label + ': ' + value; detail.appendChild(row); };
+  add(t('topoType'), node.type + (node.max_severity ? ' · ' + node.max_severity : ''));
+  add(t('vendor'), node.vendor || t('topoNone'));
+  add(t('os'), node.os || t('topoNone'));
+  add('MAC', node.mac || t('topoNone'));
+  add(t('topoPorts'), ports);
+  add(t('topoFindings'), String(node.findings || 0));
+  if (node.changed === 'added') { const c = document.createElement('div'); c.style.color = '#22c55e'; c.textContent = t('lgChanged'); detail.appendChild(c); }
+}
+
+function topoSearch() {
+  const svg = $('topoSvg'); if (!svg || !topoData) return;
+  const q = ($('topoSearch').value || '').toLowerCase().trim();
+  const matched = new Set();
+  svg.querySelectorAll('.topo-svg-node').forEach(g => {
+    const node = topoData.nodes.find(n => n.id === g.dataset.id);
+    const hay = node ? `${node.id} ${node.vendor || ''} ${node.mac || ''} ${node.os || ''}`.toLowerCase() : '';
+    const hit = !q || hay.includes(q);
+    g.classList.toggle('dim', !!q && !hit);
+    g.classList.toggle('hit', !!q && hit);
+    if (hit) matched.add(g.dataset.id);
+  });
+  svg.querySelectorAll('.topo-svg-link').forEach(line => {
+    const show = !q || (matched.has(line.dataset.from) && matched.has(line.dataset.to));
+    line.classList.toggle('dim', !!q && !show);
+  });
+  if (q && matched.size === 1) topoCenterOn([...matched][0]);
+}
+
+function rescanTopology() {
+  const empty = $('topoEmpty');
+  if (empty) { empty.style.display = 'flex'; empty.textContent = t('topoScanningNow') + ' 0%'; }
+  topoAwaitScan = true;
+  startScan();   // reuse the dashboard scan pipeline; refresh() reloads the map on completion
+}
+
+async function loadTopology() {
+  const empty = $('topoEmpty');
+  if (empty) { empty.style.display = 'flex'; empty.textContent = t('topoLoading'); }
+  try {
+    const data = await readJson(await apiFetch('/api/topology', {}, 15000));
+    topoData = data.topology || { nodes: [], edges: [], summary: {} };
+    topoData._pos = null; topoView = null;   // fresh graph → recompute layout + auto-fit
+    topoDraw();
+  } catch (error) { if (empty) { empty.style.display = 'flex'; empty.textContent = error.message; } }
+}
+
+async function saveTopologyBaseline() {
+  try {
+    const response = await apiFetch('/api/topology/save', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+    const data = await readJson(response);
+    $('topoDetail').textContent = t('topoBaselineSaved');
+    await loadTopology();
+  } catch (error) { $('topoDetail').textContent = error.message; }
+}
+
 fetch('/api/me').then(response => response.json()).then(data => {
   csrfToken = data.csrf_token || '';
   applyLanguage(language); if (data.authenticated) { showDashboard(); if (data.must_change_password) $('passwordPanel').hidden=false; refresh(); loadHistory(); }
@@ -535,12 +970,14 @@ fetch('/api/me').then(response => response.json()).then(data => {
 const ACTIONS = {
   click: {
     changePassword, startScan, cancelScan, saveIDSRule, loadIDS, runAgentSnapshot, updateCVE,
+    loadTopology, saveTopologyBaseline, topoSearch, rescanTopology,
+    topoZoomIn, topoZoomOut, topoFit, topoReset, topoFullscreen,
     selectTool: el => selectTool(el.dataset.section, el),
     runEndpointAudit: el => runEndpointAudit(el.dataset.advanced === 'true'),
     loadHistorical: el => loadHistorical(el.dataset.id)
   },
   change: { applyLanguage: el => applyLanguage(el.value), applyProfileToForm, renderFindings },
-  input: { renderFindings },
+  input: { renderFindings, topoSearch },
   submit: { login: (el, event) => login(event) }
 };
 for (const type of Object.keys(ACTIONS)) {

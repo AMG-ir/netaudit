@@ -99,8 +99,10 @@ def snapshot_files(paths, max_files=5000, info=None):
 
 
 def compare_file_baseline(previous, current):
-    old = {item["path"]: item for item in previous or []}
-    new = {item["path"]: item for item in current or []}
+    # Baselines come from disk and may be hand-edited or truncated: skip records that are
+    # not dicts or lack a path instead of raising KeyError.
+    old = {item["path"]: item for item in (previous or []) if isinstance(item, dict) and item.get("path")}
+    new = {item["path"]: item for item in (current or []) if isinstance(item, dict) and item.get("path")}
     return {
         "added": sorted(set(new) - set(old)),
         "removed": sorted(set(old) - set(new)),
@@ -210,7 +212,9 @@ def match_cve_advisories(services, advisories):
 
 
 def _version_tuple(value):
-    match = re.findall(r"\d+", str(value))
+    # Leading numeric-dotted core only: '1.0.0-rc1' -> (1,0,0), not (1,0,0,1).
+    core = re.search(r"\d+(?:\.\d+)*", str(value or ""))
+    match = re.findall(r"\d+", core.group(0)) if core else []
     return tuple(int(item) for item in match[:4]) if match else ()
 
 

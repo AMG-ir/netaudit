@@ -136,6 +136,25 @@ Support on macOS (best-effort; validate on your own Mac):
 | Firewall enforcement | not supported | no `pf`/`ipfw` backend yet; NetAudit reports `unsupported-platform` |
 | Scheduled cron install / `.deb`/`.rpm` | not applicable | Linux-only |
 
+## MAC vendor lookup (full OUI coverage)
+
+`--mac-lookup` shows each host's vendor from its MAC prefix. A curated OUI table is
+embedded (Apple, Cisco, Huawei, Samsung, TP-Link, Ubiquiti, MikroTik, Hikvision, Dahua,
+DJI, Raspberry Pi, Intel, Google, VMware, Xiaomi, ...). The full IEEE registry has tens
+of thousands of prefixes and is **not** embedded, but you can get complete coverage
+offline by pointing NetAudit at IEEE's `oui.txt`:
+
+```bash
+# Download the IEEE registry once, then export its path (no network at scan time)
+curl -o ~/.netaudit/oui.txt https://standards-oui.ieee.org/oui.txt
+export NETAUDIT_OUI_FILE=~/.netaudit/oui.txt   # optional; also auto-loaded from
+                                               # ~/.netaudit/oui.txt or /usr/share/netaudit/oui.txt
+netaudit 192.168.1.0/24 --mac-lookup
+```
+
+Both IEEE line formats (`00-00-0C (hex) ...` and `00000C (base 16) ...`) are parsed;
+embedded entries are never overwritten. Unknown prefixes show as `Unknown`.
+
 ## Quick start
 
 ```bash

@@ -132,10 +132,95 @@ OUI_VENDORS = {
     "00:80:92": "Silicom", "E8:65:49": "Hikvision", "4C:BD:8F": "Hikvision",
     "28:57:BE": "Hikvision", "BC:AD:28": "Dahua",
     "9C:8E:CD": "Dahua", "00:12:17": "Cisco", "08:00:20": "Sun Microsystems",
+    # --- expanded from curated OUI review (2026) ---
+    "00:00:0C": "Cisco", "00:26:44": "Huawei", "10:86:F4": "Huawei", "28:45:AC": "Huawei",
+    "00:03:93": "Apple", "00:05:02": "Apple", "00:0A:27": "Apple", "00:0A:95": "Apple",
+    "00:0D:93": "Apple", "10:93:E9": "Apple", "10:94:BB": "Apple", "10:CF:0F": "Apple",
+    "3C:1E:B5": "Apple", "FC:9C:A7": "Apple",
+    "00:00:F0": "Samsung", "00:07:AB": "Samsung", "00:12:47": "Samsung", "00:16:32": "Samsung",
+    "00:1A:8A": "Samsung", "00:1D:25": "Samsung", "08:21:EF": "Samsung", "1C:62:B8": "Samsung",
+    "3C:20:F6": "Samsung", "D8:A3:5C": "Samsung", "E4:7C:F9": "Samsung",
+    "00:0A:EB": "TP-Link", "00:14:78": "TP-Link", "00:19:E0": "TP-Link", "00:1D:0F": "TP-Link",
+    "00:27:19": "TP-Link", "08:57:00": "TP-Link", "0C:4B:54": "TP-Link", "10:FE:ED": "TP-Link",
+    "14:75:90": "TP-Link", "14:D8:64": "TP-Link", "14:E6:E4": "TP-Link", "1C:3B:F3": "TP-Link",
+    "1C:44:19": "TP-Link", "8C:90:2D": "TP-Link", "90:9A:4A": "TP-Link", "90:AE:1B": "TP-Link",
+    "00:27:22": "Ubiquiti", "04:18:D6": "Ubiquiti", "18:E8:29": "Ubiquiti", "24:5A:4C": "Ubiquiti",
+    "28:70:4E": "Ubiquiti", "44:D9:E7": "Ubiquiti", "60:22:32": "Ubiquiti", "68:72:51": "Ubiquiti",
+    "00:0C:42": "MikroTik", "08:55:31": "MikroTik", "18:FD:74": "MikroTik", "2C:C8:1B": "MikroTik",
+    "48:8F:5A": "MikroTik", "48:A9:8A": "MikroTik", "64:D1:54": "MikroTik", "74:4D:28": "MikroTik",
+    "78:9A:18": "MikroTik", "C4:AD:34": "MikroTik", "D4:01:C3": "MikroTik", "E4:8D:8C": "MikroTik",
+    "F4:1E:57": "MikroTik",
+    "E4:D5:8B": "Hikvision", "C8:A7:02": "Hikvision", "08:54:11": "Hikvision", "08:A1:89": "Hikvision",
+    "08:CC:81": "Hikvision", "24:0F:9B": "Hikvision", "24:32:AE": "Hikvision", "F8:4D:FC": "Hikvision",
+    "AC:61:1E": "DJI",
+    "28:CD:C1": "Raspberry Pi Foundation", "D8:3A:DD": "Raspberry Pi Foundation",
+    "2C:CF:67": "Raspberry Pi Foundation", "88:A2:9E": "Raspberry Pi Foundation",
 }
 
 
+def load_oui_file(path):
+    """Merge an IEEE/wireshark-style OUI registry file (oui.txt) into OUI_VENDORS.
+
+    The built-in table is a small curated subset; the full IEEE registry has tens of
+    thousands of prefixes and is not embedded. Downloading IEEE's oui.txt and pointing
+    NETAUDIT_OUI_FILE at it (or placing it at ~/.netaudit/oui.txt or
+    /usr/share/netaudit/oui.txt) gives complete vendor coverage - offline, no network
+    calls at scan time. Accepts both IEEE line formats:
+        00-00-0C   (hex)        CISCO SYSTEMS, INC.
+        00000C     (base 16)    CISCO SYSTEMS, INC.
+    Malformed lines are skipped; existing curated entries are not overwritten.
+    Returns the number of prefixes added (0 if the file is missing/unreadable)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except OSError:
+        return 0
+    added = 0
+    line_re = re.compile(
+        r"\s*([0-9A-Fa-f]{2}[-:][0-9A-Fa-f]{2}[-:][0-9A-Fa-f]{2}|[0-9A-Fa-f]{6})\s*"
+        r"\((?:hex|base 16)\)\s*(.+)")
+    for line in text.splitlines():
+        match = line_re.match(line)
+        if not match:
+            continue
+        digits = re.sub(r"[^0-9A-Fa-f]", "", match.group(1)).upper()
+        if len(digits) != 6:
+            continue
+        prefix = ":".join(digits[i:i + 2] for i in (0, 2, 4))
+        vendor = match.group(2).strip()
+        if vendor and prefix not in OUI_VENDORS:
+            OUI_VENDORS[prefix] = vendor
+            added += 1
+    return added
+
+
+_OUI_LOADED = False
+
+
+def _ensure_oui_loaded():
+    """Load an external OUI file once, lazily, if one is configured or present.
+    Opt-in and offline: does nothing unless the file exists."""
+    global _OUI_LOADED
+    if _OUI_LOADED:
+        return
+    _OUI_LOADED = True
+    path = os.environ.get("NETAUDIT_OUI_FILE")
+    if not path:
+        home = os.path.expanduser("~")
+        for candidate in (os.path.join(home, ".netaudit", "oui.txt"),
+                          "/usr/share/netaudit/oui.txt"):
+            if os.path.isfile(candidate):
+                path = candidate
+                break
+    if path:
+        try:
+            load_oui_file(path)
+        except OSError:
+            pass
+
+
 def mac_vendor(mac):
+    _ensure_oui_loaded()
     prefix = mac.upper()[0:8]
     return OUI_VENDORS.get(prefix, "Unknown")
 
@@ -861,6 +946,7 @@ def check_tls(ip, port, timeout, add):
 
 
 def check_ftp_anon(ip, port, timeout, add, shares):
+    ftp = None
     try:
         ftp = ftplib.FTP()
         ftp.connect(ip, port, timeout=timeout)
@@ -882,6 +968,15 @@ def check_ftp_anon(ip, port, timeout, add, shares):
         # Anonymous-FTP probe is best-effort: any protocol/network failure simply
         # means "anonymous login could not be confirmed", never a scan abort.
         pass
+    finally:
+        # The common path is login() raising error_perm (anonymous rejected); without
+        # this the connected socket leaks once per open-FTP host. close() is idempotent
+        # after quit(), so the success path is unaffected.
+        if ftp is not None:
+            try:
+                ftp.close()
+            except OSError:
+                pass
 
 
 _sp = subprocess
@@ -1945,7 +2040,13 @@ def load_history(path):
         return {}
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        # Valid JSON that is not an object ([] / null / 42) is treated as corrupt here:
+        # returning it as-is would crash the next diff/update with AttributeError.
+        if not isinstance(data, dict):
+            log(f"[!] History file {path} is not a JSON object; starting fresh.")
+            return {}
+        return data
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
         # Corrupt (not merely missing) history: save a copy before returning {},
         # otherwise the next save_history() overwrites it and the user's data is
@@ -2367,6 +2468,18 @@ def severity_rank(severity):
         return SEV_ORDER.index(severity)
     except ValueError:
         return 0
+
+
+def compute_exit_worst(hosts):
+    """Return 'CRITICAL' / 'HIGH' / None for the exit code, from the FULL findings.
+    Must be called BEFORE filter_report_findings so --min-severity cannot change it."""
+    for h in hosts:
+        if any(f["severity"] == "CRITICAL" for f in h["findings"]):
+            return "CRITICAL"
+    for h in hosts:
+        if any(f["severity"] == "HIGH" for f in h["findings"]):
+            return "HIGH"
+    return None
 
 
 def filter_report_findings(report, minimum_severity):
@@ -3203,6 +3316,10 @@ SEE ALSO
         security_audit.audit_report(report, changes,
                                     ignore_predicate(ignore_global_ports, ignore_host_ports))
         log(paint("ACCENT", "[*] Safe white-hat audit evidence attached (detection only)."))
+    # Exit code must reflect the true worst HIGH-or-above finding, so compute it from the
+    # FULL findings BEFORE filter_report_findings strips anything below --min-severity.
+    # (Otherwise `--min-severity CRITICAL` would remove HIGH findings and wrongly exit 0.)
+    exit_worst = compute_exit_worst(hosts)
     filter_report_findings(report, args.min_severity)
     print_report(report)
 
@@ -3259,22 +3376,11 @@ SEE ALSO
     #   2 = at least one CRITICAL finding
     #   3 = at least one HIGH finding (no CRITICAL)
     # (plain errors like a bad --ports value already exit 1 via sys.exit(str) above)
-    worst = None
-    for h in hosts:
-        for f in h["findings"]:
-            if f["severity"] == "CRITICAL":
-                worst = "CRITICAL"
-                break
-        if worst == "CRITICAL":
-            break
-    if worst != "CRITICAL":
-        for h in hosts:
-            if any(f["severity"] == "HIGH" for f in h["findings"]):
-                worst = "HIGH"
-                break
-    if worst == "CRITICAL":
+    # exit_worst was computed above from the pre-filter findings, so --min-severity
+    # cannot change the exit code.
+    if exit_worst == "CRITICAL":
         return 2
-    if worst == "HIGH":
+    if exit_worst == "HIGH":
         return 3
     return 0
 

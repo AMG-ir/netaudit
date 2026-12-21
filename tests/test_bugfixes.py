@@ -3053,5 +3053,352 @@ class MacOSSupportTests(unittest.TestCase):
         self.assertEqual(r["reason"], "unsupported-platform")
 
 
+class OuiVendorTests(unittest.TestCase):
+    def test_expanded_prefixes_resolve(self):
+        self.assertEqual(netaudit.mac_vendor("00:00:0C:11:22:33"), "Cisco")
+        self.assertEqual(netaudit.mac_vendor("AC:61:1E:00:00:01"), "DJI")
+        self.assertEqual(netaudit.mac_vendor("10:86:F4:AA:BB:CC"), "Huawei")
+        self.assertEqual(netaudit.mac_vendor("00:0C:42:00:00:01"), "MikroTik")
+
+    def test_load_oui_file_parses_ieee_formats(self):
+        with tempfile.TemporaryDirectory() as d:
+            oui = Path(d) / "oui.txt"
+            oui.write_text(
+                "00-00-0C   (hex)        CISCO SYSTEMS, INC.\n"
+                "00000C     (base 16)        CISCO SYSTEMS, INC.\n"
+                "AA-BB-CC   (hex)        ACME WIDGETS LTD\n"
+                "AABBCC     (base 16)        ACME WIDGETS LTD\n"
+                "garbage line that is not an oui\n",
+                encoding="utf-8")
+            before = len(netaudit.OUI_VENDORS)
+            added = netaudit.load_oui_file(str(oui))
+            self.assertGreaterEqual(added, 1)  # AA:BB:CC is new; 00:00:0C already curated
+            self.assertEqual(netaudit.OUI_VENDORS.get("AA:BB:CC"), "ACME WIDGETS LTD")
+            # existing curated entry must NOT be overwritten by the file
+            self.assertEqual(netaudit.OUI_VENDORS["00:00:0C"], "Cisco")
+            netaudit.OUI_VENDORS.pop("AA:BB:CC", None)  # don't leak into other tests
+
+    def test_mac_vendor_lazy_loads_env_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            oui = Path(d) / "oui.txt"
+            oui.write_text("DD-EE-FF   (hex)        LAZY TEST CORP\n", encoding="utf-8")
+            netaudit._OUI_LOADED = False
+            netaudit.OUI_VENDORS.pop("DD:EE:FF", None)
+            try:
+                with patch.dict(os.environ, {"NETAUDIT_OUI_FILE": str(oui)}):
+                    self.assertEqual(netaudit.mac_vendor("DD:EE:FF:00:00:01"), "LAZY TEST CORP")
+            finally:
+                netaudit.OUI_VENDORS.pop("DD:EE:FF", None)
+                netaudit._OUI_LOADED = False
+
+
+class TopologyMapperTests(unittest.TestCase):
+    """Network Topology Mapper backend: nodes/edges from scan + IDS, gateway links, diff."""
+
+    REPORT = {"hosts": [
+        {"ip": "192.168.1.10", "mac": "AA:BB:CC:DD:EE:01", "vendor": "Apple",
+         "services": {"443": {}, "80": {}}, "findings": [{"severity": "HIGH"}, {"severity": "LOW"}],
+         "os_guess": {"guess": "iOS"}},
+        {"ip": "192.168.1.20", "services": {"22": {}}, "findings": []},
+    ]}
+    ALERTS = [
+        {"source": "192.168.1.10", "rule_id": "NET-PORT-SWEEP", "severity": "HIGH",
+         "evidence": {"destination": "192.168.1.50"}},
+        {"source": "10.0.0.9", "rule_id": "AUTH-BRUTE-FORCE", "severity": "HIGH",
+         "evidence": {"destination": "192.168.1.20:22"}},
+    ]
+
+    def test_nodes_from_scan_gateway_and_local(self):
+        t = web_monitor.build_topology(self.REPORT, [], ["192.168.1.1"], "192.168.1.5")
+        byid = {n["id"]: n for n in t["nodes"]}
+        self.assertEqual(byid["192.168.1.1"]["type"], "gateway")
+        self.assertEqual(byid["192.168.1.5"]["type"], "local")
+        self.assertEqual(byid["192.168.1.10"]["type"], "host")
+        self.assertEqual(byid["192.168.1.10"]["vendor"], "Apple")
+        self.assertEqual(byid["192.168.1.10"]["ports"], [80, 443])
+        self.assertEqual(byid["192.168.1.10"]["max_severity"], "HIGH")
+
+    def test_observed_edges_from_ids(self):
+        t = web_monitor.build_topology(self.REPORT, self.ALERTS, ["192.168.1.1"], None)
+        observed = {(e["from"], e["to"]) for e in t["edges"] if e["kind"] == "observed"}
+        self.assertIn(("192.168.1.10", "192.168.1.50"), observed)
+        # brute-force destination '192.168.1.20:22' must be normalized to the IP
+        self.assertIn(("10.0.0.9", "192.168.1.20"), observed)
+        # 192.168.1.50 (only seen in IDS) becomes an observed node
+        self.assertIn("192.168.1.50", {n["id"] for n in t["nodes"]})
+
+    def test_gateway_lan_links_same_subnet(self):
+        t = web_monitor.build_topology(self.REPORT, [], ["192.168.1.1"], None)
+        lan = {(e["from"], e["to"]) for e in t["edges"] if e["kind"] == "lan"}
+        self.assertIn(("192.168.1.1", "192.168.1.10"), lan)
+        self.assertIn(("192.168.1.1", "192.168.1.20"), lan)
+
+    def test_diff_marks_added_and_removed(self):
+        t = web_monitor.build_topology(self.REPORT, [], ["192.168.1.1"], None)
+        baseline = {"nodes": [{"id": "192.168.1.10", "type": "host"},
+                              {"id": "192.168.1.99", "type": "host"},
+                              {"id": "192.168.1.1", "type": "gateway"}],
+                    "edges": [{"from": "192.168.1.1", "to": "192.168.1.10", "kind": "lan"}]}
+        d = web_monitor.diff_topology(t, baseline)
+        self.assertTrue(d["changes"]["has_baseline"])
+        self.assertIn("192.168.1.20", d["changes"]["added_nodes"])
+        self.assertIn("192.168.1.99", d["changes"]["removed_nodes"])
+        self.assertIn(["192.168.1.1", "192.168.1.20"], d["changes"]["added_edges"])
+
+    def test_no_report_yields_empty_but_valid(self):
+        t = web_monitor.build_topology(None, None, None, None)
+        self.assertEqual(t["nodes"], [])
+        self.assertEqual(t["edges"], [])
+        self.assertEqual(t["summary"]["nodes"], 0)
+
+    def test_clean_ip_variants(self):
+        self.assertEqual(web_monitor._topology_clean_ip("10.0.0.5:445"), "10.0.0.5")
+        self.assertEqual(web_monitor._topology_clean_ip("[::1]:6379"), "::1")
+        self.assertEqual(web_monitor._topology_clean_ip("fe80::1%eth0"), "fe80::1")
+        self.assertIsNone(web_monitor._topology_clean_ip("garbage"))
+
+
+class TopologyApiTests(unittest.TestCase):
+    """End-to-end: the dashboard /api/topology route is wired, auth-gated and returns a
+    well-formed graph; /api/topology/save establishes a baseline."""
+
+    def _server(self):
+        import http.client, threading
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
+        tmp = tempfile.mkdtemp(); root = Path(tmp).resolve()
+        patches = []
+        for target, value in (("AUTH_FILE", root / "auth.json"), ("WEB_DATA_DIR", root / "web-data"),
+                              ("IDS_DB", root / "ids.sqlite3"), ("STATE_DIR", root),
+                              ("TOPOLOGY_BASELINE_FILE", root / "topology-baseline.json"),
+                              ("INTEGRITY_ROOTS", []), ("SECURE_COOKIES", False)):
+            p = patch.object(web_monitor, target, value); p.start(); patches.append(p)
+        os.makedirs(root / "web-data", exist_ok=True)
+        web_monitor.write_auth_record("pw-for-topo")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), web_monitor.MonitorHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, patches, http.client
+
+    def _req(self, client_mod, port, method, path, cookie, body=None):
+        import json as _json
+        conn = client_mod.HTTPConnection("127.0.0.1", port, timeout=20)
+        headers = {"Cookie": cookie}
+        data = None
+        if body is not None:
+            data = _json.dumps(body); headers["Content-Type"] = "application/json"
+        conn.request(method, path, data, headers)
+        r = conn.getresponse(); payload = r.read().decode(); conn.close()
+        return r.status, payload
+
+    def test_topology_endpoint_returns_graph_and_saves_baseline(self):
+        from unittest.mock import patch
+        server, patches, client_mod = self._server()
+        old_report = web_monitor.STATE.get("report")
+        try:
+            port = server.server_address[1]
+            conn = client_mod.HTTPConnection("127.0.0.1", port, timeout=20)
+            conn.request("POST", "/api/login", json.dumps({"password": "pw-for-topo"}),
+                         {"Content-Type": "application/json"})
+            r = conn.getresponse(); hdr = dict(r.getheaders()); r.read(); conn.close()
+            cookie = hdr["Set-Cookie"].split(";")[0]
+            csrf = json.loads(self._req(client_mod, port, "GET", "/api/me", cookie)[1])["csrf_token"]
+            web_monitor.STATE["report"] = TopologyMapperTests.REPORT
+            with patch.object(firewall_adapters, "_default_gateways", return_value={"192.168.1.1"}), \
+                 patch.object(netaudit, "detect_local_ip", return_value="192.168.1.5"):
+                status, body = self._req(client_mod, port, "GET", "/api/topology", cookie)
+                self.assertEqual(status, 200)
+                topo = json.loads(body)["topology"]
+                ids = {n["id"] for n in topo["nodes"]}
+                self.assertIn("192.168.1.10", ids)
+                self.assertIn("192.168.1.1", ids)
+                self.assertFalse(topo["changes"]["has_baseline"])
+                # save baseline (write endpoints need CSRF)
+                conn = client_mod.HTTPConnection("127.0.0.1", port, timeout=20)
+                conn.request("POST", "/api/topology/save", "{}",
+                             {"Cookie": cookie, "Content-Type": "application/json", "X-CSRF-Token": csrf})
+                r = conn.getresponse(); r.read(); conn.close()
+                self.assertEqual(r.status, 200)
+                _, body2 = self._req(client_mod, port, "GET", "/api/topology", cookie)
+                self.assertTrue(json.loads(body2)["topology"]["changes"]["has_baseline"])
+        finally:
+            web_monitor.STATE["report"] = old_report
+            server.shutdown(); server.server_close()
+            for p in patches:
+                p.stop()
+
+    def test_topology_requires_auth(self):
+        server, patches, client_mod = self._server()
+        try:
+            port = server.server_address[1]
+            status, _ = self._req(client_mod, port, "GET", "/api/topology", "")
+            self.assertIn(status, (401, 403))  # not reachable without a session
+        finally:
+            server.shutdown(); server.server_close()
+            for p in patches:
+                p.stop()
+
+
+    def test_topology_reflects_newly_scanned_device(self):
+        # The reported complaint: a device joined the LAN and "Refresh" showed nothing.
+        # The map is built from the latest scan report, so once a scan discovers the
+        # phone it must appear. This locks that data contract end-to-end via HTTP.
+        from unittest.mock import patch
+        server, patches, client_mod = self._server()
+        old_report = web_monitor.STATE.get("report")
+        try:
+            port = server.server_address[1]
+            conn = client_mod.HTTPConnection("127.0.0.1", port, timeout=20)
+            conn.request("POST", "/api/login", json.dumps({"password": "pw-for-topo"}),
+                         {"Content-Type": "application/json"})
+            r = conn.getresponse(); hdr = dict(r.getheaders()); r.read(); conn.close()
+            cookie = hdr["Set-Cookie"].split(";")[0]
+            with patch.object(firewall_adapters, "_default_gateways", return_value={"192.168.1.1"}), \
+                 patch.object(netaudit, "detect_local_ip", return_value="192.168.1.2"):
+                web_monitor.STATE["report"] = {"hosts": [
+                    {"ip": "192.168.1.10", "services": {}, "findings": []}]}
+                ids = {n["id"] for n in json.loads(self._req(client_mod, port, "GET", "/api/topology", cookie)[1])["topology"]["nodes"]}
+                self.assertNotIn("192.168.1.55", ids)  # phone not yet scanned
+                # A fresh scan discovers the phone:
+                web_monitor.STATE["report"] = {"hosts": [
+                    {"ip": "192.168.1.10", "services": {}, "findings": []},
+                    {"ip": "192.168.1.55", "mac": "F4:83:E1:00:00:05", "services": {}, "findings": []}]}
+                ids2 = {n["id"] for n in json.loads(self._req(client_mod, port, "GET", "/api/topology", cookie)[1])["topology"]["nodes"]}
+                self.assertIn("192.168.1.55", ids2)  # now it shows up
+        finally:
+            web_monitor.STATE["report"] = old_report
+            server.shutdown(); server.server_close()
+            for p in patches:
+                p.stop()
+
+
+class ModuleBugfixTests(unittest.TestCase):
+    """R23: bugs found by a full-module read-through, each confirmed on live code first."""
+
+    # --- W1: bare IPv6 must not be mistaken for an :port suffix -------------------
+    def test_topology_clean_ip_handles_bare_ipv6(self):
+        self.assertEqual(web_monitor._topology_clean_ip("2001:db8::1"), "2001:db8::1")
+        self.assertEqual(web_monitor._topology_clean_ip("::1"), "::1")
+        self.assertEqual(web_monitor._topology_clean_ip("fe80::1%eth0"), "fe80::1")
+        self.assertEqual(web_monitor._topology_clean_ip("[::1]:6379"), "::1")
+        self.assertEqual(web_monitor._topology_clean_ip("10.0.0.5:445"), "10.0.0.5")
+        self.assertEqual(web_monitor._topology_clean_ip("2001:db8::a"), "2001:db8::a")
+        self.assertIsNone(web_monitor._topology_clean_ip("not-an-ip"))
+
+    def test_build_topology_keeps_ipv6_observed_edge(self):
+        alerts = [{"source": "2001:db8::1", "rule_id": "X", "severity": "HIGH",
+                   "evidence": {"destination": "2001:db8::2"}}]
+        topo = web_monitor.build_topology({"hosts": []}, alerts, [], None)
+        pairs = {(e["from"], e["to"]) for e in topo["edges"]}
+        self.assertIn(("2001:db8::1", "2001:db8::2"), pairs)
+
+    # --- E2 / F1: firewall subprocess must never crash the caller -----------------
+    def test_apply_block_missing_binary_returns_structured_error(self):
+        def boom(*a, **k):
+            raise FileNotFoundError(2, "nft not found")
+        with patch.object(firewall_adapters, "_platform_supported", return_value=True), \
+             patch.object(firewall_adapters, "is_protected_address", return_value=False):
+            res = firewall_adapters.apply_block("8.8.8.8", enforce=True, runner=boom)
+        self.assertIsInstance(res, dict)
+        self.assertFalse(res["enforced"])
+        self.assertEqual(res["reason"], "command-error")
+
+    def test_default_gateways_survives_decode_error(self):
+        def boom(*a, **k):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte")
+        old = (firewall_adapters._GATEWAYS, firewall_adapters._GATEWAYS_AT)
+        try:
+            firewall_adapters._GATEWAYS = None
+            with patch.object(firewall_adapters.platform, "system", return_value="Linux"), \
+                 patch.object(firewall_adapters.subprocess, "run", boom):
+                self.assertIsInstance(firewall_adapters._default_gateways(), set)
+        finally:
+            firewall_adapters._GATEWAYS, firewall_adapters._GATEWAYS_AT = old
+
+    # --- I1: telnet/FTP signature ports must be metadata-bearing ------------------
+    def test_content_signature_ports_are_metadata_ports(self):
+        needed = set()
+        for rule in ids_signatures.SIGNATURES:
+            if rule.get("pattern"):           # content rules need the payload bytes
+                needed.update(rule["ports"])
+        self.assertTrue(needed <= set(packet_capture.METADATA_PORTS),
+                        f"signature ports not captured: {needed - set(packet_capture.METADATA_PORTS)}")
+
+    def test_build_event_attaches_metadata_on_telnet_port(self):
+        ev = packet_capture.build_event("10.0.0.1", "10.0.0.2", 23, 50000, "tcp", 1.0,
+                                        raw=b"login: ")
+        self.assertIn("metadata", ev)
+
+    # --- N2: non-object history JSON is treated as empty, not a crash -------------
+    def test_load_history_rejects_non_object_json(self):
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "hist.json")
+        for content in ("[]", "null", "42"):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+            self.assertEqual(netaudit.load_history(path), {})
+
+    # --- N3: --min-severity must not change the exit code -------------------------
+    def test_compute_exit_worst_uses_full_findings(self):
+        hosts = [{"findings": [{"severity": "HIGH"}]}]
+        self.assertEqual(netaudit.compute_exit_worst(hosts), "HIGH")
+        # The filter would strip HIGH when min-severity is CRITICAL, which is exactly
+        # why the exit code is computed before filtering.
+        netaudit.filter_report_findings({"hosts": hosts}, "CRITICAL")
+        self.assertEqual(hosts[0]["findings"], [])
+
+    def test_compute_exit_worst_critical(self):
+        self.assertEqual(netaudit.compute_exit_worst([{"findings": [{"severity": "CRITICAL"}]}]), "CRITICAL")
+        self.assertIsNone(netaudit.compute_exit_worst([{"findings": [{"severity": "LOW"}]}]))
+
+    # --- N4: anonymous-FTP probe closes its socket even when login fails ----------
+    def test_check_ftp_anon_closes_socket_on_login_failure(self):
+        made = []
+        class FakeFTP:
+            def __init__(self): self.closed = False
+            def connect(self, *a, **k): pass
+            def login(self, *a, **k): raise netaudit.ftplib.error_perm("530 denied")
+            def quit(self): pass
+            def close(self): self.closed = True
+        def factory():
+            f = FakeFTP(); made.append(f); return f
+        with patch.object(netaudit.ftplib, "FTP", factory):
+            netaudit.check_ftp_anon("1.2.3.4", 21, 1, lambda *a: None, [])
+        self.assertTrue(made and made[0].closed)
+
+    # --- A1: pre-release/build digits must not inflate the version core -----------
+    def test_version_key_ignores_prerelease_digits(self):
+        self.assertEqual(cve_database._version_key("1.0.0-rc1"), cve_database._version_key("1.0.0"))
+        self.assertEqual(cve_database._version_key("1.0.0+build5"), (1, 0, 0))
+        self.assertLess(cve_database._version_key("1.0.0"), cve_database._version_key("1.0.1"))
+        self.assertEqual(advanced_audit._version_tuple("2.0.0-rc1"), (2, 0, 0))
+        self.assertEqual(advanced_audit._version_tuple("v1.2.3"), (1, 2, 3))
+
+    # --- A2: malformed OSV record (versions is a mapping) must not crash ----------
+    def test_osv_to_advisory_versions_not_a_list(self):
+        vuln = {"id": "GHSA-x", "summary": "s", "affected": [
+            {"package": {"name": "p", "ecosystem": "PyPI"}, "versions": {"a": 1}, "ranges": []}]}
+        rec = cve_database.osv_to_advisory(vuln)
+        self.assertIsInstance(rec, dict)
+        self.assertEqual(rec["versions"], [])
+
+    # --- A3: a non-object OSV response body must not crash update_osv_query -------
+    def test_update_osv_query_non_object_payload(self):
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"[]"   # valid JSON but a list, not an object
+        tmp = tempfile.mkdtemp()
+        with patch.object(cve_database.urllib.request, "urlopen", lambda *a, **k: Resp()):
+            db = cve_database.update_osv_query(os.path.join(tmp, "db.json"), "somepkg", "PyPI")
+        self.assertIsInstance(db, dict)
+
+    # --- A6: a baseline record missing 'path' must be skipped, not KeyError -------
+    def test_compare_file_baseline_skips_records_without_path(self):
+        prev = [{"path": "/a", "sha256": "1"}, {"no_path": True}]
+        curr = [{"path": "/a", "sha256": "2"}, "not-a-dict"]
+        res = advanced_audit.compare_file_baseline(prev, curr)
+        self.assertEqual(res["changed"], ["/a"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -23,8 +23,13 @@ OSV_ECOSYSTEMS = ("PyPI", "npm", "Go", "crates.io", "RubyGems", "Maven", "Hex",
 
 
 def _version_key(value):
-    """Numeric tuple of a version string for ordering; empty string sorts first."""
-    match = re.findall(r"\d+", str(value or ""))
+    """Numeric tuple of a version string for ordering; empty string sorts first.
+
+    Only the leading numeric-dotted core is used, so a pre-release/build tag such as
+    '1.0.0-rc1' or '1.0.0+build5' does NOT contribute its trailing digits (which would
+    otherwise make a pre-release compare as greater than the release it precedes)."""
+    core = re.search(r"\d+(?:\.\d+)*", str(value or ""))
+    match = re.findall(r"\d+", core.group(0)) if core else []
     return tuple(int(item) for item in match[:4])
 
 
@@ -103,7 +108,10 @@ def osv_to_advisory(vuln, package=None, ecosystem=None):
                     pending_introduced = None
     versions = []
     for item in affected:
-        for version in (item.get("versions") or [])[:500]:
+        raw_versions = item.get("versions")
+        if not isinstance(raw_versions, (list, tuple)):
+            continue  # malformed OSV record (e.g. versions is a dict) must not crash us
+        for version in list(raw_versions)[:500]:
             versions.append(str(version))
     lowest_fixed = min(fixed_versions, key=_version_key) if fixed_versions else None
     return {"id": vuln_id, "summary": vuln.get("summary", ""), "modified": vuln.get("modified"),
@@ -166,6 +174,8 @@ def update_osv_query(path, package, ecosystem="PyPI", timeout=15):
                                      headers={"User-Agent": USER_AGENT, "Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(request, timeout=timeout) as response:
         payload = json.loads(response.read().decode("utf-8"))
+    if not isinstance(payload, dict):
+        payload = {}  # a proxied/defaced non-object body must not crash .get below
     database = load_database(path)
     advisories = database.setdefault("advisories", [])
     for item in payload.get("vulns", []) or []:

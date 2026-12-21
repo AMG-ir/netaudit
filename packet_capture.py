@@ -7,11 +7,13 @@ without a live interface. ``capture_events`` only adapts a scapy packet into tha
 
 from __future__ import annotations
 
-# Only these ports have an ids_signatures / engine metadata rule, so raw bytes are
-# attached ONLY for them and only up to a small cap. Storing up to 4096 bytes of every
-# packet (including the dashboard's own traffic) into a 10k-event RAM buffer was a
-# privacy/retention problem; this keeps just enough to match a signature.
-METADATA_PORTS = frozenset({22, 2222, 53, 80, 8000, 8080, 139, 445, 3389, 3390})
+# Only ports that carry an ids_signatures / engine metadata rule get raw bytes attached,
+# and only up to a small cap. Storing up to 4096 bytes of every packet (including the
+# dashboard's own traffic) into a 10k-event RAM buffer was a privacy/retention problem;
+# this keeps just enough to match a signature. This set MUST stay a superset of every
+# port referenced by ids_signatures.SIGNATURES, or a captured signature can never fire:
+# it includes 21 (FTP-ANON-ACCESS) and 23/2323 (TELNET-CLEARTEXT-AUTH) for that reason.
+METADATA_PORTS = frozenset({21, 22, 2222, 23, 2323, 53, 80, 8000, 8080, 139, 445, 3389, 3390})
 METADATA_MAX_BYTES = 512
 
 

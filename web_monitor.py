@@ -6,6 +6,7 @@ import errno
 import getpass
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -35,6 +36,7 @@ import ids_agent
 import packet_capture
 import agent_service
 import cve_database
+import firewall_adapters
 
 
 ROOT = Path(__file__).resolve().parent
@@ -754,6 +756,178 @@ def enrich_risk(report):
     report["risk_score"] = overall["score"]
     report["risk_level"] = overall["level"]
     return report
+
+
+# --------------------------------------------------------------- Topology mapper
+TOPOLOGY_BASELINE_FILE = STATE_DIR / "topology-baseline.json"
+_SEVERITY_ORDER = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}
+_NODE_TYPE_PRIORITY = {"local": 3, "gateway": 2, "host": 1, "observed": 0}
+
+
+def _topology_clean_ip(value):
+    """Reduce an address that may carry a zone id, brackets or a :port suffix to a
+    bare IP string, or None. Handles '10.0.0.5:445', '[::1]:6379', 'fe80::1%eth0',
+    and a bare IPv6 such as '2001:db8::1' (whose last hextet must NOT be mistaken
+    for a :port)."""
+    if not value:
+        return None
+    value = str(value).strip()
+    if value.startswith("["):
+        candidate = value[1:].split("]")[0].split("%", 1)[0]
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            return None
+    # Try the whole thing as a bare address first (IPv4 or IPv6, with or without a zone).
+    candidate = value.split("%", 1)[0]
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        pass
+    # Only an IPv4-shaped 'addr:port' remains: strip a trailing all-digit port.
+    head, sep, tail = candidate.rpartition(":")
+    if sep and tail.isdigit():
+        try:
+            return str(ipaddress.ip_address(head))
+        except ValueError:
+            return None
+    return None
+
+
+def _same_subnet(a, b):
+    """True if two IPv4/IPv6 addresses are on the same link (v4 /24, v6 /64)."""
+    try:
+        ia, ib = ipaddress.ip_address(a), ipaddress.ip_address(b)
+    except ValueError:
+        return False
+    if ia.version != ib.version:
+        return False
+    prefix = 24 if ia.version == 4 else 64
+    return (int(ia) >> (ia.max_prefixlen - prefix)) == (int(ib) >> (ib.max_prefixlen - prefix))
+
+
+def build_topology(report, alerts, gateway_ips, local_ip):
+    """Assemble a network topology graph from a scan report, IDS alerts and host facts.
+
+    Nodes: scanned hosts (+ vendor/os/ports/findings), detected default gateway(s), and
+    this machine. Edges: real observed flows from IDS alerts (source -> destination) plus
+    a logical 'lan' link from each host to the gateway on its subnet. Pure (no I/O) so it
+    is unit-testable. Never fabricates links: an edge only exists if the data shows it."""
+    nodes = {}
+
+    def add_node(ip, ntype, **fields):
+        if not ip:
+            return
+        node = nodes.get(ip)
+        if node is None:
+            node = {"id": ip, "label": ip, "type": ntype, "mac": None, "vendor": None,
+                    "os": None, "ports": [], "findings": 0, "max_severity": None}
+            nodes[ip] = node
+        if _NODE_TYPE_PRIORITY.get(ntype, 0) > _NODE_TYPE_PRIORITY.get(node["type"], 0):
+            node["type"] = ntype
+        for key, val in fields.items():
+            if val not in (None, [], 0) and key in node:
+                node[key] = val
+
+    for host in (report or {}).get("hosts", []):
+        ip = _topology_clean_ip(host.get("ip")) or host.get("ip")
+        services = host.get("services") or {}
+        ports = sorted(int(p) for p in services if str(p).isdigit())
+        findings = host.get("findings") or []
+        sevs = [f.get("severity") for f in findings if f.get("severity") in _SEVERITY_ORDER]
+        max_sev = max(sevs, key=lambda s: _SEVERITY_ORDER[s]) if sevs else None
+        add_node(ip, "host", mac=host.get("mac"), vendor=host.get("vendor"),
+                 os=(host.get("os_guess") or {}).get("guess") if isinstance(host.get("os_guess"), dict) else None,
+                 ports=ports, findings=len(findings), max_severity=max_sev)
+    for gw in (gateway_ips or []):
+        add_node(gw, "gateway")
+    if local_ip:
+        add_node(local_ip, "local")
+
+    edges = []
+    seen = set()
+    for alert in (alerts or []):
+        src = _topology_clean_ip(alert.get("source"))
+        evidence = alert.get("evidence")
+        dst = _topology_clean_ip(evidence.get("destination") if isinstance(evidence, dict) else None)
+        if src and dst and src != dst:
+            key = (src, dst)
+            if key in seen:
+                continue
+            seen.add(key)
+            add_node(src, "observed")
+            add_node(dst, "observed")
+            edges.append({"from": src, "to": dst, "kind": "observed",
+                          "rule": alert.get("rule_id"), "severity": alert.get("severity")})
+
+    gateways = [n["id"] for n in nodes.values() if n["type"] == "gateway"]
+    if gateways:
+        for node in nodes.values():
+            if node["type"] == "gateway":
+                continue
+            match = next((gw for gw in gateways if _same_subnet(node["id"], gw)), None)
+            if match is None and len(gateways) == 1:
+                match = gateways[0]
+            if match:
+                key = (match, node["id"], "lan")
+                if key not in seen:
+                    seen.add(key)
+                    edges.append({"from": match, "to": node["id"], "kind": "lan"})
+
+    return {"nodes": list(nodes.values()), "edges": edges,
+            "generated_at": time.time(),
+            "summary": {"nodes": len(nodes), "edges": len(edges),
+                        "hosts": sum(1 for n in nodes.values() if n["type"] == "host"),
+                        "gateways": len(gateways),
+                        "observed": sum(1 for e in edges if e["kind"] == "observed")}}
+
+
+def diff_topology(current, baseline):
+    """Annotate the current topology with what changed versus a saved baseline, and list
+    removed nodes/edges that are no longer present. Returns the current graph with a
+    'changes' block; a missing baseline marks everything as new (first view)."""
+    for node in current["nodes"]:
+        node["changed"] = None
+    for edge in current["edges"]:
+        edge["changed"] = None
+    if not baseline:
+        current["changes"] = {"has_baseline": False, "added_nodes": [], "removed_nodes": [],
+                              "added_edges": [], "removed_edges": []}
+        return current
+    base_nodes = {n.get("id") for n in baseline.get("nodes", []) if n.get("id")}
+    cur_nodes = {n["id"] for n in current["nodes"]}
+    for node in current["nodes"]:
+        node["changed"] = "added" if node["id"] not in base_nodes else None
+    base_edges = {(e.get("from"), e.get("to"), e.get("kind")) for e in baseline.get("edges", [])}
+    for edge in current["edges"]:
+        edge["changed"] = "added" if (edge["from"], edge["to"], edge["kind"]) not in base_edges else None
+    current["changes"] = {
+        "has_baseline": True,
+        "added_nodes": [n["id"] for n in current["nodes"] if n["changed"] == "added"],
+        "removed_nodes": sorted(base_nodes - cur_nodes),
+        "added_edges": [[e["from"], e["to"]] for e in current["edges"] if e["changed"] == "added"],
+        "removed_edges": [[f, t] for (f, t, _k) in (base_edges - {(e["from"], e["to"], e["kind"]) for e in current["edges"]})],
+    }
+    return current
+
+
+def _load_topology_baseline():
+    try:
+        value = json.loads(TOPOLOGY_BASELINE_FILE.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _save_topology_baseline(topology):
+    payload = {"saved_at": time.time(),
+               "nodes": [{"id": n["id"], "type": n["type"]} for n in topology["nodes"]],
+               "edges": [{"from": e["from"], "to": e["to"], "kind": e["kind"]} for e in topology["edges"]]}
+    TOPOLOGY_BASELINE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temp = TOPOLOGY_BASELINE_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    temp.replace(TOPOLOGY_BASELINE_FILE)
+    return payload
 
 
 def send_monitor_alert(report, changes):
@@ -1513,6 +1687,30 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 report = STATE["report"]
             self.send_json({"report": report})
             return
+        if parsed.path == "/api/topology":
+            with STATE_LOCK:
+                report = STATE["report"]
+            alerts = []
+            try:
+                db = ids_storage.open_store(IDS_DB)
+                try:
+                    alerts = ids_storage.list_alerts(db, 1000)
+                finally:
+                    db.close()
+            except Exception as error:  # noqa: BLE001 - topology must still render without IDS
+                _log_server_error("topology alert read failed", error)
+            try:
+                gateways = sorted(firewall_adapters._default_gateways())
+            except Exception:  # noqa: BLE001
+                gateways = []
+            try:
+                local_ip = netaudit.detect_local_ip()
+            except Exception:  # noqa: BLE001
+                local_ip = None
+            topology = build_topology(report, alerts, gateways, local_ip)
+            topology = diff_topology(topology, _load_topology_baseline())
+            self.send_json({"topology": topology})
+            return
         if parsed.path == "/api/export":
             with STATE_LOCK:
                 report = STATE["report"]
@@ -1718,6 +1916,34 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "id": body["id"], "status": status})
             except Exception as error:
                 self.client_error(error)
+            return
+        if parsed.path == "/api/topology/save":
+            # Snapshot the CURRENT topology as the trusted baseline, so the next view
+            # highlights what appeared/disappeared since now (mirrors --rebase-integrity).
+            with STATE_LOCK:
+                report = STATE["report"]
+            alerts = []
+            try:
+                db = ids_storage.open_store(IDS_DB)
+                try:
+                    alerts = ids_storage.list_alerts(db, 1000)
+                finally:
+                    db.close()
+            except Exception:  # noqa: BLE001
+                alerts = []
+            try:
+                gateways = sorted(firewall_adapters._default_gateways())
+            except Exception:  # noqa: BLE001
+                gateways = []
+            try:
+                local_ip = netaudit.detect_local_ip()
+            except Exception:  # noqa: BLE001
+                local_ip = None
+            topology = build_topology(report, alerts, gateways, local_ip)
+            saved = _save_topology_baseline(topology)
+            audit_log("topology-save", ip=self.client_address[0], result="success",
+                      detail=f"{len(saved['nodes'])} nodes")
+            self.send_json({"ok": True, "nodes": len(saved["nodes"]), "edges": len(saved["edges"])})
             return
         if parsed.path == "/api/ids/start":
             # Read + validate the body FIRST, so bad input returns a clean 400
