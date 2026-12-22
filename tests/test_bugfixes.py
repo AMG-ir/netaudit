@@ -3400,5 +3400,320 @@ class ModuleBugfixTests(unittest.TestCase):
         self.assertEqual(res["changed"], ["/a"])
 
 
+class TrafficTests(TopologyApiTests):
+    """New Live-Traffic feature: pure parsers, rate math, and the /api/traffic route."""
+
+    DEV = ("Inter-|   Receive                                                |  Transmit\n"
+           " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+           "    lo: 1000     10    0    0    0     0          0         0     1000     10    0    0    0     0       0          0\n"
+           "  eth0: 5000000  4000  0    0    0     0          0         0   2000000  1500  0    0    0     0       0          0\n")
+
+    def test_parse_proc_net_dev(self):
+        import traffic_monitor as tm
+        d = tm.parse_proc_net_dev(self.DEV)
+        self.assertEqual(d["eth0"]["rx_bytes"], 5000000)
+        self.assertEqual(d["eth0"]["tx_bytes"], 2000000)
+        self.assertEqual(d["eth0"]["rx_packets"], 4000)
+        self.assertIn("lo", d)
+        self.assertEqual(tm.parse_proc_net_dev(""), {})
+
+    def test_rates_and_reset_guard(self):
+        import traffic_monitor as tm
+        prev = {"eth0": {"rx_bytes": 1000000, "tx_bytes": 500000, "rx_packets": 1000, "tx_packets": 500}}
+        curr = {"eth0": {"rx_bytes": 3000000, "tx_bytes": 1000000, "rx_packets": 3000, "tx_packets": 1000}}
+        r = tm.rates(prev, curr, 2.0)
+        self.assertEqual(r["rx_bps"], 1000000.0)
+        self.assertEqual(r["tx_bps"], 250000.0)
+        # counter reset (negative delta) must clamp to 0, not a bogus spike
+        neg = tm.rates(curr, prev, 2.0)
+        self.assertEqual(neg["rx_bps"], 0)
+        # zero elapsed window yields zeros
+        self.assertEqual(tm.rates(prev, curr, 0)["rx_bps"], 0)
+
+    def test_parse_proc_net_sockets(self):
+        import traffic_monitor as tm
+        rows = ("  sl  local_address rem_address   st tx_queue\n"
+                "   0: 0100007F:0035 00000000:0000 0A\n"
+                "   1: 0100007F:ABCD 0200007F:0050 01\n"
+                "   2: 0100007F:ABCE 0200007F:0050 01\n")
+        self.assertEqual(tm.parse_proc_net_sockets(rows, {"01"}), 2)
+        self.assertEqual(tm.parse_proc_net_sockets(rows, {"0A"}), 1)
+
+    def test_parse_adapter_stats_csv_by_header(self):
+        import traffic_monitor as tm
+        csv = ('Name,ReceivedBytes,SentBytes,ReceivedPacketSent,SentPackets\n'
+               '"Wi-Fi","12345","6789","100","200"\n"Ethernet","1","2","3","4"')
+        d = tm.parse_adapter_stats_csv(csv)
+        self.assertEqual(d["Wi-Fi"]["rx_bytes"], 12345)
+        self.assertEqual(d["Wi-Fi"]["tx_packets"], 200)
+        # reordered headers still map by name
+        csv2 = 'Name,SentBytes,ReceivedBytes\n"X","9","8"'
+        self.assertEqual(tm.parse_adapter_stats_csv(csv2)["X"], {"rx_bytes": 8, "tx_bytes": 9, "rx_packets": 0, "tx_packets": 0})
+
+    def test_parse_adapter_stats_csv_wmi_columns(self):
+        # Locks the new primary Windows source: Win32_PerfRawData_Tcpip_NetworkInterface
+        # uses BytesReceivedPersec/BytesSentPersec/PacketsReceivedPersec/PacketsSentPersec
+        # and enumerates every adapter (incl. Wi-Fi), not just one.
+        import traffic_monitor as tm
+        csv = ('"Name","BytesReceivedPersec","BytesSentPersec","PacketsReceivedPersec","PacketsSentPersec"\n'
+               '"Broadcom 802.11n Network Adapter","2051239","14129184","8890","9289"\n'
+               '"Realtek PCIe FE Family Controller","0","0","0","0"')
+        d = tm.parse_adapter_stats_csv(csv)
+        wifi = "Broadcom 802.11n Network Adapter"
+        self.assertIn(wifi, d)
+        self.assertEqual(d[wifi]["rx_bytes"], 2051239)
+        self.assertEqual(d[wifi]["tx_bytes"], 14129184)
+        self.assertEqual(d[wifi]["rx_packets"], 8890)
+        self.assertEqual(d[wifi]["tx_packets"], 9289)
+        # both adapters present, not just the first
+        self.assertEqual(len(d), 2)
+
+    # --- backend aggregation + HTTP route ---------------------------------------
+    def _fake_snapshots(self):
+        import traffic_monitor as tm
+        seq = [
+            {"interfaces": {"eth0": {"rx_bytes": 1000, "tx_bytes": 500, "rx_packets": 10, "tx_packets": 5}},
+             "totals": tm.totals({"eth0": {"rx_bytes": 1000, "tx_bytes": 500, "rx_packets": 10, "tx_packets": 5}}),
+             "connections": {"established": 3, "listen": 1, "udp": 2}, "source": "/proc/net/dev",
+             "available": True, "captured_at": 1000.0},
+            {"interfaces": {"eth0": {"rx_bytes": 3000, "tx_bytes": 1500, "rx_packets": 30, "tx_packets": 15}},
+             "totals": tm.totals({"eth0": {"rx_bytes": 3000, "tx_bytes": 1500, "rx_packets": 30, "tx_packets": 15}}),
+             "connections": {"established": 4, "listen": 1, "udp": 2}, "source": "/proc/net/dev",
+             "available": True, "captured_at": 1002.0},
+        ]
+        it = iter(seq)
+        return lambda: next(it)
+
+    def test_build_traffic_point_computes_rate(self):
+        from unittest.mock import patch
+        import traffic_monitor as tm
+        # reset module-level series so the test is order-independent
+        with patch.object(web_monitor, "TRAFFIC", {"prev": None, "prev_time": None, "series": [], "hourly": {}, "analytics_cache": {"t": 0.0, "data": None}, "last_result": None, "saved_hour": None}), \
+             patch.object(tm, "snapshot", self._fake_snapshots()):
+            first = web_monitor.build_traffic_point()
+            self.assertIsNone(first["current"])          # no baseline yet
+            second = web_monitor.build_traffic_point()
+            self.assertIsNotNone(second["current"])
+            self.assertEqual(second["current"]["rx_bps"], 1000.0)   # (3000-1000)/2s
+            self.assertEqual(second["current"]["tx_bps"], 500.0)
+            self.assertIn("per_interface", second["current"])
+            self.assertEqual(len(second["series"]), 1)
+            # new panels: 24h heatmap + IDS analytics block are present
+            self.assertEqual(len(second["heatmap"]), web_monitor.TRAFFIC_HOURS)
+            self.assertIn("analytics", second)
+            self.assertIn("protocols", second["analytics"])
+            self.assertIn("top_talkers", second["analytics"])
+
+    def test_build_traffic_point_series_is_bounded(self):
+        from unittest.mock import patch
+        import traffic_monitor as tm
+        big = {"interfaces": {"eth0": {"rx_bytes": 0, "tx_bytes": 0, "rx_packets": 0, "tx_packets": 0}},
+               "totals": {"rx_bytes": 0, "tx_bytes": 0, "rx_packets": 0, "tx_packets": 0},
+               "connections": None, "source": "x", "available": True}
+        t = [0.0]
+        def snap():
+            t[0] += 1.0
+            d = dict(big); d["captured_at"] = t[0]; return d
+        with patch.object(web_monitor, "TRAFFIC", {"prev": None, "prev_time": None, "series": [], "hourly": {}, "analytics_cache": {"t": 0.0, "data": None}, "last_result": None, "saved_hour": None}), \
+             patch.object(web_monitor, "MAX_TRAFFIC_POINTS", 5), patch.object(tm, "snapshot", snap):
+            for _ in range(10):
+                out = web_monitor.build_traffic_point()
+            self.assertLessEqual(len(out["series"]), 5)
+
+    def test_api_traffic_route(self):
+        from unittest.mock import patch
+        server, patches, client_mod = self._server()
+        try:
+            port = server.server_address[1]
+            conn = client_mod.HTTPConnection("127.0.0.1", port, timeout=20)
+            conn.request("POST", "/api/login", json.dumps({"password": "pw-for-topo"}),
+                         {"Content-Type": "application/json"})
+            r = conn.getresponse(); hdr = dict(r.getheaders()); r.read(); conn.close()
+            cookie = hdr["Set-Cookie"].split(";")[0]
+            with patch.object(web_monitor.traffic_monitor, "snapshot", self._fake_snapshots()):
+                web_monitor.TRAFFIC.update({"prev": None, "prev_time": None, "series": [], "hourly": {}, "analytics_cache": {"t": 0.0, "data": None}, "last_result": None, "saved_hour": None})
+                status, body = self._req(client_mod, port, "GET", "/api/traffic", cookie)
+                self.assertEqual(status, 200)
+                data = json.loads(body)
+                for key in ("available", "source", "current", "series", "totals", "connections", "interfaces"):
+                    self.assertIn(key, data)
+                self.assertTrue(data["available"])
+        finally:
+            server.shutdown(); server.server_close()
+            for p in patches:
+                p.stop()
+
+    def test_api_traffic_requires_auth(self):
+        server, patches, client_mod = self._server()
+        try:
+            port = server.server_address[1]
+            status, _ = self._req(client_mod, port, "GET", "/api/traffic", "")
+            self.assertIn(status, (401, 403))
+        finally:
+            server.shutdown(); server.server_close()
+            for p in patches:
+                p.stop()
+
+
+    def test_build_traffic_point_busy_returns_cached_without_resampling(self):
+        # While a sample is in flight (TRAFFIC_BUSY held), a concurrent poll must NOT
+        # spawn another subprocess sample; it returns the last cached result. This is the
+        # pile-up fix behind the WinError-10053 console spam.
+        from unittest.mock import patch, Mock
+        class BusyLock:
+            def acquire(self, blocking=True): return False
+            def release(self): pass
+        with patch.object(web_monitor, "TRAFFIC", {"prev": None, "prev_time": None, "series": [],
+                                                   "last_result": {"cached": True}}), \
+             patch.object(web_monitor, "TRAFFIC_BUSY", BusyLock()), \
+             patch.object(web_monitor.traffic_monitor, "snapshot", Mock(side_effect=AssertionError("resampled!"))):
+            out = web_monitor.build_traffic_point()
+        self.assertEqual(out, {"cached": True})
+
+    def test_build_traffic_point_busy_no_cache_returns_empty(self):
+        from unittest.mock import patch, Mock
+        class BusyLock:
+            def acquire(self, blocking=True): return False
+            def release(self): pass
+        with patch.object(web_monitor, "TRAFFIC", {"prev": None, "prev_time": None, "series": [], "hourly": {}, "analytics_cache": {"t": 0.0, "data": None}, "last_result": None, "saved_hour": None}), \
+             patch.object(web_monitor, "TRAFFIC_BUSY", BusyLock()), \
+             patch.object(web_monitor.traffic_monitor, "snapshot", Mock(side_effect=AssertionError("resampled!"))):
+            out = web_monitor.build_traffic_point()
+        self.assertFalse(out["available"])
+        self.assertEqual(out["series"], [])
+
+
+class TrafficAnalyticsTests(unittest.TestCase):
+    def test_flow_analytics_maps_ports_and_ranks_talkers(self):
+        import ids_engine
+        eng = ids_engine.IDSEngine(mode="detect", window_seconds=60)
+        base = 1000.0
+        # src A hits TLS(443) x3, DNS(53) x1; src B hits an unmapped port(9999) x1
+        ev = [
+            {"timestamp": base, "src_ip": "10.0.0.5", "dst_ip": "1.1.1.1", "dst_port": 443, "protocol": "tcp"},
+            {"timestamp": base + 1, "src_ip": "10.0.0.5", "dst_ip": "1.1.1.1", "dst_port": 443, "protocol": "tcp"},
+            {"timestamp": base + 2, "src_ip": "10.0.0.5", "dst_ip": "8.8.8.8", "dst_port": 53, "protocol": "udp"},
+            {"timestamp": base + 3, "src_ip": "10.0.0.5", "dst_ip": "1.1.1.1", "dst_port": 443, "protocol": "tcp"},
+            {"timestamp": base + 4, "src_ip": "10.0.0.9", "dst_ip": "2.2.2.2", "dst_port": 9999, "protocol": "tcp"},
+        ]
+        for event in ev:
+            eng.ingest(event)
+        a = eng.flow_analytics()
+        names = {p["name"]: p["count"] for p in a["protocols"]}
+        self.assertEqual(names.get("TLS"), 3)
+        self.assertEqual(names.get("DNS"), 1)
+        self.assertEqual(names.get("port/9999"), 1)
+        # top talker is the source with most flows, first
+        self.assertEqual(a["top_talkers"][0]["ip"], "10.0.0.5")
+        self.assertEqual(a["top_talkers"][0]["flows"], 4)
+        self.assertEqual(a["top_talkers"][0]["destinations"], 2)
+        self.assertTrue(a["active"])
+
+    def test_flow_analytics_empty_without_events(self):
+        import ids_engine
+        eng = ids_engine.IDSEngine(mode="detect")
+        a = eng.flow_analytics()
+        self.assertEqual(a["protocols"], [])
+        self.assertEqual(a["top_talkers"], [])
+        self.assertFalse(a["active"])
+
+    def test_alerts_timeline_buckets_counts(self):
+        import tempfile, os
+        import ids_storage
+        path = os.path.join(tempfile.mkdtemp(), "ids.sqlite3")
+        db = ids_storage.open_store(path, check_same_thread=False)
+        try:
+            t0 = 1_700_000_000.0
+            for i in range(3):
+                ids_storage.save_alert(db, {"id": "a%d" % i, "created": t0 + i,
+                                            "severity": "HIGH", "rule_id": "R", "source": "1.1.1.1",
+                                            "title": "x", "evidence": {}, "action": "alert",
+                                            "confidence": "HIGH", "risk_score": 5, "status": "Needs Review"})
+            # one alert 90s later -> falls in a different 60s bucket
+            ids_storage.save_alert(db, {"id": "b", "created": t0 + 90, "severity": "HIGH",
+                                        "rule_id": "R", "source": "1.1.1.1", "title": "x",
+                                        "evidence": {}, "action": "alert", "confidence": "HIGH",
+                                        "risk_score": 5, "status": "Needs Review"})
+            tl = ids_storage.alerts_timeline(db, t0, t0 + 120, bucket_seconds=60)
+            counts = [b["count"] for b in tl]
+            self.assertEqual(sum(counts), 4)
+            self.assertIn(3, counts)   # first minute bucket holds the three close alerts
+            self.assertIn(1, counts)   # second bucket holds the +90s alert
+            self.assertEqual(ids_storage.alerts_timeline(db, t0, t0, 60), [])
+        finally:
+            db.close()
+
+    def test_traffic_hourly_accumulates_into_current_bucket(self):
+        from unittest.mock import patch
+        import traffic_monitor as tm
+        seq = [
+            {"interfaces": {"eth0": {"rx_bytes": 0, "tx_bytes": 0, "rx_packets": 0, "tx_packets": 0}},
+             "totals": {"rx_bytes": 0, "tx_bytes": 0}, "connections": None, "source": "x",
+             "available": True, "captured_at": 1_800_000_000.0},
+            {"interfaces": {"eth0": {"rx_bytes": 5000, "tx_bytes": 2000, "rx_packets": 10, "tx_packets": 5}},
+             "totals": {"rx_bytes": 5000, "tx_bytes": 2000}, "connections": None, "source": "x",
+             "available": True, "captured_at": 1_800_000_010.0},
+        ]
+        idx = [0]
+        def snap():
+            d = seq[idx[0]]; idx[0] = min(idx[0] + 1, len(seq) - 1); return d
+        fresh = {"prev": None, "prev_time": None, "series": [], "hourly": {},
+                 "analytics_cache": {"t": 0.0, "data": None}, "last_result": None, "saved_hour": None}
+        with patch.object(web_monitor, "TRAFFIC", fresh), \
+             patch.object(tm, "snapshot", snap), \
+             patch.object(web_monitor, "_save_traffic_hourly", lambda: None), \
+             patch.object(web_monitor, "_traffic_analytics", lambda now: {"protocols": [], "top_talkers": []}):
+            web_monitor.build_traffic_point()
+            out = web_monitor.build_traffic_point()
+        # 5000 bytes rx over 10s = 500 bps; accumulated into the hour bucket
+        self.assertEqual(len(out["heatmap"]), web_monitor.TRAFFIC_HOURS)
+        self.assertGreater(out["heatmap"][-1]["rx_bytes"], 0)
+
+
+class DashboardBindUXTests(unittest.TestCase):
+    def test_display_host_shows_lan_ip_when_all_interfaces(self):
+        import web_monitor as wm
+        self.assertEqual(wm._dashboard_display_host("0.0.0.0", "10.190.76.243"), "10.190.76.243")
+        self.assertEqual(wm._dashboard_display_host("::", "10.190.76.243"), "10.190.76.243")
+
+    def test_display_host_keeps_explicit_host(self):
+        import web_monitor as wm
+        self.assertEqual(wm._dashboard_display_host("127.0.0.1", "10.190.76.243"), "127.0.0.1")
+        self.assertEqual(wm._dashboard_display_host("192.168.1.100", "x"), "192.168.1.100")
+
+    def test_display_host_falls_back_when_no_detection(self):
+        import web_monitor as wm
+        self.assertEqual(wm._dashboard_display_host("0.0.0.0", None), "0.0.0.0")
+
+
+class DashboardViewTests(unittest.TestCase):
+    # Structural guards for two dashboard UX fixes (frontend has no JS runtime here,
+    # so we assert the source encodes the correct, non-reversed behavior).
+    def _html(self):
+        return (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+
+    def test_gauge_arc_uses_top_sweep_flag(self):
+        # The gauge arc must bulge upward (sweep-flag 1) to match the needle/labels
+        # (0=left, max=right). sweep-flag 0 drew a bottom semicircle -> looked reversed.
+        html = self._html()
+        import re
+        m = re.search(r"const arc = 'M ' \+ \(cx - r\)[^;]*A ' \+ r \+ ' ' \+ r \+ ' 0 0 (\d) '", html)
+        self.assertIsNotNone(m, "gauge arc path literal not found")
+        self.assertEqual(m.group(1), "1", "gauge arc must use sweep-flag 1 (top semicircle)")
+
+    def test_select_tool_toggles_solo_for_non_network(self):
+        html = self._html()
+        self.assertIn("grid.classList.toggle('solo', sectionId !== 'networkSection')", html)
+
+    def test_solo_css_hides_dashboard_and_widens_grid(self):
+        html = self._html()
+        self.assertIn(".grid.solo {", html)
+        self.assertIn(".grid.solo #scanDashboard { display:none; }", html)
+
+    def test_dashboard_section_has_targetable_id(self):
+        html = self._html()
+        self.assertIn('<section id="scanDashboard" class="panel">', html)
+
+
 if __name__ == "__main__":
     unittest.main()

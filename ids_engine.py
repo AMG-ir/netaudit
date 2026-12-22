@@ -24,6 +24,23 @@ MODES = ("detect", "recommend", "temporary-block", "enforce")
 # instead of a diverging hardcoded tuple, so the IDS and the endpoint audit agree.
 SUSPICIOUS_PORT_SET = frozenset(security_audit.SUSPICIOUS_PORTS)
 
+# Well-known destination ports -> service label, used only for the dashboard's
+# protocol/service chart. Unmapped ports fall back to "port/<n>". This is a display
+# hint derived from the port number, NOT a protocol confirmation.
+PORT_SERVICE = {
+    20: "FTP-D", 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS",
+    67: "DHCP", 68: "DHCP", 69: "TFTP", 80: "HTTP", 88: "Kerberos", 110: "POP3",
+    111: "RPC", 123: "NTP", 135: "MSRPC", 137: "NetBIOS", 138: "NetBIOS",
+    139: "NetBIOS", 143: "IMAP", 161: "SNMP", 179: "BGP", 389: "LDAP", 443: "TLS",
+    445: "SMB", 465: "SMTPS", 514: "Syslog", 515: "Printer", 587: "SMTP",
+    636: "LDAPS", 990: "FTPS", 993: "IMAPS", 995: "POP3S", 1080: "SOCKS",
+    1433: "MSSQL", 1521: "Oracle", 1723: "PPTP", 1883: "MQTT", 1900: "SSDP/UPnP",
+    2049: "NFS", 2375: "Docker", 3306: "MySQL", 3389: "RDP", 5060: "SIP",
+    5061: "SIPS", 5353: "mDNS", 5432: "Postgres", 5672: "AMQP", 5900: "VNC",
+    6379: "Redis", 8080: "HTTP-alt", 8443: "HTTPS-alt", 8883: "MQTTS",
+    9200: "Elastic", 11211: "Memcached", 27017: "Mongo",
+}
+
 # Only recognised tokens are accepted for a boolean flag. bool("garbage") is True in
 # Python, so a lenient cast silently turned any unrecognized string into a counted
 # auth-failure / an enabled rule. Unknown strings now raise instead.
@@ -444,4 +461,36 @@ class IDSEngine:
             return {"mode": self.mode, "allowlist": sorted(self.allowlist),
                     "event_count": len(self.events), "alerts": list(self.alerts),
                     "enforcement": bool(self.enforcer)}
+
+    def flow_analytics(self, top=12):
+        """Rolling flow view built from the in-memory source history.
+
+        Reflects only what the IDS capture has actually seen within its detection
+        window, so it is empty until capture is running - never fabricated. Returns
+        protocol/service counts (by destination port) and top talkers by source IP.
+        Safe to call concurrently and never raises.
+        """
+        protocols = {}
+        talkers = []
+        with self.lock:
+            for src, history in self.sources.items():
+                dests = set()
+                flows = 0
+                for entry in history:
+                    # entry = (timestamp, dst_port, dst_ip, auth_failed, protocol)
+                    try:
+                        port = int(entry[1])
+                    except (ValueError, TypeError, IndexError):
+                        continue
+                    dests.add(entry[2])
+                    label = PORT_SERVICE.get(port, f"port/{port}")
+                    protocols[label] = protocols.get(label, 0) + 1
+                    flows += 1
+                talkers.append({"ip": src, "flows": flows, "destinations": len(dests)})
+        proto_list = [{"name": name, "count": count} for name, count in
+                      sorted(protocols.items(), key=lambda kv: kv[1], reverse=True)][:top]
+        talker_list = sorted(talkers, key=lambda t: (t["flows"], t["destinations"]),
+                             reverse=True)[:top]
+        return {"protocols": proto_list, "top_talkers": talker_list,
+                "sources_seen": len(talkers), "active": bool(talkers)}
 

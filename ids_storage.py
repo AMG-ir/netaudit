@@ -200,6 +200,23 @@ def severity_summary(db):
     return {(row[0] or "unknown"): row[1] for row in rows}
 
 
+def alerts_timeline(db, since, until, bucket_seconds=60):
+    """Count alerts into fixed time windows for the dashboard's attack-vs-traffic
+    correlation overlay. Returns [{t, count}] ordered oldest->newest, where t is the
+    bucket start (epoch seconds). All inputs are cast/validated; empty range -> []."""
+    since = float(since)
+    until = float(until)
+    bucket_seconds = max(5, int(bucket_seconds))
+    if until <= since:
+        return []
+    rows = db.execute(
+        "SELECT CAST((created - ?) / ? AS INTEGER) AS b, COUNT(*) "
+        "FROM ids_alerts WHERE created >= ? AND created < ? GROUP BY b ORDER BY b",
+        (since, bucket_seconds, since, until)).fetchall()
+    return [{"t": since + int(row[0]) * bucket_seconds, "count": int(row[1])}
+            for row in rows if row[0] is not None]
+
+
 def set_alert_status(db, alert_id, status):
     """Move an alert through its triage state. Validates the status token and returns
     True if a row changed, False if the id is unknown."""

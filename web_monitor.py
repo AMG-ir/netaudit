@@ -37,6 +37,7 @@ import packet_capture
 import agent_service
 import cve_database
 import firewall_adapters
+import traffic_monitor
 
 
 ROOT = Path(__file__).resolve().parent
@@ -126,6 +127,8 @@ HISTORY_DB_LOCK = threading.Lock()
 HISTORY_FILE = STATE_DIR / "web_history.json"
 HISTORY_DB = STATE_DIR / "web_history.sqlite3"
 IDS_DB = STATE_DIR / "ids.sqlite3"
+# Persisted 24h traffic histogram (hour -> bytes) so the heatmap survives a restart.
+TRAFFIC_STATE_FILE = STATE_DIR / "traffic-hourly.json"
 AUTH_FILE = STATE_DIR / ".netaudit_web_auth.json"
 # Append-only security audit trail: logins, password changes, scans, IDS actions.
 # Never stores the password or token itself, only who/what/when and the outcome.
@@ -758,6 +761,176 @@ def enrich_risk(report):
     return report
 
 
+# ----------------------------------------------------------- Live traffic monitor
+# Rolling per-second throughput series for the dashboard's Traffic tab. Kept in memory
+# (bounded) so a page reload still shows recent history; never persisted, never raises.
+TRAFFIC_LOCK = threading.Lock()
+TRAFFIC = {"prev": None, "prev_time": None, "series": [], "last_result": None,
+           "hourly": {}, "analytics_cache": {"t": 0.0, "data": None},
+           "saved_hour": None}
+MAX_TRAFFIC_POINTS = 180
+TRAFFIC_HOURS = 24            # width of the persisted usage heatmap
+TRAFFIC_ANALYTICS_TTL = 2.0   # recompute IDS flow/timeline analytics at most every N s
+# Sampling shells out (powershell / netstat), which can take seconds on Windows. If the
+# 1.5s poll overlaps a slow sample, we must NOT pile up subprocesses: a non-blocking
+# busy-lock makes concurrent callers return the last cached result instead.
+TRAFFIC_BUSY = threading.Lock()
+
+
+def _load_traffic_hourly():
+    """Best-effort restore of the persisted 24h histogram into TRAFFIC["hourly"]."""
+    try:
+        with open(TRAFFIC_STATE_FILE, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+        if isinstance(raw, dict):
+            with TRAFFIC_LOCK:
+                for key, value in raw.items():
+                    try:
+                        hour_key = int(key)
+                        if isinstance(value, dict):
+                            TRAFFIC["hourly"][hour_key] = {
+                                "rx": float(value.get("rx", 0)),
+                                "tx": float(value.get("tx", 0))}
+                    except (ValueError, TypeError):
+                        continue
+    except (OSError, ValueError):
+        pass
+
+
+def _save_traffic_hourly():
+    """Persist the histogram; only writes when the current hour bucket changed, so a
+    1.5s poll does not touch the disk every time. Never raises."""
+    try:
+        with TRAFFIC_LOCK:
+            hour_key = int(time.time() // 3600)
+            if TRAFFIC.get("saved_hour") == hour_key:
+                return
+            snapshot = {str(k): v for k, v in TRAFFIC["hourly"].items()}
+            TRAFFIC["saved_hour"] = hour_key
+        ensure_state_dir()
+        tmp = str(TRAFFIC_STATE_FILE) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(snapshot, handle)
+        os.replace(tmp, str(TRAFFIC_STATE_FILE))
+        try:
+            os.chmod(str(TRAFFIC_STATE_FILE), 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def _traffic_analytics(now):
+    """IDS-derived protocol counts + top talkers + an alerts-per-bucket timeline,
+    cached briefly so the fast traffic poll stays light. IDS is experimental: when
+    capture is off these come back empty (honestly), never fabricated."""
+    with TRAFFIC_LOCK:
+        cache = TRAFFIC["analytics_cache"]
+        if cache["data"] is not None and now - cache["t"] < TRAFFIC_ANALYTICS_TTL:
+            return cache["data"]
+    analytics = {"protocols": [], "top_talkers": [], "sources_seen": 0,
+                 "active": False, "alerts_timeline": [], "capture_running": False}
+    try:
+        with IDS_LOCK:
+            running = bool(IDS_AGENT and IDS_AGENT.thread and IDS_AGENT.thread.is_alive())
+        analytics["capture_running"] = running
+        if IDS_ENGINE is not None:
+            analytics.update(IDS_ENGINE.flow_analytics())
+        db = ids_storage.open_store(IDS_DB)
+        try:
+            analytics["alerts_timeline"] = ids_storage.alerts_timeline(
+                db, now - 15 * 60, now, 60)
+        finally:
+            db.close()
+    except (OSError, ValueError, sqlite3.Error):
+        # IDS store may not exist yet; leave whatever partial data we gathered.
+        pass
+    with TRAFFIC_LOCK:
+        TRAFFIC["analytics_cache"] = {"t": now, "data": analytics}
+    return analytics
+
+
+def _empty_traffic():
+    return {"available": False, "source": None, "current": None, "series": [],
+            "totals": {}, "connections": None, "interfaces": [],
+            "heatmap": [], "analytics": {}}
+
+
+def build_traffic_point():
+    """Sample interface counters + connections, diff against the previous sample, and
+    append a bounded per-second point. Returns a dict safe to JSON-serialize. Concurrent
+    calls (overlapping polls) reuse the last result rather than spawning a second sample."""
+    if not TRAFFIC_BUSY.acquire(blocking=False):
+        with TRAFFIC_LOCK:
+            return TRAFFIC.get("last_result") or _empty_traffic()
+    try:
+        return _sample_traffic_locked()
+    finally:
+        TRAFFIC_BUSY.release()
+
+
+def _sample_traffic_locked():
+    snap = traffic_monitor.snapshot()
+    now = snap["captured_at"]
+    point = None
+    with TRAFFIC_LOCK:
+        prev = TRAFFIC["prev"]
+        prev_time = TRAFFIC["prev_time"]
+        if prev and prev_time:
+            elapsed = now - prev_time
+            if elapsed > 0:
+                agg = traffic_monitor.rates(prev, snap["interfaces"], elapsed)
+                per_iface = {name: {"rx_bps": round(v["rx_bps"], 1), "tx_bps": round(v["tx_bps"], 1)}
+                             for name, v in agg["per_interface"].items()}
+                point = {
+                    "t": round(now, 2),
+                    "rx_bps": round(agg["rx_bps"], 1),
+                    "tx_bps": round(agg["tx_bps"], 1),
+                    "rx_pps": round(agg["rx_pps"], 1),
+                    "tx_pps": round(agg["tx_pps"], 1),
+                    "total_bps": round(agg["rx_bps"] + agg["tx_bps"], 1),
+                    "per_interface": per_iface,
+                    "conns": snap["connections"],
+                }
+                TRAFFIC["series"].append(point)
+                if len(TRAFFIC["series"]) > MAX_TRAFFIC_POINTS:
+                    del TRAFFIC["series"][:-MAX_TRAFFIC_POINTS]
+                # Accumulate bytes moved in this interval into the current hour bucket
+                # (bytes = rate * elapsed), so the heatmap reflects real volume even
+                # if the server is only polled intermittently.
+                hour_key = int(now // 3600)
+                bucket = TRAFFIC["hourly"].setdefault(hour_key, {"rx": 0.0, "tx": 0.0})
+                bucket["rx"] += agg["rx_bps"] * elapsed
+                bucket["tx"] += agg["tx_bps"] * elapsed
+                cutoff = hour_key - TRAFFIC_HOURS
+                for stale in [k for k in TRAFFIC["hourly"] if k < cutoff]:
+                    del TRAFFIC["hourly"][stale]
+        TRAFFIC["prev"] = snap["interfaces"]
+        TRAFFIC["prev_time"] = now
+        series = list(TRAFFIC["series"])
+        hourly = dict(TRAFFIC["hourly"])
+    current_hour = int(now // 3600)
+    heatmap = [{"hour": h * 3600,
+                "rx_bytes": round(hourly.get(h, {}).get("rx", 0)),
+                "tx_bytes": round(hourly.get(h, {}).get("tx", 0))}
+               for h in range(current_hour - TRAFFIC_HOURS + 1, current_hour + 1)]
+    result = {
+        "available": snap["available"],
+        "source": snap["source"],
+        "current": point,
+        "series": series,
+        "totals": snap["totals"],
+        "connections": snap["connections"],
+        "interfaces": [{"name": name, **stats} for name, stats in snap["interfaces"].items()],
+        "heatmap": heatmap,
+        "analytics": _traffic_analytics(now),
+    }
+    with TRAFFIC_LOCK:
+        TRAFFIC["last_result"] = result
+    _save_traffic_hourly()
+    return result
+
+
 # --------------------------------------------------------------- Topology mapper
 TOPOLOGY_BASELINE_FILE = STATE_DIR / "topology-baseline.json"
 _SEVERITY_ORDER = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}
@@ -1382,6 +1555,18 @@ TLS_HANDSHAKE_TIMEOUT = 10
 MAX_CONCURRENT_CONNECTIONS = 128
 
 
+def _dashboard_display_host(host, detected_ip):
+    """Human-friendly address to show in the startup banner.
+
+    When bound to all interfaces (0.0.0.0 / :: / empty), a raw 0.0.0.0 is not
+    something a teammate can type into a browser; show the machine's detected
+    LAN address instead. Any explicit host is returned unchanged.
+    """
+    if host in ("0.0.0.0", "::", "") and detected_ip:
+        return detected_ip
+    return host
+
+
 class DashboardServer(ThreadingHTTPServer):
     """
     ThreadingHTTPServer that can speak HTTPS without a blocking handshake.
@@ -1710,6 +1895,22 @@ class MonitorHandler(BaseHTTPRequestHandler):
             topology = build_topology(report, alerts, gateways, local_ip)
             topology = diff_topology(topology, _load_topology_baseline())
             self.send_json({"topology": topology})
+            return
+        if parsed.path == "/api/traffic":
+            # Only the SAMPLING is guarded. send_json is called OUTSIDE the try so a
+            # client-aborted connection (browser cancels a superseded poll) surfaces as a
+            # benign socket error in handle_error and is silenced, instead of being
+            # mislabeled "traffic sample failed" and spamming the console.
+            try:
+                point = build_traffic_point()
+            except Exception as error:  # noqa: BLE001 - traffic must never take down the dashboard
+                if isinstance(error, _BENIGN_SOCKET_ERRORS) or (
+                        isinstance(error, OSError) and getattr(error, "errno", None) in _BENIGN_SOCKET_ERRNOS):
+                    return
+                _log_server_error("traffic sample failed", error)
+                point = {"available": False, "source": None, "current": None,
+                         "series": [], "totals": {}, "connections": None, "interfaces": []}
+            self.send_json(point)
             return
         if parsed.path == "/api/export":
             with STATE_LOCK:
@@ -2089,6 +2290,7 @@ def main():
     env_roots = [item for item in os.environ.get("NETAUDIT_INTEGRITY_ROOTS", "").split(os.pathsep) if item]
     INTEGRITY_ROOTS = [str(Path(item).resolve()) for item in list(args.integrity_root) + env_roots]
     ensure_state_dir()
+    _load_traffic_hourly()
     # Wire the IDS agent to the shared engine + SQLite store so capture -> engine ->
     # storage is connected (it was previously constructed nowhere). Capture itself is
     # opt-in via POST /api/ids/start; saved rules are loaded now.
@@ -2110,9 +2312,22 @@ def main():
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(args.certfile, args.keyfile)
-    server = DashboardServer((args.host, args.port), MonitorHandler, ssl_context=context)
+    try:
+        server = DashboardServer((args.host, args.port), MonitorHandler, ssl_context=context)
+    except OSError as error:
+        # A raw traceback here (e.g. WinError 10049 / EADDRNOTAVAIL) is confusing for a
+        # beginner. The usual cause is --host pointing at an IP this machine does not own.
+        detected = netaudit.detect_local_ip()
+        print(f"[!] cannot bind dashboard to {args.host}:{args.port}: {error}")
+        print("    --host must be a local address or 0.0.0.0 (all interfaces).")
+        if detected:
+            print(f"    This machine's detected address is {detected}; to share on the LAN run:")
+            print(f"      python web_monitor.py --host 0.0.0.0 --port {args.port}")
+            print(f"    then open  http://{detected}:{args.port}  from other devices.")
+        raise SystemExit(2)
     scheme = "https" if context else "http"
-    print(f"NetAudit dashboard: {scheme}://{args.host}:{args.port}")
+    shown_host = _dashboard_display_host(args.host, netaudit.detect_local_ip())
+    print(f"NetAudit dashboard: {scheme}://{shown_host}:{args.port}")
     print(f"State directory: {STATE_DIR}")
     try:
         server.serve_forever()
