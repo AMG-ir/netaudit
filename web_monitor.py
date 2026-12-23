@@ -38,6 +38,7 @@ import agent_service
 import cve_database
 import firewall_adapters
 import traffic_monitor
+import vuln_center
 
 
 ROOT = Path(__file__).resolve().parent
@@ -127,6 +128,9 @@ HISTORY_DB_LOCK = threading.Lock()
 HISTORY_FILE = STATE_DIR / "web_history.json"
 HISTORY_DB = STATE_DIR / "web_history.sqlite3"
 IDS_DB = STATE_DIR / "ids.sqlite3"
+# Vulnerability Management Center store (assets, vuln history, remediation). Separate
+# file so VMC retention never touches the IDS alert store.
+VMC_DB = STATE_DIR / "vmc.sqlite3"
 # Persisted 24h traffic histogram (hour -> bytes) so the heatmap survives a restart.
 TRAFFIC_STATE_FILE = STATE_DIR / "traffic-hourly.json"
 AUTH_FILE = STATE_DIR / ".netaudit_web_auth.json"
@@ -256,6 +260,9 @@ API_TEXT = {
         "alert_id_required": "alert id is required",
         "alert_status_invalid": "status must be Needs Review, Acknowledged or Dismissed",
         "alert_not_found": "alert not found",
+        "vmc_asset_not_found": "asset not found",
+        "vmc_remediate_required": "asset_id, cve and status are required",
+        "vmc_remediate_invalid": "invalid status or vulnerability not found",
         "ids_interface_type": "interface must be a string or omitted",
         "ids_count_int": "count must be an integer",
         "ids_count_range": "count must be between 0 and 100000",
@@ -324,6 +331,9 @@ API_TEXT = {
         "alert_id_required": "شناسه هشدار لازم است",
         "alert_status_invalid": "وضعیت باید Needs Review، Acknowledged یا Dismissed باشد",
         "alert_not_found": "هشدار پیدا نشد",
+        "vmc_asset_not_found": "دارایی یافت نشد",
+        "vmc_remediate_required": "asset_id، cve و status لازم‌اند",
+        "vmc_remediate_invalid": "وضعیت نامعتبر است یا آسیب‌پذیری یافت نشد",
         "ids_interface_type": "interface باید رشته باشد یا ارسال نشود",
         "ids_count_int": "count باید عدد صحیح باشد",
         "ids_count_range": "count باید بین ۰ و ۱۰۰۰۰۰ باشد",
@@ -775,6 +785,23 @@ TRAFFIC_ANALYTICS_TTL = 2.0   # recompute IDS flow/timeline analytics at most ev
 # 1.5s poll overlaps a slow sample, we must NOT pile up subprocesses: a non-blocking
 # busy-lock makes concurrent callers return the last cached result instead.
 TRAFFIC_BUSY = threading.Lock()
+# Serializes VMC writes/reads; the store is opened per-request with
+# check_same_thread=False so the dashboard thread pool can share it safely under this lock.
+VMC_LOCK = threading.Lock()
+
+
+def _vmc_advisories():
+    """Load operator/OSV advisories from the CVE cache for VMC matching.
+
+    Best-effort: a missing or corrupt cache yields an empty list, so assets and history
+    still populate and the VMC simply reports no vulnerabilities until an advisory
+    source exists -- honest, never fabricated."""
+    try:
+        cache = cve_database.load_database(CVE_CACHE_FILE)
+    except Exception as error:  # noqa: BLE001 - advisory cache is optional
+        _log_server_error("vmc advisory cache read failed", error)
+        return []
+    return vuln_center.load_advisories(cache=cache)
 
 
 def _load_traffic_hourly():
@@ -1313,6 +1340,17 @@ def process_job(job_id, options, cancel_event):
             send_monitor_alert(report, report.get("changes", []))
         except Exception as error:
             _log_server_error("monitor alert failed", error)
+        try:
+            # Feed the Vulnerability Management Center from the finished scan. Guarded so
+            # a VMC problem can never downgrade a completed scan or hide its results.
+            with VMC_LOCK:
+                db = vuln_center.open_db(VMC_DB, check_same_thread=False)
+                try:
+                    vuln_center.ingest_scan(db, report, _vmc_advisories(), source="scan")
+                finally:
+                    db.close()
+        except Exception as error:  # noqa: BLE001 - VMC ingest is a non-critical side-effect
+            _log_server_error("vmc ingest failed", error)
     except ScanCancelled as error:
         with JOB_LOCK:
             job = JOBS.get(job_id)
@@ -1912,6 +1950,45 @@ class MonitorHandler(BaseHTTPRequestHandler):
                          "series": [], "totals": {}, "connections": None, "interfaces": []}
             self.send_json(point)
             return
+        if parsed.path == "/api/vmc":
+            # Vulnerability Management Center roll-up. Read-only; send_json is outside the
+            # try so a client-aborted poll is silenced as a benign socket error.
+            try:
+                with VMC_LOCK:
+                    db = vuln_center.open_db(VMC_DB, check_same_thread=False)
+                    try:
+                        data = vuln_center.overview(db)
+                    finally:
+                        db.close()
+            except Exception as error:  # noqa: BLE001 - VMC must never take down the dashboard
+                if isinstance(error, _BENIGN_SOCKET_ERRORS) or (
+                        isinstance(error, OSError) and getattr(error, "errno", None) in _BENIGN_SOCKET_ERRNOS):
+                    return
+                _log_server_error("vmc overview failed", error)
+                data = {"summary": {"assets": 0, "open_vulns": 0, "by_severity": {},
+                                    "critical_assets": 0, "top_risk": []},
+                        "assets": [], "remediation": {}, "overdue": 0}
+            data["statuses"] = vuln_center.list_statuses()
+            self.send_json(data)
+            return
+        if parsed.path == "/api/vmc/asset":
+            asset_id = parse_qs(parsed.query).get("id", [""])[0]
+            detail = None
+            if asset_id:
+                try:
+                    with VMC_LOCK:
+                        db = vuln_center.open_db(VMC_DB, check_same_thread=False)
+                        try:
+                            detail = vuln_center.asset_detail(db, asset_id)
+                        finally:
+                            db.close()
+                except Exception as error:  # noqa: BLE001
+                    _log_server_error("vmc asset detail failed", error)
+            if detail is None:
+                self.send_json({"error": localize("vmc_asset_not_found", request_lang(self))}, 404)
+                return
+            self.send_json({"detail": detail})
+            return
         if parsed.path == "/api/export":
             with STATE_LOCK:
                 report = STATE["report"]
@@ -2115,6 +2192,37 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 audit_log("ids-alert-status", ip=self.client_address[0], result="success",
                           detail=f"{body['id']}:{status}")
                 self.send_json({"ok": True, "id": body["id"], "status": status})
+            except Exception as error:
+                self.client_error(error)
+            return
+        if parsed.path == "/api/vmc/remediate":
+            # Move a vulnerability through the remediation lifecycle. The status token is
+            # validated by vuln_center/vuln_remediation; an unknown vuln row or bad status
+            # is a clean 400, never a silent no-op. Every accepted change is logged.
+            try:
+                body = self.read_json()
+                if not isinstance(body, dict):
+                    raise I18nError("vmc_remediate_required")
+                asset_id = str(body.get("asset_id", ""))
+                cve = str(body.get("cve", ""))
+                product = str(body.get("product", ""))
+                status = str(body.get("status", ""))
+                if not asset_id or not cve or not status:
+                    raise I18nError("vmc_remediate_required")
+                actor = str(body.get("actor", "")) or "operator"
+                note = str(body.get("note", ""))[:500]
+                with VMC_LOCK:
+                    db = vuln_center.open_db(VMC_DB, check_same_thread=False)
+                    try:
+                        updated = vuln_center.set_remediation(db, asset_id, cve, product,
+                                                              status, actor=actor, note=note)
+                    finally:
+                        db.close()
+                if not updated:
+                    raise I18nError("vmc_remediate_invalid")
+                audit_log("vmc-remediate", ip=self.client_address[0], result="success",
+                          detail=f"{asset_id}:{cve}:{status}")
+                self.send_json({"ok": True, "asset_id": asset_id, "cve": cve, "status": status})
             except Exception as error:
                 self.client_error(error)
             return

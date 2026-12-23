@@ -3715,5 +3715,34 @@ class DashboardViewTests(unittest.TestCase):
         self.assertIn('<section id="scanDashboard" class="panel">', html)
 
 
+class DashboardJsSyntaxTests(unittest.TestCase):
+    """Guard the dashboard's inline app script against syntax errors (e.g. a missing
+    comma in the translations object) that would halt the whole script and silently
+    break login/language/every handler. Skips when no JS parser is installed."""
+
+    def _app_script(self):
+        import re
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.DOTALL)
+        return max(scripts, key=len)
+
+    def test_app_script_parses(self):
+        try:
+            import esprima
+        except Exception:
+            self.skipTest("esprima not installed")
+        script = self._app_script()
+        self.assertTrue(script.strip(), "app script should not be empty")
+        esprima.parseScript(script)  # raises on any syntax error
+
+    def test_translations_have_no_missing_comma_before_vmc(self):
+        # The concrete regression: keys inserted after the mega-line holding topoLoading
+        # must be comma-separated from the preceding entry.
+        script = self._app_script()
+        for line in script.splitlines():
+            if "topoLoading:" in line and line.rstrip().endswith("'"):
+                self.fail("translations line ends with a quote and no comma: would break the object literal")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -182,6 +182,42 @@
 .alerts-bar { fill:#f59e0b; transition:height .4s ease, y .4s ease; }
 .panel-empty { color:#6f8bad; font-size:11.5px; text-align:center; padding:10px 4px; }
 .panel-hint { color:#f59e0b; }
+/* Vulnerability Management Center */
+.vmc-chips { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0 14px; }
+.vmc-chip { background:#0f1e33; border:1px solid #1e3a5c; border-radius:20px; padding:5px 12px; font-size:12px; color:#c9d9ef; }
+.vmc-chip b { color:#fff; margin-inline-start:5px; }
+.vmc-chip.crit { border-color:#b91c1c; } .vmc-chip.crit b { color:#f87171; }
+.vmc-chip.high { border-color:#c2410c; } .vmc-chip.high b { color:#fb923c; }
+.vmc-chip.med { border-color:#a16207; } .vmc-chip.med b { color:#facc15; }
+.vmc-grid { display:grid; grid-template-columns: minmax(240px,1fr) minmax(320px,1.4fr); gap:16px; }
+.vmc-col h3 { margin:4px 0 8px; font-size:13px; color:#9fb8d8; }
+.vmc-assets { display:flex; flex-direction:column; gap:6px; max-height:520px; overflow:auto; }
+.vmc-asset { display:flex; align-items:center; justify-content:space-between; gap:8px; background:#0e1a2b; border:1px solid #1c3050; border-radius:8px; padding:8px 10px; cursor:pointer; transition:border-color .15s, background .15s; }
+.vmc-asset:hover { border-color:#3b6ea5; }
+.vmc-asset.sel { border-color:#38bdf8; background:#12283f; }
+.vmc-asset .aid { font-weight:600; color:#e6f0ff; font-size:12.5px; }
+.vmc-asset .ameta { font-size:10.5px; color:#7f9bbd; }
+.vmc-score { font-size:12px; font-weight:700; padding:2px 8px; border-radius:12px; }
+.vmc-score.CRITICAL { background:#7f1d1d; color:#fecaca; } .vmc-score.HIGH { background:#7c2d12; color:#fed7aa; }
+.vmc-score.MEDIUM { background:#713f12; color:#fef08a; } .vmc-score.LOW { background:#14532d; color:#bbf7d0; }
+.vmc-score.NONE { background:#1f2937; color:#9ca3af; }
+.vmc-detail { display:flex; flex-direction:column; gap:10px; max-height:520px; overflow:auto; }
+.vmc-detail .dhead { font-size:12.5px; color:#c9d9ef; }
+.vmc-vuln { background:#0e1a2b; border:1px solid #1c3050; border-radius:8px; padding:8px 10px; }
+.vmc-vuln .vtop { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.vmc-vuln .cve { font-weight:600; color:#e6f0ff; font-size:12.5px; }
+.vmc-vuln .vmeta { font-size:10.5px; color:#7f9bbd; margin:3px 0; }
+.vmc-vuln .vctl { display:flex; gap:6px; align-items:center; margin-top:6px; }
+.vmc-vuln select { background:#0b1626; color:#dbe7f5; border:1px solid #274870; border-radius:6px; padding:3px 6px; font-size:11.5px; }
+.vmc-vuln button { background:#1d4ed8; color:#fff; border:none; border-radius:6px; padding:4px 10px; font-size:11.5px; cursor:pointer; }
+.vmc-vuln button:hover { background:#2563eb; }
+.badge { font-size:10.5px; padding:2px 8px; border-radius:10px; }
+.badge.open { background:#7c2d12; color:#fed7aa; } .badge.acknowledged { background:#1e3a5f; color:#bfdbfe; }
+.badge.fixed { background:#14532d; color:#bbf7d0; } .badge.reopened { background:#7f1d1d; color:#fecaca; }
+.badge.accepted_risk { background:#3f3f46; color:#d4d4d8; }
+.vmc-events { font-size:10.5px; color:#8fa9c9; border-top:1px dashed #1c3050; padding-top:6px; }
+.vmc-events .ev { padding:2px 0; }
+@media (max-width:760px){ .vmc-grid { grid-template-columns:1fr; } }
 </style>
 </head>
 <body>
@@ -217,6 +253,7 @@
     <button class="tab" data-section="agentSection" data-click="selectTool">Agent / CVE</button>
     <button class="tab" data-section="topologySection" data-click="selectTool">Topology</button>
     <button class="tab" data-section="trafficSection" data-click="selectTool">Traffic</button>
+<button class="tab" data-section="vmcSection" data-click="selectTool">VMC</button>
   </nav>
   <div class="grid">
     <section id="networkSection" class="panel tool-section active">
@@ -410,6 +447,21 @@
         </div>
       </div>
     </section>
+    <section id="vmcSection" class="panel tool-section">
+      <h2 id="vmcTitle">Vulnerability Management</h2>
+      <p id="vmcDescription" class="subtle"></p>
+      <div id="vmcChips" class="vmc-chips"></div>
+      <div class="vmc-grid">
+        <div class="vmc-col">
+          <h3 id="vmcAssetsTitle">Assets</h3>
+          <div id="vmcAssets" class="vmc-assets"></div>
+        </div>
+        <div class="vmc-col">
+          <h3 id="vmcDetailTitle">Asset detail</h3>
+          <div id="vmcDetail" class="vmc-detail"><span id="vmcDetailEmpty" class="subtle"></span></div>
+        </div>
+      </div>
+    </section>
     <section id="scanDashboard" class="panel">
       <div class="status"><span id="dot" class="dot"></span><div><b id="status">Ready</b><div id="message" class="subtle">Ready to start a scan</div></div></div>
       <div class="progress"><span id="bar"></span></div>
@@ -520,7 +572,39 @@ const translations = {
     lgLocal:'این سیستم', lgGateway:'Gateway', lgHost:'دستگاه', lgObserved:'فقط مشاهده‌شده', lgObservedLink:'جریان مشاهده‌شده', lgLanLink:'هم‌ساب‌نت', lgChanged:'جدید از آخرین Baseline',
     topoNodes:'گره‌ها', topoEdges:'یال‌ها', topoHosts:'دستگاه', topoGateways:'Gateway', topoObserved:'یال مشاهده‌شده',
     topoDetailEmpty:'برای دیدن جزئیات روی یک گره کلیک کنید.', topoType:'نوع', topoPorts:'پورت‌ها', topoFindings:'یافته‌ها', topoNone:'—',
-    topoAdded:'گره‌های جدید', topoRemoved:'گره‌های حذف‌شده', topoBaselineSaved:'Baseline ذخیره شد.', topoNoBaseline:'هنوز Baseline ثبت نشده؛ «ثبت به‌عنوان Baseline» را بزنید تا تغییرات مشخص شود.', topoLoading:'در حال ساخت نقشه…', serverMissing:'سرور این مسیر را نمی‌شناسد؛ نسخهٔ داشبورد قدیمی است؟', topoZoomIn:'بزرگ‌نمایی', topoZoomOut:'کوچک‌نمایی', topoFit:'نمایش کامل', topoReset:'بازنشانی زوم', topoFull:'تمام‌صفحه', topoRescan:'اسکن و به‌روزرسانی', topoReload:'بارگذاری آخرین اسکن', topoScanningNow:'در حال اسکن شبکه…', topoScanFailed:'اسکن کامل نشد؛ دوباره امتحان کنید.', topoHint:'نقشه بر پایهٔ آخرین اسکن است. بعد از اتصال دستگاه جدید، «اسکن و به‌روزرسانی» را بزنید.', trafficTab:'ترافیک', trafficTitle:'ترافیک زنده', trafficDescription:'نرخ واقعی ترددهای رابط از شمارنده‌های سیستم‌عامل (فقط‌خواندنی). وقتی این تب باز است جریان دارد.', trafficPause:'توقف', trafficResume:'ادامه', trafficRefresh:'نوسازی', trafficNow:'اکنون', trafficCollecting:'در حال جمع‌آوری نمونه… با حرکت شبکه نمودار پر می‌شود.', trafficNoData:'داده‌ای در دسترس نیست.', lgRx:'دانلود', lgTx:'آپلود', trafficTotalRate:'کل', trafficConnsTitle:'اتصالات', trafficEst:'Established', trafficListen:'Listen', trafficUdp:'UDP', trafficIfaceTitle:'رابط‌های برتر', trafficSource:'Source', trafficPeak:'Peak', trafficTotal:'مجموع', trafficSamples:'نمونه‌ها', trafficIfaceCount:'رابط‌ها', trafficFull:'تمام‌صفحه', trafficAllIfaces:'همهٔ رابط‌ها (تجمیعی)', trafficScope:'محدوده', trafficGaugeTitle:'سرعت لحظه‌ای', trafficIfaceChartTitle:'هر رابط (Mbps)', trafficHeatTitle:'مصرف ۲۴ ساعته', trafficProtoTitle:'پروتکل‌ها / سرویس‌ها', trafficTalkersTitle:'پرتراکم‌ترین IPها', trafficAlertsTitle:'هشدارها در زمان', trafficNoIds:'برای دیدن پروتکل‌ها، IPهای پرتراکم و زمان‌بندی هشدار، capture را در تب IDS فعال کنید.'
+    topoAdded:'گره‌های جدید', topoRemoved:'گره‌های حذف‌شده', topoBaselineSaved:'Baseline ذخیره شد.', topoNoBaseline:'هنوز Baseline ثبت نشده؛ «ثبت به‌عنوان Baseline» را بزنید تا تغییرات مشخص شود.', topoLoading:'در حال ساخت نقشه…', serverMissing:'سرور این مسیر را نمی‌شناسد؛ نسخهٔ داشبورد قدیمی است؟', topoZoomIn:'بزرگ‌نمایی', topoZoomOut:'کوچک‌نمایی', topoFit:'نمایش کامل', topoReset:'بازنشانی زوم', topoFull:'تمام‌صفحه', topoRescan:'اسکن و به‌روزرسانی', topoReload:'بارگذاری آخرین اسکن', topoScanningNow:'در حال اسکن شبکه…', topoScanFailed:'اسکن کامل نشد؛ دوباره امتحان کنید.', topoHint:'نقشه بر پایهٔ آخرین اسکن است. بعد از اتصال دستگاه جدید، «اسکن و به‌روزرسانی» را بزنید.', trafficTab:'ترافیک', trafficTitle:'ترافیک زنده', trafficDescription:'نرخ واقعی ترددهای رابط از شمارنده‌های سیستم‌عامل (فقط‌خواندنی). وقتی این تب باز است جریان دارد.', trafficPause:'توقف', trafficResume:'ادامه', trafficRefresh:'نوسازی', trafficNow:'اکنون', trafficCollecting:'در حال جمع‌آوری نمونه… با حرکت شبکه نمودار پر می‌شود.', trafficNoData:'داده‌ای در دسترس نیست.', lgRx:'دانلود', lgTx:'آپلود', trafficTotalRate:'کل', trafficConnsTitle:'اتصالات', trafficEst:'Established', trafficListen:'Listen', trafficUdp:'UDP', trafficIfaceTitle:'رابط‌های برتر', trafficSource:'Source', trafficPeak:'Peak', trafficTotal:'مجموع', trafficSamples:'نمونه‌ها', trafficIfaceCount:'رابط‌ها', trafficFull:'تمام‌صفحه', trafficAllIfaces:'همهٔ رابط‌ها (تجمیعی)', trafficScope:'محدوده', trafficGaugeTitle:'سرعت لحظه‌ای', trafficIfaceChartTitle:'هر رابط (Mbps)', trafficHeatTitle:'مصرف ۲۴ ساعته', trafficProtoTitle:'پروتکل‌ها / سرویس‌ها', trafficTalkersTitle:'پرتراکم‌ترین IPها', trafficAlertsTitle:'هشدارها در زمان', trafficNoIds:'برای دیدن پروتکل‌ها، IPهای پرتراکم و زمان‌بندی هشدار، capture را در تب IDS فعال کنید.',
+    vmcTab:'مرکز آسیبِپذیری',
+    vmcTitle:'مرکز مدیریت آسیبِپذیری',
+    vmcDescription:'موجودی دارایی، تاریخچهٔ آسیبِپذیری، رهگیری رفع و اولویتِبندی ریسک بر پایهٔ اسکنها. تطبیق CVE فقط با فایل advisory انجام می‌شود؛ CVSS هرگز ساخته نمی‌شود.',
+    vmcAssetsTitle:'دارایی‌ها (اولویتِبندی)',
+    vmcDetailTitle:'جزئیات دارایی',
+    vmcDetailEmpty:'یک دارایی را انتخاب کنید.',
+    vmcAssetsLabel:'داراییها',
+    vmcOpenVulns:'آسیب باز',
+    vmcCritical:'بحرانی',
+    vmcHigh:'بالا',
+    vmcMedium:'متوسط',
+    vmcLow:'کم',
+    vmcCriticalAssets:'دارایی بحرانی',
+    vmcOverdue:'معوق',
+    vmcEmpty:'هنوز داراییی ثبت نشده. یک اسکن بزنید.',
+    vmcLoading:'در حال بارگذاری…',
+    vmcVulns:'آسیب',
+    vmcNoVulns:'آسیبِپذیری شناخته‌شده‌ای برای این دارایی نیست.',
+    vmcApply:'اعمال',
+    vmcRemediationLog:'تاریخچهٔ رفع',
+    cvssUnknown:'CVSS نامعلوم',
+    unrated:'بدون رتبه',
+    status_open:'باز',
+    status_acknowledged:'تأییدشده',
+    status_fixed:'رفعشده',
+    status_reopened:'دوباره باز',
+    status_accepted_risk:'ریسک پذیرفته',
+    level_CRITICAL:'بحرانی',
+    level_HIGH:'بالا',
+    level_MEDIUM:'متوسط',
+    level_LOW:'کم',
+    level_NONE:'—',
   },
   en: {
     brand:'NetAudit Monitor', authSubtitle:'Sign in to the local network monitoring dashboard', passwordPh:'Password', signIn:'Sign in',
@@ -562,7 +646,39 @@ const translations = {
     lgLocal:'This host', lgGateway:'Gateway', lgHost:'Device', lgObserved:'Observed only', lgObservedLink:'Observed flow', lgLanLink:'Same subnet', lgChanged:'New since baseline',
     topoNodes:'Nodes', topoEdges:'Edges', topoHosts:'Devices', topoGateways:'Gateways', topoObserved:'Observed links',
     topoDetailEmpty:'Select a node to see details.', topoType:'Type', topoPorts:'Ports', topoFindings:'Findings', topoNone:'—',
-    topoAdded:'Added nodes', topoRemoved:'Removed nodes', topoBaselineSaved:'Baseline saved.', topoNoBaseline:'No baseline yet; press “Set as baseline” to start tracking changes.', topoLoading:'Building map…', serverMissing:'The server does not recognize this path; is the dashboard version outdated?', topoZoomIn:'Zoom in', topoZoomOut:'Zoom out', topoFit:'Fit to screen', topoReset:'Reset zoom', topoFull:'Full screen', topoRescan:'Scan & update', topoReload:'Reload last scan', topoScanningNow:'Scanning the network…', topoScanFailed:'Scan did not complete; please try again.', topoHint:'The map reflects the latest scan. After connecting a new device, press “Scan & update”.', trafficTab:'Traffic', trafficTitle:'Live Traffic', trafficDescription:'Real interface throughput read from OS counters (read-only). Streams while this tab is open.', trafficPause:'Pause', trafficResume:'Resume', trafficRefresh:'Refresh', trafficNow:'now', trafficCollecting:'Collecting samples… the chart fills once the network moves.', trafficNoData:'No data available.', lgRx:'Download', lgTx:'Upload', trafficTotalRate:'total', trafficConnsTitle:'Connections', trafficEst:'Established', trafficListen:'Listen', trafficUdp:'UDP', trafficIfaceTitle:'Top interfaces', trafficSource:'Source', trafficPeak:'Peak', trafficTotal:'Total', trafficSamples:'Samples', trafficIfaceCount:'Interfaces', trafficFull:'Full screen', trafficAllIfaces:'All interfaces (aggregate)', trafficScope:'Scope', trafficGaugeTitle:'Instant speed', trafficIfaceChartTitle:'Per interface (Mbps)', trafficHeatTitle:'24-hour usage', trafficProtoTitle:'Protocols / services', trafficTalkersTitle:'Top talkers', trafficAlertsTitle:'Alerts over time', trafficNoIds:'Enable IDS capture (IDS tab) to see protocols, top talkers and alert timing.'
+    topoAdded:'Added nodes', topoRemoved:'Removed nodes', topoBaselineSaved:'Baseline saved.', topoNoBaseline:'No baseline yet; press “Set as baseline” to start tracking changes.', topoLoading:'Building map…', serverMissing:'The server does not recognize this path; is the dashboard version outdated?', topoZoomIn:'Zoom in', topoZoomOut:'Zoom out', topoFit:'Fit to screen', topoReset:'Reset zoom', topoFull:'Full screen', topoRescan:'Scan & update', topoReload:'Reload last scan', topoScanningNow:'Scanning the network…', topoScanFailed:'Scan did not complete; please try again.', topoHint:'The map reflects the latest scan. After connecting a new device, press “Scan & update”.', trafficTab:'Traffic', trafficTitle:'Live Traffic', trafficDescription:'Real interface throughput read from OS counters (read-only). Streams while this tab is open.', trafficPause:'Pause', trafficResume:'Resume', trafficRefresh:'Refresh', trafficNow:'now', trafficCollecting:'Collecting samples… the chart fills once the network moves.', trafficNoData:'No data available.', lgRx:'Download', lgTx:'Upload', trafficTotalRate:'total', trafficConnsTitle:'Connections', trafficEst:'Established', trafficListen:'Listen', trafficUdp:'UDP', trafficIfaceTitle:'Top interfaces', trafficSource:'Source', trafficPeak:'Peak', trafficTotal:'Total', trafficSamples:'Samples', trafficIfaceCount:'Interfaces', trafficFull:'Full screen', trafficAllIfaces:'All interfaces (aggregate)', trafficScope:'Scope', trafficGaugeTitle:'Instant speed', trafficIfaceChartTitle:'Per interface (Mbps)', trafficHeatTitle:'24-hour usage', trafficProtoTitle:'Protocols / services', trafficTalkersTitle:'Top talkers', trafficAlertsTitle:'Alerts over time', trafficNoIds:'Enable IDS capture (IDS tab) to see protocols, top talkers and alert timing.',
+    vmcTab:'VMC',
+    vmcTitle:'Vulnerability Management Center',
+    vmcDescription:'Asset inventory, vulnerability history, remediation tracking and risk prioritization from your scans. CVE matching runs only against supplied advisories; CVSS is never fabricated.',
+    vmcAssetsTitle:'Assets (prioritized)',
+    vmcDetailTitle:'Asset detail',
+    vmcDetailEmpty:'Select an asset.',
+    vmcAssetsLabel:'Assets',
+    vmcOpenVulns:'Open vulns',
+    vmcCritical:'Critical',
+    vmcHigh:'High',
+    vmcMedium:'Medium',
+    vmcLow:'Low',
+    vmcCriticalAssets:'Critical assets',
+    vmcOverdue:'Overdue',
+    vmcEmpty:'No assets yet. Run a scan.',
+    vmcLoading:'Loading...',
+    vmcVulns:'vulns',
+    vmcNoVulns:'No known vulnerabilities for this asset.',
+    vmcApply:'Apply',
+    vmcRemediationLog:'Remediation log',
+    cvssUnknown:'CVSS unknown',
+    unrated:'unrated',
+    status_open:'open',
+    status_acknowledged:'acknowledged',
+    status_fixed:'fixed',
+    status_reopened:'reopened',
+    status_accepted_risk:'accepted risk',
+    level_CRITICAL:'CRITICAL',
+    level_HIGH:'HIGH',
+    level_MEDIUM:'MEDIUM',
+    level_LOW:'LOW',
+    level_NONE:'-',
   }
 };
 function t(key) { return (translations[language] && translations[language][key]) || translations.en[key] || key; }
@@ -580,6 +696,7 @@ function selectTool(sectionId, button) {
   document.querySelectorAll('.tab').forEach(tab => tab.classList.toggle('active', tab === button));
   const grid = document.querySelector('.grid'); if (grid) grid.classList.toggle('solo', sectionId !== 'networkSection');
   if (sectionId === 'topologySection' && !topoData) { loadTopology(); }
+  if (sectionId === 'vmcSection') { loadVMC(); }
   if (sectionId === 'trafficSection') { if (!trafficPaused) startTraffic(); } else { stopTraffic(); }
 }
 async function runEndpointAudit(advanced) {
@@ -650,7 +767,7 @@ function applyLanguage(selected) {
   const checkMap = {udp:'checkUdp',shares:'checkShares',upnp:'checkUpnp',os:'checkOs',mac:'checkMac',creds:'checkCreds',history:'checkHistory',skip:'checkSkip',audit:'checkAudit'};
   document.querySelectorAll('.check').forEach(el => { const input = el.querySelector('input'); const key = input && checkMap[input.id]; el.textContent=''; if (input) el.appendChild(input); el.append(' ' + (key ? t(key) : '')); });
   // Tabs
-  const tabKeys = ['networkTab','endpointTab','advancedTab','reportsTab','idsTab','agentTab','topologyTab','trafficTab'];
+  const tabKeys = ['networkTab','endpointTab','advancedTab','reportsTab','idsTab','agentTab','topologyTab','trafficTab','vmcTab'];
   document.querySelectorAll('.tab').forEach((tab, i) => { if (tabKeys[i]) tab.textContent = t(tabKeys[i]); });
   // Section titles + descriptions + buttons
   $('settingsTitle').textContent = t('settings');
@@ -675,6 +792,10 @@ function applyLanguage(selected) {
   const tIfaceSel = $('trafficIface'); if (tIfaceSel && tIfaceSel.firstElementChild) tIfaceSel.firstElementChild.textContent = t('trafficAllIfaces');
   if (trafficData && trafficData.series && trafficData.series.length) { drawTraffic(); renderTrafficPanels(); }
   else { const te = $('trafficEmpty'); if (te && te.dataset.touched !== '1') te.textContent = t('trafficCollecting'); }
+  // VMC static labels; re-render cached data so severity/status/level words localize too.
+  [['vmcTitle','vmcTitle'],['vmcDescription','vmcDescription'],['vmcAssetsTitle','vmcAssetsTitle'],['vmcDetailTitle','vmcDetailTitle']].forEach(([id,key]) => { const el = $(id); if (el) el.textContent = t(key); });
+  const vmcEmptyEl = $('vmcDetailEmpty'); if (vmcEmptyEl && !vmcSelected) vmcEmptyEl.textContent = t('vmcDetailEmpty');
+  if (vmcData) { renderVMCChips(vmcData); renderVMCAssets(vmcData.assets || []); }
   const topoCtlTitles = { topoZoomIn:'topoZoomIn', topoZoomOut:'topoZoomOut', topoFit:'topoFit', topoReset:'topoReset', topoFullscreen:'topoFull' };
   Object.keys(topoCtlTitles).forEach(fn => { const b = document.querySelector(`.topo-mapctl [data-click="${fn}"]`); if (b) { b.title = t(topoCtlTitles[fn]); b.setAttribute('aria-label', t(topoCtlTitles[fn])); } });
   $('lgLocal').textContent = t('lgLocal'); $('lgGateway').textContent = t('lgGateway'); $('lgHost').textContent = t('lgHost');
@@ -1451,6 +1572,146 @@ fetch('/api/me').then(response => response.json()).then(data => {
   else showLogin();
 }).catch(showLogin);
 
+// ---- Vulnerability Management Center (VMC) ----
+let vmcData = null;
+let vmcSelected = null;
+
+async function loadVMC() {
+  const box = $('vmcAssets');
+  try {
+    const data = await readJson(await apiFetch('/api/vmc', {}, 15000));
+    vmcData = data;
+    renderVMCChips(data);
+    renderVMCAssets(data.assets || []);
+    if (vmcSelected) { await selectVMCAsset(vmcSelected); }
+  } catch (error) {
+    if (box) box.innerHTML = '';
+    const p = document.createElement('div'); p.className = 'panel-empty'; p.textContent = error.message;
+    if (box) box.appendChild(p);
+  }
+}
+
+function renderVMCChips(data) {
+  const wrap = $('vmcChips'); if (!wrap) return;
+  wrap.innerHTML = '';
+  const s = data.summary || {};
+  const sev = s.by_severity || {};
+  const mk = (label, value, cls) => {
+    const el = document.createElement('span'); el.className = 'vmc-chip' + (cls ? ' ' + cls : '');
+    el.append(document.createTextNode(label));
+    const b = document.createElement('b'); b.textContent = String(value); el.appendChild(b);
+    wrap.appendChild(el);
+  };
+  mk(t('vmcAssetsLabel'), s.assets || 0);
+  mk(t('vmcOpenVulns'), s.open_vulns || 0);
+  mk(t('vmcCritical'), sev.CRITICAL || 0, 'crit');
+  mk(t('vmcHigh'), sev.HIGH || 0, 'high');
+  mk(t('vmcMedium'), sev.MEDIUM || 0, 'med');
+  mk(t('vmcLow'), sev.LOW || 0);
+  mk(t('vmcCriticalAssets'), s.critical_assets || 0, 'crit');
+  mk(t('vmcOverdue'), data.overdue || 0);
+}
+
+function renderVMCAssets(list) {
+  const box = $('vmcAssets'); if (!box) return;
+  box.innerHTML = '';
+  if (!list.length) {
+    const p = document.createElement('div'); p.className = 'panel-empty'; p.textContent = t('vmcEmpty'); box.appendChild(p); return;
+  }
+  list.forEach(a => {
+    const row = document.createElement('div'); row.className = 'vmc-asset' + (a.asset_id === vmcSelected ? ' sel' : '');
+    row.dataset.click = 'selectVMCAsset'; row.dataset.id = a.asset_id;
+    const left = document.createElement('div');
+    const id = document.createElement('div'); id.className = 'aid'; id.textContent = a.ip || a.asset_id; left.appendChild(id);
+    const meta = document.createElement('div'); meta.className = 'ameta';
+    const bits = []; if (a.hostname) bits.push(a.hostname); if (a.vendor) bits.push(a.vendor); if (a.os) bits.push(a.os);
+    bits.push((a.open_vulns || 0) + ' ' + t('vmcVulns'));
+    meta.textContent = bits.join(' · '); left.appendChild(meta);
+    row.appendChild(left);
+    const score = document.createElement('span'); score.className = 'vmc-score ' + (a.level || 'NONE');
+    score.textContent = (a.score != null ? a.score : 0) + ' ' + t('level_' + (a.level || 'NONE'));
+    row.appendChild(score);
+    box.appendChild(row);
+  });
+}
+
+async function selectVMCAsset(idOrEl) {
+  const id = typeof idOrEl === 'string' ? idOrEl : idOrEl.dataset.id;
+  vmcSelected = id;
+  document.querySelectorAll('.vmc-asset').forEach(el => el.classList.toggle('sel', el.dataset.id === id));
+  const box = $('vmcDetail'); if (!box) return;
+  box.innerHTML = '';
+  const loading = document.createElement('div'); loading.className = 'panel-empty'; loading.textContent = t('vmcLoading'); box.appendChild(loading);
+  try {
+    const data = await readJson(await apiFetch('/api/vmc/asset?id=' + encodeURIComponent(id), {}, 15000));
+    renderVMCDetail(data.detail);
+  } catch (error) { box.innerHTML = ''; const p = document.createElement('div'); p.className = 'panel-empty'; p.textContent = error.message; box.appendChild(p); }
+}
+
+function renderVMCDetail(detail) {
+  const box = $('vmcDetail'); if (!box) return;
+  box.innerHTML = '';
+  const asset = detail.asset || {};
+  const head = document.createElement('div'); head.className = 'dhead';
+  const parts = [asset.ip || asset.asset_id];
+  if (asset.mac) parts.push(asset.mac);
+  if (asset.vendor) parts.push(asset.vendor);
+  if (asset.os) parts.push(asset.os);
+  head.textContent = parts.join(' · '); box.appendChild(head);
+
+  const vulns = detail.vulns || [];
+  if (!vulns.length) {
+    const none = document.createElement('div'); none.className = 'panel-empty'; none.textContent = t('vmcNoVulns'); box.appendChild(none);
+  }
+  vulns.forEach(v => {
+    const card = document.createElement('div'); card.className = 'vmc-vuln';
+    card.dataset.asset = v.asset_id; card.dataset.cve = v.cve; card.dataset.product = v.product || '';
+    const top = document.createElement('div'); top.className = 'vtop';
+    const cve = document.createElement('span'); cve.className = 'cve'; cve.textContent = v.cve; top.appendChild(cve);
+    const badge = document.createElement('span'); badge.className = 'badge ' + (v.status || 'open'); badge.textContent = t('status_' + (v.status || 'open')); top.appendChild(badge);
+    card.appendChild(top);
+    const meta = document.createElement('div'); meta.className = 'vmeta';
+    const seg = [v.product, v.version].filter(Boolean).join(' ');
+    const bits = [seg, v.cpe || '', v.cvss != null ? ('CVSS ' + v.cvss) : t('cvssUnknown'), (v.severity || t('unrated'))].filter(Boolean);
+    meta.textContent = bits.join(' · '); card.appendChild(meta);
+    const ctl = document.createElement('div'); ctl.className = 'vctl';
+    const sel = document.createElement('select');
+    (vmcData && vmcData.statuses ? vmcData.statuses : ['open','acknowledged','fixed','reopened','accepted_risk']).forEach(st => {
+      const opt = document.createElement('option'); opt.value = st; opt.textContent = t('status_' + st); if (st === v.status) opt.selected = true; sel.appendChild(opt);
+    });
+    ctl.appendChild(sel);
+    const btn = document.createElement('button'); btn.textContent = t('vmcApply'); btn.dataset.click = 'setVMCStatus'; ctl.appendChild(btn);
+    card.appendChild(ctl);
+    box.appendChild(card);
+  });
+
+  const events = detail.events || [];
+  if (events.length) {
+    const ev = document.createElement('div'); ev.className = 'vmc-events';
+    const title = document.createElement('div'); title.textContent = t('vmcRemediationLog'); ev.appendChild(title);
+    events.slice(-8).reverse().forEach(e => {
+      const line = document.createElement('div'); line.className = 'ev';
+      const when = e.at ? new Date(e.at * 1000).toLocaleString(language === 'fa' ? 'fa-IR' : 'en-US') : '';
+      line.textContent = when + ' — ' + (e.from_status || '') + ' → ' + (e.to_status || '') + ' (' + (e.actor || '') + ')' + (e.note ? ': ' + e.note : '');
+      ev.appendChild(line);
+    });
+    box.appendChild(ev);
+  }
+}
+
+async function setVMCStatus(el) {
+  const card = el.closest('.vmc-vuln'); if (!card) return;
+  const sel = card.querySelector('select');
+  const status = sel ? sel.value : '';
+  try {
+    const response = await apiFetch('/api/vmc/remediate', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({asset_id: card.dataset.asset, cve: card.dataset.cve, product: card.dataset.product, status: status, actor: 'operator'})});
+    await readJson(response);
+    await selectVMCAsset(card.dataset.asset);
+    const top = await readJson(await apiFetch('/api/vmc', {}, 15000)); vmcData = top; renderVMCChips(top); renderVMCAssets(top.assets || []);
+  } catch (error) { const box = $('vmcDetail'); if (box) { const p = document.createElement('div'); p.className = 'panel-empty panel-hint'; p.textContent = error.message; box.prepend(p); } }
+}
+
 // Event wiring. The page's CSP forbids inline event-handler attributes, so
 // elements declare what they do with data-click / data-change / data-input /
 // data-submit and this table maps those names to functions.
@@ -1460,6 +1721,7 @@ const ACTIONS = {
     loadTopology, saveTopologyBaseline, topoSearch, rescanTopology,
     topoZoomIn, topoZoomOut, topoFit, topoReset, topoFullscreen,
     toggleTraffic, loadTraffic, trafficFullscreen,
+    selectVMCAsset, setVMCStatus,
     selectTool: el => selectTool(el.dataset.section, el),
     runEndpointAudit: el => runEndpointAudit(el.dataset.advanced === 'true'),
     loadHistorical: el => loadHistorical(el.dataset.id)
