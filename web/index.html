@@ -114,9 +114,14 @@
 /* Live Traffic */
 .traffic-wrap { display:grid; grid-template-columns:1fr 260px; gap:14px; }
 @media (max-width:820px) { .traffic-wrap { grid-template-columns:1fr; } }
-.traffic-stage { position:relative; background:radial-gradient(1200px 600px at 50% -10%, #0d2036 0%, #060d18 60%); border:1px solid #1b2d45; border-radius:14px; height:clamp(300px,46vh,460px); overflow:hidden; }
-.traffic-stage:fullscreen { height:100vh; border-radius:0; }
+.traffic-left { display:flex; flex-direction:column; gap:14px; min-height:0; }
+.traffic-stage { position:relative; flex:1 1 auto; min-height:clamp(240px,38vh,420px); background:radial-gradient(1200px 600px at 50% -10%, #0d2036 0%, #060d18 60%); border:1px solid #1b2d45; border-radius:14px; overflow:hidden; }
+.traffic-stage:fullscreen { flex:none; height:100vh; border-radius:0; }
 #trafficChart { width:100%; height:100%; display:block; }
+.traffic-pps-card { position:relative; flex:0 0 auto; background:radial-gradient(1200px 600px at 50% -10%, #0d2036 0%, #060d18 60%); border:1px solid #1b2d45; border-radius:14px; padding:10px 12px; }
+.tpanel-head { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.tpanel-head .card-title { margin-bottom:0; }
+#trafficPpsChart { width:100%; height:130px; display:block; margin-top:6px; }
 .traffic-legend { position:absolute; top:12px; inset-inline-start:14px; display:flex; gap:16px; z-index:3; }
 .traffic-legend .lg { display:flex; align-items:center; gap:6px; font-size:12.5px; color:#9fb8d4; }
 .lg-swatch { width:16px; height:3px; border-radius:2px; display:inline-block; }
@@ -161,6 +166,32 @@
 .gauge-read span { font-size:12px; color:#7f9bbd; }
 .traffic-panels { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px; margin-top:14px; }
 .tpanel { background:#0a1422; border:1px solid #21324a; border-radius:12px; padding:12px; }
+/* Audit log */
+.audit-list { display:flex; flex-direction:column; gap:6px; }
+.audit-row { display:grid; grid-template-columns:150px 130px 120px 1fr 90px; gap:10px; align-items:center; background:#0a1422; border:1px solid #1e3049; border-radius:8px; padding:8px 10px; font-size:12.5px; }
+.audit-row .a-time { color:#7f9bbd; font-variant-numeric:tabular-nums; }
+.audit-row .a-actor { color:#cfe4ff; font-weight:700; }
+.audit-row .a-where { color:#9fb8d4; }
+.audit-row .a-where .a-os { color:#e6f1ff; }
+.audit-row .a-event { color:#e6f1ff; }
+.audit-row .a-event b { color:#22d3ee; }
+.audit-row .a-detail { color:#7f9bbd; font-size:11.5px; }
+.a-result { text-align:center; border-radius:6px; padding:2px 6px; font-size:11px; font-weight:700; }
+.a-result.success { background:#0f2e22; color:#4ade80; }
+.a-result.failure { background:#3a1420; color:#f87171; }
+.a-result.accepted { background:#122a44; color:#60a5fa; }
+.audit-empty { color:#7f9bbd; padding:10px; }
+.badge { font-size:11.5px; padding:3px 8px; border-radius:20px; font-weight:700; }
+.badge.ok { background:#0f2e22; color:#4ade80; }
+.badge.bad { background:#3a1420; color:#f87171; }
+@media (max-width:820px) { .audit-row { grid-template-columns:1fr 1fr; } }
+/* History delete toolbar */
+.hist-tools { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:8px 0; }
+.hist-tools .check { display:flex; align-items:center; gap:6px; }
+.history .hist-row { display:flex; align-items:center; gap:8px; margin:0; text-align:right; background:#12203a; border:1px solid #21324a; border-radius:8px; padding:0; }
+.history .hist-row .hist-check { margin:0 8px; }
+.history .hist-row .hist-view { border:none; background:transparent; text-align:right; flex:1; padding:8px; }
+button.danger { border-color:#7f2739; color:#fca5a5; }
 .tpanel svg { width:100%; height:auto; display:block; }
 .iface-bar { transition:height .5s ease, y .5s ease; }
 .bar-axis-text { fill:#5b7699; font:9px system-ui,Segoe UI,sans-serif; }
@@ -254,6 +285,7 @@
     <button class="tab" data-section="topologySection" data-click="selectTool">Topology</button>
     <button class="tab" data-section="trafficSection" data-click="selectTool">Traffic</button>
 <button class="tab" data-section="vmcSection" data-click="selectTool">VMC</button>
+    <button class="tab" data-section="auditSection" data-click="selectTool">Audit Log</button>
   </nav>
   <div class="grid">
     <section id="networkSection" class="panel tool-section active">
@@ -391,6 +423,7 @@
         <button class="secondary" data-click="loadTraffic" id="trafficRefreshBtn">Refresh</button>
       </div>
       <div class="traffic-wrap">
+        <div class="traffic-left">
         <div class="traffic-stage" id="trafficStage">
           <svg id="trafficChart" preserveAspectRatio="none" role="img" aria-label="Live network throughput chart"></svg>
           <div class="traffic-legend">
@@ -402,6 +435,14 @@
           </div>
           <div id="trafficEmpty" class="topo-empty">Collecting samples… traffic appears once the network moves.</div>
         </div>
+        <div class="traffic-pps-card">
+          <div class="tpanel-head">
+            <span id="trafficPpsTitle" class="card-title">Packets / second (pps)</span>
+            <span id="hudPps" class="hud-val subtle"></span>
+          </div>
+          <svg id="trafficPpsChart" preserveAspectRatio="none" role="img" aria-label="Packets per second chart"></svg>
+        </div>
+        </div><!-- /traffic-left -->
         <aside class="topo-side">
           <div class="traffic-gauge-card">
             <div id="trafficGaugeTitle" class="card-title">Instant speed</div>
@@ -462,6 +503,16 @@
         </div>
       </div>
     </section>
+    <section id="auditSection" class="panel tool-section">
+      <h2 id="auditTitle">Audit log</h2>
+      <div id="auditDescription" class="subtle">Every action taken in this tool — who, from which IP, on which OS/browser. Append-only and hash-chained: entries cannot be deleted, and tampering is detected.</div>
+      <div class="filters">
+        <input id="auditSearch" data-input="filterAudit" placeholder="Filter by actor, IP, event or OS">
+        <button class="secondary" data-click="loadAudit" id="auditRefreshBtn">Refresh</button>
+        <span id="auditIntegrity" class="badge"></span>
+      </div>
+      <div id="auditView" class="audit-list empty">No audit entries yet.</div>
+    </section>
     <section id="scanDashboard" class="panel">
       <div class="status"><span id="dot" class="dot"></span><div><b id="status">Ready</b><div id="message" class="subtle">Ready to start a scan</div></div></div>
       <div class="progress"><span id="bar"></span></div>
@@ -474,6 +525,11 @@
       <h2 id="activityTitle" style="margin-top:22px">Live activity</h2>
       <div id="activity" class="log">No activity yet.</div>
       <h2 id="historyTitle" style="margin-top:22px">Scan history</h2>
+      <div class="hist-tools">
+        <label class="check"><input type="checkbox" id="histSelectAll" data-change="toggleAllHistory"> <span id="histSelectAllLabel">Select all</span></label>
+        <button class="secondary" data-click="deleteSelectedHistory" id="histDeleteSelBtn">Delete selected</button>
+        <button class="secondary danger" data-click="deleteAllHistory" id="histDeleteAllBtn">Delete all</button>
+      </div>
       <div id="historyView" class="history empty">No scan history.</div>
     </section>
   </div>
@@ -572,7 +628,7 @@ const translations = {
     lgLocal:'این سیستم', lgGateway:'Gateway', lgHost:'دستگاه', lgObserved:'فقط مشاهده‌شده', lgObservedLink:'جریان مشاهده‌شده', lgLanLink:'هم‌ساب‌نت', lgChanged:'جدید از آخرین Baseline',
     topoNodes:'گره‌ها', topoEdges:'یال‌ها', topoHosts:'دستگاه', topoGateways:'Gateway', topoObserved:'یال مشاهده‌شده',
     topoDetailEmpty:'برای دیدن جزئیات روی یک گره کلیک کنید.', topoType:'نوع', topoPorts:'پورت‌ها', topoFindings:'یافته‌ها', topoNone:'—',
-    topoAdded:'گره‌های جدید', topoRemoved:'گره‌های حذف‌شده', topoBaselineSaved:'Baseline ذخیره شد.', topoNoBaseline:'هنوز Baseline ثبت نشده؛ «ثبت به‌عنوان Baseline» را بزنید تا تغییرات مشخص شود.', topoLoading:'در حال ساخت نقشه…', serverMissing:'سرور این مسیر را نمی‌شناسد؛ نسخهٔ داشبورد قدیمی است؟', topoZoomIn:'بزرگ‌نمایی', topoZoomOut:'کوچک‌نمایی', topoFit:'نمایش کامل', topoReset:'بازنشانی زوم', topoFull:'تمام‌صفحه', topoRescan:'اسکن و به‌روزرسانی', topoReload:'بارگذاری آخرین اسکن', topoScanningNow:'در حال اسکن شبکه…', topoScanFailed:'اسکن کامل نشد؛ دوباره امتحان کنید.', topoHint:'نقشه بر پایهٔ آخرین اسکن است. بعد از اتصال دستگاه جدید، «اسکن و به‌روزرسانی» را بزنید.', trafficTab:'ترافیک', trafficTitle:'ترافیک زنده', trafficDescription:'نرخ واقعی ترددهای رابط از شمارنده‌های سیستم‌عامل (فقط‌خواندنی). وقتی این تب باز است جریان دارد.', trafficPause:'توقف', trafficResume:'ادامه', trafficRefresh:'نوسازی', trafficNow:'اکنون', trafficCollecting:'در حال جمع‌آوری نمونه… با حرکت شبکه نمودار پر می‌شود.', trafficNoData:'داده‌ای در دسترس نیست.', lgRx:'دانلود', lgTx:'آپلود', trafficTotalRate:'کل', trafficConnsTitle:'اتصالات', trafficEst:'Established', trafficListen:'Listen', trafficUdp:'UDP', trafficIfaceTitle:'رابط‌های برتر', trafficSource:'Source', trafficPeak:'Peak', trafficTotal:'مجموع', trafficSamples:'نمونه‌ها', trafficIfaceCount:'رابط‌ها', trafficFull:'تمام‌صفحه', trafficAllIfaces:'همهٔ رابط‌ها (تجمیعی)', trafficScope:'محدوده', trafficGaugeTitle:'سرعت لحظه‌ای', trafficIfaceChartTitle:'هر رابط (Mbps)', trafficHeatTitle:'مصرف ۲۴ ساعته', trafficProtoTitle:'پروتکل‌ها / سرویس‌ها', trafficTalkersTitle:'پرتراکم‌ترین IPها', trafficAlertsTitle:'هشدارها در زمان', trafficNoIds:'برای دیدن پروتکل‌ها، IPهای پرتراکم و زمان‌بندی هشدار، capture را در تب IDS فعال کنید.',
+    topoAdded:'گره‌های جدید', topoRemoved:'گره‌های حذف‌شده', topoBaselineSaved:'Baseline ذخیره شد.', topoNoBaseline:'هنوز Baseline ثبت نشده؛ «ثبت به‌عنوان Baseline» را بزنید تا تغییرات مشخص شود.', topoLoading:'در حال ساخت نقشه…', serverMissing:'سرور این مسیر را نمی‌شناسد؛ نسخهٔ داشبورد قدیمی است؟', topoZoomIn:'بزرگ‌نمایی', topoZoomOut:'کوچک‌نمایی', topoFit:'نمایش کامل', topoReset:'بازنشانی زوم', topoFull:'تمام‌صفحه', topoRescan:'اسکن و به‌روزرسانی', topoReload:'بارگذاری آخرین اسکن', topoScanningNow:'در حال اسکن شبکه…', topoScanFailed:'اسکن کامل نشد؛ دوباره امتحان کنید.', topoHint:'نقشه بر پایهٔ آخرین اسکن است. بعد از اتصال دستگاه جدید، «اسکن و به‌روزرسانی» را بزنید.', trafficTab:'ترافیک', trafficTitle:'ترافیک زنده', trafficDescription:'نرخ واقعی ترددهای رابط از شمارنده‌های سیستم‌عامل (فقط‌خواندنی). وقتی این تب باز است جریان دارد.', trafficPause:'توقف', trafficResume:'ادامه', trafficRefresh:'نوسازی', trafficNow:'اکنون', trafficCollecting:'در حال جمع‌آوری نمونه… با حرکت شبکه نمودار پر می‌شود.', trafficNoData:'داده‌ای در دسترس نیست.', lgRx:'دانلود', lgTx:'آپلود', trafficTotalRate:'کل', trafficConnsTitle:'اتصالات', trafficPpsTitle:'بسته در ثانیه (pps)',auditTab:'لاگ ممیزی', auditTitle:'لاگ ممیزی', auditDescription:'هر اقدام در این ابزار — چه کسی، از چه IP، روی چه سیستم‌عامل/مرورگری. فقط-افزودنی و زنجیرهٔ هش: ورودی‌ها قابل حذف نیستند و دستکاری تشخیص داده می‌شود.', auditRefresh:'نوسازی', auditSearchPh:'فیلتر بر اساس کاربر، IP، رویداد یا سیستم‌عامل', auditNone:'هیچ رویدادی ثبت نشده است.', auditOk:'✓ زنجیرهٔ هش سالم ({n} ورودی)', auditBad:'⚠ دستکاری در لاگ شناسایی شد', histSelectAll:'انتخاب همه', histDeleteSel:'حذف انتخاب‌شده‌ها', histDeleteAll:'حذف همه', histDeleteConfirmSel:'{n} اسکن حذف شود؟ این عمل قابل بازگشت نیست.', histDeleteConfirmAll:'همهٔ تاریخچهٔ اسکن حذف شود؟ این عمل قابل بازگشت نیست.', histNoneSelected:'هیچ اسکنی انتخاب نشده است.', histDeleteFailed:'حذف انجام نشد.',  trafficEst:'Established', trafficListen:'Listen', trafficUdp:'UDP', trafficIfaceTitle:'رابط‌های برتر', trafficSource:'Source', trafficPeak:'Peak', trafficTotal:'مجموع', trafficSamples:'نمونه‌ها', trafficIfaceCount:'رابط‌ها', trafficFull:'تمام‌صفحه', trafficAllIfaces:'همهٔ رابط‌ها (تجمیعی)', trafficScope:'محدوده', trafficGaugeTitle:'سرعت لحظه‌ای', trafficIfaceChartTitle:'هر رابط (Mbps)', trafficHeatTitle:'مصرف ۲۴ ساعته', trafficProtoTitle:'پروتکل‌ها / سرویس‌ها', trafficTalkersTitle:'پرتراکم‌ترین IPها', trafficAlertsTitle:'هشدارها در زمان', trafficNoIds:'برای دیدن پروتکل‌ها، IPهای پرتراکم و زمان‌بندی هشدار، capture را در تب IDS فعال کنید.',
     vmcTab:'مرکز آسیبِپذیری',
     vmcTitle:'مرکز مدیریت آسیبِپذیری',
     vmcDescription:'موجودی دارایی، تاریخچهٔ آسیبِپذیری، رهگیری رفع و اولویتِبندی ریسک بر پایهٔ اسکنها. تطبیق CVE فقط با فایل advisory انجام می‌شود؛ CVSS هرگز ساخته نمی‌شود.',
@@ -646,7 +702,7 @@ const translations = {
     lgLocal:'This host', lgGateway:'Gateway', lgHost:'Device', lgObserved:'Observed only', lgObservedLink:'Observed flow', lgLanLink:'Same subnet', lgChanged:'New since baseline',
     topoNodes:'Nodes', topoEdges:'Edges', topoHosts:'Devices', topoGateways:'Gateways', topoObserved:'Observed links',
     topoDetailEmpty:'Select a node to see details.', topoType:'Type', topoPorts:'Ports', topoFindings:'Findings', topoNone:'—',
-    topoAdded:'Added nodes', topoRemoved:'Removed nodes', topoBaselineSaved:'Baseline saved.', topoNoBaseline:'No baseline yet; press “Set as baseline” to start tracking changes.', topoLoading:'Building map…', serverMissing:'The server does not recognize this path; is the dashboard version outdated?', topoZoomIn:'Zoom in', topoZoomOut:'Zoom out', topoFit:'Fit to screen', topoReset:'Reset zoom', topoFull:'Full screen', topoRescan:'Scan & update', topoReload:'Reload last scan', topoScanningNow:'Scanning the network…', topoScanFailed:'Scan did not complete; please try again.', topoHint:'The map reflects the latest scan. After connecting a new device, press “Scan & update”.', trafficTab:'Traffic', trafficTitle:'Live Traffic', trafficDescription:'Real interface throughput read from OS counters (read-only). Streams while this tab is open.', trafficPause:'Pause', trafficResume:'Resume', trafficRefresh:'Refresh', trafficNow:'now', trafficCollecting:'Collecting samples… the chart fills once the network moves.', trafficNoData:'No data available.', lgRx:'Download', lgTx:'Upload', trafficTotalRate:'total', trafficConnsTitle:'Connections', trafficEst:'Established', trafficListen:'Listen', trafficUdp:'UDP', trafficIfaceTitle:'Top interfaces', trafficSource:'Source', trafficPeak:'Peak', trafficTotal:'Total', trafficSamples:'Samples', trafficIfaceCount:'Interfaces', trafficFull:'Full screen', trafficAllIfaces:'All interfaces (aggregate)', trafficScope:'Scope', trafficGaugeTitle:'Instant speed', trafficIfaceChartTitle:'Per interface (Mbps)', trafficHeatTitle:'24-hour usage', trafficProtoTitle:'Protocols / services', trafficTalkersTitle:'Top talkers', trafficAlertsTitle:'Alerts over time', trafficNoIds:'Enable IDS capture (IDS tab) to see protocols, top talkers and alert timing.',
+    topoAdded:'Added nodes', topoRemoved:'Removed nodes', topoBaselineSaved:'Baseline saved.', topoNoBaseline:'No baseline yet; press “Set as baseline” to start tracking changes.', topoLoading:'Building map…', serverMissing:'The server does not recognize this path; is the dashboard version outdated?', topoZoomIn:'Zoom in', topoZoomOut:'Zoom out', topoFit:'Fit to screen', topoReset:'Reset zoom', topoFull:'Full screen', topoRescan:'Scan & update', topoReload:'Reload last scan', topoScanningNow:'Scanning the network…', topoScanFailed:'Scan did not complete; please try again.', topoHint:'The map reflects the latest scan. After connecting a new device, press “Scan & update”.', trafficTab:'Traffic', trafficTitle:'Live Traffic', trafficDescription:'Real interface throughput read from OS counters (read-only). Streams while this tab is open.', trafficPause:'Pause', trafficResume:'Resume', trafficRefresh:'Refresh', trafficNow:'now', trafficCollecting:'Collecting samples… the chart fills once the network moves.', trafficNoData:'No data available.', lgRx:'Download', lgTx:'Upload', trafficTotalRate:'total', trafficConnsTitle:'Connections', trafficPpsTitle:'Packets / second (pps)',auditTab:'Audit Log', auditTitle:'Audit log', auditDescription:'Every action taken in this tool - who, from which IP, on which OS/browser. Append-only and hash-chained: entries cannot be deleted and tampering is detected.', auditRefresh:'Refresh', auditSearchPh:'Filter by actor, IP, event or OS', auditNone:'No audit entries yet.', auditOk:'hash chain intact ({n} entries)', auditBad:'tampering detected in the log', histSelectAll:'Select all', histDeleteSel:'Delete selected', histDeleteAll:'Delete all', histDeleteConfirmSel:'Delete {n} scan(s)? This cannot be undone.', histDeleteConfirmAll:'Delete ALL scan history? This cannot be undone.', histNoneSelected:'No scans selected.', histDeleteFailed:'Delete failed.',  trafficEst:'Established', trafficListen:'Listen', trafficUdp:'UDP', trafficIfaceTitle:'Top interfaces', trafficSource:'Source', trafficPeak:'Peak', trafficTotal:'Total', trafficSamples:'Samples', trafficIfaceCount:'Interfaces', trafficFull:'Full screen', trafficAllIfaces:'All interfaces (aggregate)', trafficScope:'Scope', trafficGaugeTitle:'Instant speed', trafficIfaceChartTitle:'Per interface (Mbps)', trafficHeatTitle:'24-hour usage', trafficProtoTitle:'Protocols / services', trafficTalkersTitle:'Top talkers', trafficAlertsTitle:'Alerts over time', trafficNoIds:'Enable IDS capture (IDS tab) to see protocols, top talkers and alert timing.',
     vmcTab:'VMC',
     vmcTitle:'Vulnerability Management Center',
     vmcDescription:'Asset inventory, vulnerability history, remediation tracking and risk prioritization from your scans. CVE matching runs only against supplied advisories; CVSS is never fabricated.',
@@ -697,6 +753,7 @@ function selectTool(sectionId, button) {
   const grid = document.querySelector('.grid'); if (grid) grid.classList.toggle('solo', sectionId !== 'networkSection');
   if (sectionId === 'topologySection' && !topoData) { loadTopology(); }
   if (sectionId === 'vmcSection') { loadVMC(); }
+  if (sectionId === 'auditSection') { loadAudit(); }
   if (sectionId === 'trafficSection') { if (!trafficPaused) startTraffic(); } else { stopTraffic(); }
 }
 async function runEndpointAudit(advanced) {
@@ -767,7 +824,7 @@ function applyLanguage(selected) {
   const checkMap = {udp:'checkUdp',shares:'checkShares',upnp:'checkUpnp',os:'checkOs',mac:'checkMac',creds:'checkCreds',history:'checkHistory',skip:'checkSkip',audit:'checkAudit'};
   document.querySelectorAll('.check').forEach(el => { const input = el.querySelector('input'); const key = input && checkMap[input.id]; el.textContent=''; if (input) el.appendChild(input); el.append(' ' + (key ? t(key) : '')); });
   // Tabs
-  const tabKeys = ['networkTab','endpointTab','advancedTab','reportsTab','idsTab','agentTab','topologyTab','trafficTab','vmcTab'];
+  const tabKeys = ['networkTab','endpointTab','advancedTab','reportsTab','idsTab','agentTab','topologyTab','trafficTab','vmcTab','auditTab'];
   document.querySelectorAll('.tab').forEach((tab, i) => { if (tabKeys[i]) tab.textContent = t(tabKeys[i]); });
   // Section titles + descriptions + buttons
   $('settingsTitle').textContent = t('settings');
@@ -788,7 +845,7 @@ function applyLanguage(selected) {
   const tr = $('trafficRefreshBtn'); if (tr) tr.textContent = t('trafficRefresh');
   $('lgRx').textContent = t('lgRx'); $('lgTx').textContent = t('lgTx');
   $('trafficConnsTitle').textContent = t('trafficConnsTitle'); $('trafficIfaceTitle').textContent = t('trafficIfaceTitle');
-  [['trafficGaugeTitle','trafficGaugeTitle'],['trafficIfaceChartTitle','trafficIfaceChartTitle'],['trafficHeatTitle','trafficHeatTitle'],['trafficProtoTitle','trafficProtoTitle'],['trafficTalkersTitle','trafficTalkersTitle'],['trafficAlertsTitle','trafficAlertsTitle']].forEach(([id,key]) => { const el = $(id); if (el) el.textContent = t(key); });
+  [['trafficGaugeTitle','trafficGaugeTitle'],['trafficIfaceChartTitle','trafficIfaceChartTitle'],['trafficHeatTitle','trafficHeatTitle'],['trafficProtoTitle','trafficProtoTitle'],['trafficTalkersTitle','trafficTalkersTitle'],['trafficAlertsTitle','trafficAlertsTitle'],['trafficPpsTitle','trafficPpsTitle']].forEach(([id,key]) => { const el = $(id); if (el) el.textContent = t(key); });
   const tIfaceSel = $('trafficIface'); if (tIfaceSel && tIfaceSel.firstElementChild) tIfaceSel.firstElementChild.textContent = t('trafficAllIfaces');
   if (trafficData && trafficData.series && trafficData.series.length) { drawTraffic(); renderTrafficPanels(); }
   else { const te = $('trafficEmpty'); if (te && te.dataset.touched !== '1') te.textContent = t('trafficCollecting'); }
@@ -796,6 +853,14 @@ function applyLanguage(selected) {
   [['vmcTitle','vmcTitle'],['vmcDescription','vmcDescription'],['vmcAssetsTitle','vmcAssetsTitle'],['vmcDetailTitle','vmcDetailTitle']].forEach(([id,key]) => { const el = $(id); if (el) el.textContent = t(key); });
   const vmcEmptyEl = $('vmcDetailEmpty'); if (vmcEmptyEl && !vmcSelected) vmcEmptyEl.textContent = t('vmcDetailEmpty');
   if (vmcData) { renderVMCChips(vmcData); renderVMCAssets(vmcData.assets || []); }
+  // Audit tab + history-delete labels
+  const auditTitleEl = $('auditTitle'); if (auditTitleEl) auditTitleEl.textContent = t('auditTitle');
+  const auditDescEl = $('auditDescription'); if (auditDescEl) auditDescEl.textContent = t('auditDescription');
+  const auditRf = $('auditRefreshBtn'); if (auditRf) auditRf.textContent = t('auditRefresh');
+  const auditSearchEl = $('auditSearch'); if (auditSearchEl) auditSearchEl.placeholder = t('auditSearchPh');
+  const hsAll = $('histSelectAllLabel'); if (hsAll) hsAll.textContent = t('histSelectAll');
+  const hsSel = $('histDeleteSelBtn'); if (hsSel) hsSel.textContent = t('histDeleteSel');
+  const hsDelAll = $('histDeleteAllBtn'); if (hsDelAll) hsDelAll.textContent = t('histDeleteAll');
   const topoCtlTitles = { topoZoomIn:'topoZoomIn', topoZoomOut:'topoZoomOut', topoFit:'topoFit', topoReset:'topoReset', topoFullscreen:'topoFull' };
   Object.keys(topoCtlTitles).forEach(fn => { const b = document.querySelector(`.topo-mapctl [data-click="${fn}"]`); if (b) { b.title = t(topoCtlTitles[fn]); b.setAttribute('aria-label', t(topoCtlTitles[fn])); } });
   $('lgLocal').textContent = t('lgLocal'); $('lgGateway').textContent = t('lgGateway'); $('lgHost').textContent = t('lgHost');
@@ -920,8 +985,11 @@ function renderFindings() {
 }
 async function loadHistory() {
   const data = await (await apiFetch('/api/history')).json();
-  $('historyView').className = data.history.length ? 'history' : 'history empty';
-  $('historyView').innerHTML = data.history.length ? data.history.map(item=>`<button data-click="loadHistorical" data-id="${escapeHtml(item.id)}">${escapeHtml(item.created)} · ${escapeHtml(item.target)} · ${item.findings} ${t('findings')}</button>`).join('') : t('noHistory');
+  const list = data.history || [];
+  const view = $('historyView');
+  view.className = list.length ? 'history' : 'history empty';
+  view.innerHTML = list.length ? list.map(item => `<div class="hist-row"><input type="checkbox" class="hist-check" value="${escapeHtml(item.id)}"><button class="hist-view" data-click="loadHistorical" data-id="${escapeHtml(item.id)}">${escapeHtml(item.created)} | ${escapeHtml(item.target)} | ${item.findings} ${t('findings')}</button></div>`).join('') : t('noHistory');
+  const sel = $('histSelectAll'); if (sel) sel.checked = false;
 }
 async function loadHistorical(id) { const data = await (await apiFetch(`/api/history/report?id=${encodeURIComponent(id)}`)).json(); if (data.report) { render(data.report); $('status').textContent=t('historical'); $('message').textContent=t('historicalMessage'); } }
 function escapeHtml(value) { return String(value).replace(/[&<>'"]/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char])); }
@@ -1246,6 +1314,19 @@ function trafficPointRates(p) {
   const v = p.per_interface && p.per_interface[trafficIface];
   return v ? { rx: v.rx_bps || 0, tx: v.tx_bps || 0 } : { rx: 0, tx: 0 };
 }
+// Packets-per-second, scoped to the selected interface (aggregate when none chosen).
+function trafficPointPps(p) {
+  if (!p) return { rx: 0, tx: 0 };
+  if (!trafficIface) return { rx: p.rx_pps || 0, tx: p.tx_pps || 0 };
+  const v = p.per_interface && p.per_interface[trafficIface];
+  return v ? { rx: v.rx_pps || 0, tx: v.tx_pps || 0 } : { rx: 0, tx: 0 };
+}
+function fmtPps(n) {
+  if (n == null) return '?"';
+  const u = ['p/s', 'Kp/s', 'Mp/s']; let i = 0, v = n;
+  while (v >= 1000 && i < u.length - 1) { v /= 1000; i++; }
+  return (i > 0 && v < 10 ? v.toFixed(1) : Math.round(v)) + ' ' + u[i];
+}
 function trafficIfaceCumulative(name) {
   const list = (trafficData && trafficData.interfaces) || [];
   const hit = list.find(i => i.name === name);
@@ -1350,6 +1431,48 @@ function drawTraffic() {
   $('hudTx').textContent = fmtRate(lastR.tx);
   drawDonut(last); renderIfaceBars(last); renderConns(last.conns || (trafficData && trafficData.connections)); renderStats(vis);
 }
+// Secondary time-series: packets per second, sharing the main chart's exact time window.
+// Small-packet floods, scans and DDoS amplification are invisible in Mbps but spike here.
+function trafficVisibleSeries() {
+  const s = (trafficData && trafficData.series) || [];
+  const lastTs = s.length ? s[s.length - 1].t : Date.now() / 1000;
+  return s.filter(p => p.t >= lastTs - trafficSpan);
+}
+function drawPps() {
+  const svg = $('trafficPpsChart'); if (!svg) return;
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  const hud = $('hudPps');
+  const vis = trafficVisibleSeries();
+  if (!vis.length) { if (hud) hud.textContent = ''; return; }
+  const w = svg.clientWidth || svg.parentNode.clientWidth || 900;
+  const h = svg.clientHeight || 112;
+  svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+  const padL = 56, padR = 14, padT = 8, padB = 14;
+  const x0 = padL, y0 = padT, x1 = w - padR, y1 = h - padB;
+  let max = 0; vis.forEach(p => { const r = trafficPointPps(p); max = Math.max(max, r.rx, r.tx); });
+  max = niceMax(max);
+  const n = vis.length;
+  const xAt = i => n === 1 ? (x0 + x1) / 2 : x0 + (i / (n - 1)) * (x1 - x0);
+  const yAt = v => y1 - (v / max) * (y1 - y0);
+  const defs = trafficEl('defs'); defs.appendChild(trafficGradient('gradPpsRx', '#34d399')); defs.appendChild(trafficGradient('gradPpsTx', '#f472b6')); svg.appendChild(defs);
+  const grid = trafficEl('g');
+  [0, 0.5, 1].forEach(f => {
+    const val = max * f, y = yAt(val);
+    grid.appendChild(trafficEl('line', { x1: x0, y1: y, x2: x1, y2: y, class: 'traffic-grid' }));
+    const lab = trafficEl('text', { x: x0 - 8, y: y + 3, 'text-anchor': 'end', class: 'traffic-axis-text' }); lab.textContent = fmtPps(val); grid.appendChild(lab);
+  });
+  svg.appendChild(grid);
+  const rxPts = vis.map((p, i) => [xAt(i), yAt(trafficPointPps(p).rx)]);
+  const txPts = vis.map((p, i) => [xAt(i), yAt(trafficPointPps(p).tx)]);
+  svg.appendChild(trafficArea(txPts, y1, 'url(#gradPpsTx)'));
+  svg.appendChild(trafficArea(rxPts, y1, 'url(#gradPpsRx)'));
+  svg.appendChild(trafficLine(txPts, '#f472b6'));
+  svg.appendChild(trafficLine(rxPts, '#34d399'));
+  const lastR = trafficPointPps(vis[vis.length - 1]);
+  svg.appendChild(trafficNow(xAt(n - 1), yAt(lastR.rx), '#34d399'));
+  svg.appendChild(trafficNow(xAt(n - 1), yAt(lastR.tx), '#f472b6'));
+  if (hud) hud.textContent = fmtPps(lastR.rx) + ' \u2193  ' + fmtPps(lastR.tx) + ' \u2191';
+}
 function drawDonut(pt) {
   const svg = $('trafficDonut'); if (!svg) return;
   while (svg.firstChild) svg.removeChild(svg.firstChild);
@@ -1451,7 +1574,7 @@ function drawIfaceChart(pt) {
   const rows = Object.keys(pi).map(k => ({ k, rx: pi[k].rx_bps || 0, tx: pi[k].tx_bps || 0 }))
     .sort((a, b) => (b.rx + b.tx) - (a.rx + a.tx)).slice(0, 6);
   const W = 320, H = 170, padB = 34, padT = 14, padL = 8, padR = 8, plotH = H - padB - padT;
-  if (!rows.length) { const t = trafficEl('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle', class: 'bar-axis-text' }); t.textContent = t('trafficNoData'); svg.appendChild(t); return; }
+  if (!rows.length) { const tx = trafficEl('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle', class: 'bar-axis-text' }); tx.textContent = t('trafficNoData'); svg.appendChild(tx); return; }
   let max = 0; rows.forEach(r => max = Math.max(max, r.rx, r.tx)); max = niceMax(max) || 1000;
   const gw = (W - padL - padR) / rows.length, bw = Math.min(26, gw * 0.28);
   rows.forEach((r, i) => {
@@ -1537,7 +1660,7 @@ function drawAlerts() {
 
 function renderTrafficPanels() {
   const pt = trafficData && trafficData.current;
-  drawGauge(pt); drawIfaceChart(pt); drawHeatmap(); drawProtocols(); drawTalkers(); drawAlerts();
+  drawGauge(pt); drawIfaceChart(pt); drawHeatmap(); drawProtocols(); drawTalkers(); drawAlerts(); drawPps();
 }
 
 async function loadTraffic() {
@@ -1715,19 +1838,81 @@ async function setVMCStatus(el) {
 // Event wiring. The page's CSP forbids inline event-handler attributes, so
 // elements declare what they do with data-click / data-change / data-input /
 // data-submit and this table maps those names to functions.
+// ------------------------------------------------------------- Audit log (append-only)
+let auditRows = [];
+async function loadAudit() {
+  try {
+    const data = await (await apiFetch('/api/audit?limit=500')).json();
+    auditRows = data.entries || [];
+    renderAudit(auditRows);
+    const badge = $('auditIntegrity');
+    if (badge) {
+      const it = data.integrity || {};
+      if (it.ok) { badge.className = 'badge ok'; badge.textContent = t('auditOk').replace('{n}', it.checked); }
+      else { badge.className = 'badge bad'; badge.textContent = t('auditBad'); }
+    }
+  } catch (error) {
+    const view = $('auditView');
+    if (view) { view.className = 'audit-list'; view.innerHTML = '<div class="audit-empty">' + escapeHtml(error.message) + '</div>'; }
+  }
+}
+function renderAudit(rows) {
+  const view = $('auditView'); if (!view) return;
+  view.className = rows.length ? 'audit-list' : 'audit-list empty';
+  view.innerHTML = rows.length ? rows.map(r => {
+    const res = (r.result || '').toLowerCase();
+    const cls = res === 'failure' ? 'failure' : (res === 'accepted' ? 'accepted' : 'success');
+    const detail = r.detail ? ' <span class="a-detail">' + escapeHtml(r.detail) + '</span>' : '';
+    return '<div class="audit-row">'
+      + '<span class="a-time">' + escapeHtml(r.time) + '</span>'
+      + '<span class="a-actor">' + escapeHtml(r.actor || '-') + '</span>'
+      + '<span class="a-where"><span class="a-os">' + escapeHtml(r.os || '?') + '</span> | ' + escapeHtml(r.browser || '?') + '</span>'
+      + '<span class="a-event"><b>' + escapeHtml(r.event) + '</b>' + detail + '<br><span class="a-detail">' + escapeHtml(r.ip || '') + '</span></span>'
+      + '<span class="a-result ' + cls + '">' + escapeHtml(r.result || '') + '</span>'
+      + '</div>';
+  }).join('') : t('auditNone');
+}
+function filterAudit() {
+  const q = ($('auditSearch').value || '').toLowerCase();
+  if (!q) { renderAudit(auditRows); return; }
+  renderAudit(auditRows.filter(r => ((r.actor || '') + ' ' + (r.ip || '') + ' ' + (r.event || '') + ' ' + (r.os || '') + ' ' + (r.browser || '') + ' ' + (r.detail || '')).toLowerCase().includes(q)));
+}
+// ------------------------------------------------------- Scan history delete controls
+function toggleAllHistory(el) {
+  const on = el.checked;
+  document.querySelectorAll('.hist-check').forEach(c => { c.checked = on; });
+}
+async function deleteSelectedHistory() {
+  const ids = Array.from(document.querySelectorAll('.hist-check:checked')).map(c => c.value);
+  if (!ids.length) { alert(t('histNoneSelected')); return; }
+  if (!confirm(t('histDeleteConfirmSel').replace('{n}', ids.length))) return;
+  await _doHistoryDelete({ ids });
+}
+async function deleteAllHistory() {
+  if (!confirm(t('histDeleteConfirmAll'))) return;
+  await _doHistoryDelete({ all: true });
+}
+async function _doHistoryDelete(body) {
+  try {
+    const res = await (await apiFetch('/api/history/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+    if (res && res.ok) { await loadHistory(); }
+    else { alert((res && res.error) || t('histDeleteFailed')); }
+  } catch (error) { alert(t('histDeleteFailed')); }
+}
+
 const ACTIONS = {
   click: {
     changePassword, startScan, cancelScan, saveIDSRule, loadIDS, runAgentSnapshot, updateCVE,
     loadTopology, saveTopologyBaseline, topoSearch, rescanTopology,
     topoZoomIn, topoZoomOut, topoFit, topoReset, topoFullscreen,
     toggleTraffic, loadTraffic, trafficFullscreen,
-    selectVMCAsset, setVMCStatus,
+    selectVMCAsset, setVMCStatus, loadAudit, deleteSelectedHistory, deleteAllHistory,
     selectTool: el => selectTool(el.dataset.section, el),
     runEndpointAudit: el => runEndpointAudit(el.dataset.advanced === 'true'),
     loadHistorical: el => loadHistorical(el.dataset.id)
   },
-  change: { applyLanguage: el => applyLanguage(el.value), applyProfileToForm, renderFindings, setTrafficSpan, setTrafficIface },
-  input: { renderFindings, topoSearch },
+  change: { applyLanguage: el => applyLanguage(el.value), applyProfileToForm, renderFindings, setTrafficSpan, setTrafficIface, toggleAllHistory },
+  input: { renderFindings, topoSearch, filterAudit },
   submit: { login: (el, event) => login(event) }
 };
 for (const type of Object.keys(ACTIONS)) {

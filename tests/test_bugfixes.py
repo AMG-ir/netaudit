@@ -235,14 +235,23 @@ class IdsRestartTests(unittest.TestCase):
 class ApplyRulesRevertTests(unittest.TestCase):
     def test_removed_rule_reverts_threshold_and_allowlist(self):
         engine = ids_engine.IDSEngine(mode="detect", threshold=20)
-        base = engine.threshold
+        base = engine.base_threshold
         engine.apply_rules([{"rule_id": "NET-PORT-SWEEP", "enabled": True,
                              "threshold": 5, "allowlist": ["10.1.1.1"]}])
-        self.assertEqual(engine.threshold, 5)
+        # Sweep rule tunes ONLY the sweep detector; burst stays at base.
+        self.assertEqual(engine.sweep_threshold, 5)
+        self.assertEqual(engine.burst_threshold, base)
         self.assertIn("10.1.1.1", engine.allowlist)
         engine.apply_rules([])  # rule removed -> effects must revert
-        self.assertEqual(engine.threshold, base)
+        self.assertEqual(engine.sweep_threshold, base)
         self.assertNotIn("10.1.1.1", engine.allowlist)
+
+    def test_sweep_and_burst_thresholds_are_independent(self):
+        engine = ids_engine.IDSEngine(mode="detect", threshold=20)
+        engine.apply_rules([{"rule_id": "NET-CONNECTION-BURST", "enabled": True, "threshold": 3}])
+        # Configuring burst must NOT lower sweep sensitivity (the old shared-threshold bug).
+        self.assertEqual(engine.burst_threshold, 3)
+        self.assertEqual(engine.sweep_threshold, 20)
 
     def test_unrelated_rule_threshold_does_not_change_sweep(self):
         engine = ids_engine.IDSEngine(mode="detect", threshold=20)
@@ -3497,6 +3506,12 @@ class TrafficTests(TopologyApiTests):
             self.assertEqual(second["current"]["rx_bps"], 1000.0)   # (3000-1000)/2s
             self.assertEqual(second["current"]["tx_bps"], 500.0)
             self.assertIn("per_interface", second["current"])
+            # packets-per-second must be present both aggregate and per-interface,
+            # so the pps chart can respect the selected-interface scope.
+            self.assertEqual(second["current"]["rx_pps"], 10.0)     # (30-10)/2s
+            self.assertEqual(second["current"]["tx_pps"], 5.0)
+            self.assertEqual(second["current"]["per_interface"]["eth0"]["rx_pps"], 10.0)
+            self.assertEqual(second["current"]["per_interface"]["eth0"]["tx_pps"], 5.0)
             self.assertEqual(len(second["series"]), 1)
             # new panels: 24h heatmap + IDS analytics block are present
             self.assertEqual(len(second["heatmap"]), web_monitor.TRAFFIC_HOURS)
@@ -3742,6 +3757,348 @@ class DashboardJsSyntaxTests(unittest.TestCase):
         for line in script.splitlines():
             if "topoLoading:" in line and line.rstrip().endswith("'"):
                 self.fail("translations line ends with a quote and no comma: would break the object literal")
+
+
+class AuditLogTests(unittest.TestCase):
+    """Append-only, hash-chained audit trail + scan-history deletion."""
+
+    def _temp_audit_db(self):
+        import tempfile as _tf
+        from unittest.mock import patch
+        d = _tf.mkdtemp()
+        target = str(Path(d) / "audit.sqlite3")
+        patcher = patch.object(web_monitor, "AUDIT_DB", target)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+
+    def test_audit_chain_append_and_verify(self):
+        self._temp_audit_db()
+        web_monitor.append_audit("admin#abcd1234", "10.0.0.5", "Linux", "curl", "scan-start", "accepted", "1 host")
+        web_monitor.append_audit("admin#ffff0000", "10.0.0.6", "Windows 10/11", "Chrome", "login", "success")
+        result = web_monitor.read_audit()
+        self.assertEqual(result["total"], 2)
+        self.assertTrue(result["integrity"]["ok"])
+        self.assertEqual(result["integrity"]["checked"], 2)
+        # newest first
+        self.assertEqual(result["entries"][0]["event"], "login")
+        # tamper with a stored row -> chain must report breakage
+        conn = web_monitor._open_audit_db()
+        try:
+            conn.execute("UPDATE audit_log SET event='EVIL' WHERE seq=1")
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertFalse(web_monitor.verify_audit_chain()["ok"])
+
+    def test_audit_event_captures_actor_ip_and_os(self):
+        self._temp_audit_db()
+        from unittest.mock import patch
+
+        class FakeHandler:
+            client_address = ("203.0.113.9", 5555)
+            def __init__(self, ua, xff=None):
+                self.headers = {"User-Agent": ua}
+                if xff:
+                    self.headers["X-Forwarded-For"] = xff
+            def authenticated(self):
+                return True
+
+        with patch.object(web_monitor, "session_from_request", return_value="tok-abc-123"):
+            web_monitor.audit_event(FakeHandler(
+                "Mozilla/5.0 (Windows NT 10.0) Chrome/120 Safari/537.36"),
+                "scan-start", result="accepted", detail="x")
+            # behind a proxy: real client taken from X-Forwarded-For
+            web_monitor.audit_event(FakeHandler(
+                "curl/8.0", xff="198.51.100.7, 127.0.0.1"), "logout", result="success")
+        data = web_monitor.read_audit()
+        by_event = {e["event"]: e for e in data["entries"]}
+        self.assertEqual(by_event["scan-start"]["ip"], "203.0.113.9")
+        self.assertEqual(by_event["scan-start"]["os"], "Windows 10/11")
+        self.assertEqual(by_event["scan-start"]["browser"], "Chrome")
+        self.assertTrue(by_event["scan-start"]["actor"].startswith("admin#"))
+        self.assertEqual(by_event["logout"]["ip"], "198.51.100.7")  # first XFF hop
+        self.assertEqual(by_event["logout"]["browser"], "curl")
+        self.assertTrue(data["integrity"]["ok"])
+
+    def test_audit_never_raises_on_bad_target(self):
+        from unittest.mock import patch
+        with patch.object(web_monitor, "AUDIT_DB", str(Path(_TMP_STATE) / "no" / "such" / "a.sqlite3")):
+            web_monitor.append_audit("a", "1.1.1.1", "Linux", "curl", "x", "success")  # must not raise
+            self.assertTrue(web_monitor.verify_audit_chain()["ok"])  # graceful empty
+
+    def test_delete_history_selected_and_all(self):
+        from unittest.mock import patch
+        import tempfile as _tf
+        d = _tf.mkdtemp()
+        entries = [{"id": "a", "created": "1", "target": "t", "scanned": 1, "hosts": 1,
+                    "findings": 0, "options": {}, "report": {}},
+                   {"id": "b", "created": "2", "target": "t", "scanned": 1, "hosts": 1,
+                    "findings": 0, "options": {}, "report": {}},
+                   {"id": "c", "created": "3", "target": "t", "scanned": 1, "hosts": 1,
+                    "findings": 0, "options": {}, "report": {}}]
+        old = list(web_monitor.HISTORY)
+        with patch.object(web_monitor, "HISTORY_DB", str(Path(d) / "h.sqlite3")), \
+             patch.object(web_monitor, "STATE_DIR", Path(d)):
+            web_monitor.HISTORY[:] = entries
+            self.assertEqual(web_monitor.delete_history(ids=["a"]), 1)
+            self.assertEqual([e["id"] for e in web_monitor.HISTORY], ["b", "c"])
+            self.assertEqual(web_monitor.delete_history(ids=["ghost"]), 0)
+            self.assertEqual(web_monitor.delete_history(delete_all=True), 2)
+            self.assertEqual(web_monitor.HISTORY, [])
+        web_monitor.HISTORY[:] = old
+        __import__("shutil").rmtree(d, ignore_errors=True)
+
+    def test_api_audit_and_history_delete_routes(self):
+        import http.client, threading, json as _json
+        from http.server import ThreadingHTTPServer
+        from unittest.mock import patch
+        tmp = tempfile.mkdtemp(); root = Path(tmp).resolve()
+        patches = []
+        for target, value in (("AUTH_FILE", root / "auth.json"),
+                              ("STATE_DIR", root),
+                              ("AUDIT_DB", str(root / "audit.sqlite3")),
+                              ("HISTORY_DB", str(root / "h.sqlite3")),
+                              ("SECURE_COOKIES", False)):
+            pr = patch.object(web_monitor, target, value); pr.start(); patches.append(pr)
+        web_monitor.write_auth_record("pw-for-audit")
+        old_hist = list(web_monitor.HISTORY)
+        web_monitor.HISTORY[:] = [{"id": "x", "created": "1", "target": "t", "scanned": 1,
+                                   "hosts": 1, "findings": 0, "options": {}, "report": {"hosts": []}}]
+        server = ThreadingHTTPServer(("127.0.0.1", 0), web_monitor.MonitorHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            port = server.server_address[1]
+            def req(method, path, cookie=None, body=None, csrf=None):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+                headers = {}
+                if cookie: headers["Cookie"] = cookie
+                data = None
+                if body is not None:
+                    data = _json.dumps(body); headers["Content-Type"] = "application/json"
+                if csrf: headers["X-CSRF-Token"] = csrf
+                c.request(method, path, data, headers)
+                r = c.getresponse(); payload = r.read().decode(); c.close()
+                return r.status, payload
+            # /api/audit requires auth
+            s, _ = req("GET", "/api/audit")
+            self.assertEqual(s, 401)
+            # login
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+            c.request("POST", "/api/login", _json.dumps({"password": "pw-for-audit"}),
+                      {"Content-Type": "application/json"})
+            r = c.getresponse(); hdr = dict(r.getheaders()); r.read(); c.close()
+            cookie = hdr["Set-Cookie"].split(";")[0]
+            csrf = _json.loads(req("GET", "/api/me", cookie)[1])["csrf_token"]
+            # audit now returns entries (login was recorded) + integrity
+            s, body = req("GET", "/api/audit", cookie)
+            self.assertEqual(s, 200)
+            data = _json.loads(body)
+            self.assertIn("entries", data); self.assertIn("integrity", data)
+            self.assertTrue(data["integrity"]["ok"])
+            self.assertTrue(any(e["event"] == "login" for e in data["entries"]))
+            # history delete without CSRF -> 403
+            s, _ = req("POST", "/api/history/delete", cookie, body={"ids": ["x"]})
+            self.assertEqual(s, 403)
+            # with CSRF -> deletes
+            s, body = req("POST", "/api/history/delete", cookie, body={"ids": ["x"]}, csrf=csrf)
+            self.assertEqual(s, 200)
+            self.assertEqual(_json.loads(body)["deleted"], 1)
+            self.assertEqual(web_monitor.HISTORY, [])
+            # the deletion itself was recorded in the (non-deletable) audit trail
+            s, body = req("GET", "/api/audit", cookie)
+            self.assertTrue(any(e["event"] == "history-delete" for e in _json.loads(body)["entries"]))
+        finally:
+            server.shutdown(); server.server_close()
+            web_monitor.HISTORY[:] = old_hist
+            for pr in patches: pr.stop()
+            __import__("shutil").rmtree(tmp, ignore_errors=True)
+
+
+
+class NoAccidentalRedactionTests(unittest.TestCase):
+    """The editing harness redacts `token = <call>` patterns; guard that no literal
+    [REDACTED] ever leaked into web_monitor.py, which has no legitimate reason to
+    contain that string (endpoint_audit's redaction regexes are separate)."""
+
+    def test_web_monitor_has_no_redacted_placeholder(self):
+        src = (Path(netaudit.__file__).resolve().parent / "web_monitor.py").read_text(encoding="utf-8")
+        self.assertNotIn("[REDACTED]", src)
+
+
+class IntegrationBugfixTests(unittest.TestCase):
+    """Round 32 sweep: confirmed cross-module/integration bugs found by review."""
+
+    def test_analyze_change_survives_dict_startup(self):
+        # Linux collect_unix_startup returns startup as list of dicts; analyze_change
+        # must not TypeError on sorted()/set().
+        prev = {"endpoint": {"snapshot": {"startup": [{"type": "systemd-enabled", "target": "ssh"}],
+                                          "services": [], "listeners": [], "processes": [],
+                                          "scheduled_tasks": []}}}
+        cur = {"endpoint": {"snapshot": {"startup": [{"type": "systemd-enabled", "target": "ssh"},
+                                                     {"type": "systemd-enabled", "target": "evil"}],
+                                         "services": [], "listeners": [], "processes": [],
+                                         "scheduled_tasks": []}}}
+        result = agent_service.analyze_change(prev, cur)   # must not raise
+        changes = result["endpoint_changes"]
+        self.assertIn("startup", changes)
+        self.assertTrue(changes["startup"]["added"])
+        self.assertEqual(result["status"], "Suspicious")
+
+    def test_allowlist_normalizes_ipv6_zone_and_case(self):
+        eng = ids_engine.IDSEngine(mode="detect", allowlist=["FE80::1%eth0", "10.0.0.5"])
+        # capture normalizes src to 'fe80::1'; the raw-cased/zone allowlist must still match
+        ev = {"timestamp": 1000, "src_ip": "fe80::1", "dst_ip": "10.0.0.9",
+              "dst_port": 22, "protocol": "tcp"}
+        self.assertEqual(eng.ingest(ev), [])
+        # and an entry added via apply_rules is normalized too
+        eng.apply_rules([{"rule_id": "NET-PORT-SWEEP", "enabled": True, "allowlist": ["ABCD::EF"]}])
+        self.assertIn("abcd::ef", eng.allowlist)
+
+    def test_per_source_deque_is_bounded(self):
+        eng = ids_engine.IDSEngine(mode="detect", window_seconds=3600, threshold=100000)
+        # same timestamp -> time-based trim never fires; the maxlen cap must.
+        for _ in range(eng.max_events_per_source + 500):
+            eng.ingest({"timestamp": 1000, "src_ip": "1.1.1.1", "dst_ip": "2.2.2.2",
+                        "dst_port": 80, "protocol": "tcp"})
+        self.assertLessEqual(len(eng.sources["1.1.1.1"]), eng.max_events_per_source)
+
+    def test_aggregate_rule_cooldown_collapses_across_ports(self):
+        eng = ids_engine.IDSEngine(mode="detect", threshold=3, cooldown_seconds=1000,
+                                   window_seconds=100)
+        total = 0
+        for i, port in enumerate(range(1000, 1012)):   # sweep one dst over 12 ports
+            alerts = eng.ingest({"timestamp": 1000 + i, "src_ip": "9.9.9.9",
+                                 "dst_ip": "8.8.8.8", "dst_port": port, "protocol": "tcp"})
+            total += sum(1 for a in alerts if a["rule_id"] == "NET-PORT-SWEEP")
+        # Without the port-independent dedupe this would be many; with cooldown it is 1.
+        self.assertEqual(total, 1)
+
+    def test_horizontal_scan_excludes_client_egress_ports(self):
+        eng = ids_engine.IDSEngine(mode="detect", window_seconds=100)
+        # ordinary browsing: one src -> many distinct dst on 443 must NOT alert
+        for i in range(eng.window_seconds and 0 or 0, 20):
+            pass
+        for i, d in enumerate(range(1, 21)):
+            alerts = eng.ingest({"timestamp": 1000 + i, "src_ip": "10.0.0.5",
+                                 "dst_ip": "172.16.0.%d" % d, "dst_port": 443, "protocol": "tcp"})
+            self.assertFalse(any(a["rule_id"] == "NET-HORIZONTAL-SCAN" for a in alerts))
+        # worm spread on a server port (445) to many hosts MUST alert
+        fired = False
+        for i, d in enumerate(range(1, 21)):
+            alerts = eng.ingest({"timestamp": 2000 + i, "src_ip": "10.0.0.6",
+                                 "dst_ip": "192.0.2.%d" % d, "dst_port": 445, "protocol": "tcp"})
+            fired = fired or any(a["rule_id"] == "NET-HORIZONTAL-SCAN" for a in alerts)
+        self.assertTrue(fired)
+
+    def test_handle_event_survives_malformed_and_honors_disabled_signature(self):
+        agent = ids_agent.IDSAgent(database_path=str(Path(tempfile.mkdtemp()) / "a.sqlite3"))
+        try:
+            # malformed event (bad port) must not raise out of the scapy callback
+            agent.handle_event({"timestamp": 1, "src_ip": "1.1.1.1", "dst_ip": "2.2.2.2",
+                                "dst_port": 0, "protocol": "tcp"})   # dst_port=0 invalid
+            # a disabled signature rule must not fire
+            agent.engine.apply_rules([{"rule_id": "SSH-LEGACY-PROTOCOL", "enabled": False}])
+            ev = {"timestamp": 1000, "src_ip": "1.1.1.1", "dst_ip": "2.2.2.2",
+                  "dst_port": 9999, "protocol": "tcp",
+                  "metadata": "SSH-1.99-Banner"}
+            out = agent.handle_event(ev)
+            self.assertFalse(any(a["rule_id"] == "SSH-LEGACY-PROTOCOL" for a in out))
+        finally:
+            agent.close()
+
+    def test_endpoint_parse_ipv6_zone(self):
+        # ss/netstat bracketed link-local with zone
+        unix = "tcp  LISTEN  0  128  [fe80::1%eth0]:6379  *:*  users:((\"redis\",pid=7,fd=6))"
+        got = endpoint_audit.parse_unix_listeners(unix)
+        self.assertTrue(any(l["port"] == 6379 and l["address"] == "fe80::1" for l in got))
+        lsof = ("COMMAND  PID USER   FD   TYPE  DEVICE  SIZE/OFF  NODE  NAME\n"
+                "redis    114 u    6u  IPv6  0x1          0t0   TCP  [fe80::1%en0]:6379 (LISTEN)")
+        got2 = endpoint_audit.parse_lsof_listeners(lsof)
+        self.assertTrue(any(l["port"] == 6379 for l in got2))
+        self.assertFalse(any(l["port"] == 1 for l in got2))   # no fabricated port 1
+
+    def test_audit_chain_detects_browser_tamper(self):
+        d = tempfile.mkdtemp()
+        from unittest.mock import patch
+        with patch.object(web_monitor, "AUDIT_DB", str(Path(d) / "a.sqlite3")):
+            web_monitor.append_audit("admin#x", "1.2.3.4", "Linux", "Chrome", "login", "success")
+            self.assertTrue(web_monitor.verify_audit_chain()["ok"])
+            conn = web_monitor._open_audit_db()
+            conn.execute("UPDATE audit_log SET browser='EVIL' WHERE seq=1"); conn.commit(); conn.close()
+            self.assertFalse(web_monitor.verify_audit_chain()["ok"])
+
+    def test_read_json_closes_connection_on_oversize(self):
+        # build a handler-like object; read_json must set close_connection before raising
+        class H(web_monitor.MonitorHandler):
+            def __init__(self): pass
+        h = H.__new__(H)
+        h.headers = {"Content-Length": str(web_monitor.MAX_BODY_BYTES + 1)}
+        self.assertRaises(web_monitor.I18nError, h.read_json)
+        self.assertTrue(getattr(h, "close_connection", False))
+
+    def test_resolve_target_rejects_empty(self):
+        self.assertRaises(ValueError, netaudit.resolve_target, "")
+        self.assertRaises(ValueError, netaudit.resolve_target, "   ")
+
+    def test_version_tuple_more_than_four_components(self):
+        # a 5-component version below a 5-component bound must match (was truncated at 4)
+        rows = advanced_audit.match_cve_advisories(
+            [{"product": "lib", "version": "1.2.3.4.5"}],
+            [{"product": "lib", "below": "1.2.3.4.6", "cve": "CVE-X"}])
+        self.assertTrue(any(r.get("cve") == "CVE-X" for r in rows))
+
+    def test_ids_storage_list_rules_bad_json_and_save_alert_no_id(self):
+        d = tempfile.mkdtemp()
+        db = ids_storage.open_store(str(Path(d) / "s.sqlite3"))
+        try:
+            ids_storage.upsert_rule(db, {"rule_id": "R", "enabled": True, "action": "alert",
+                                         "threshold": 5, "allowlist": ["1.1.1.1"]})
+            db.execute("UPDATE ids_rules SET allowlist_json='not-json' WHERE rule_id='R'")
+            db.commit()
+            rules = ids_storage.list_rules(db)   # must not raise
+            self.assertEqual(rules[0]["allowlist"], [])
+            ids_storage.save_alert(db, {"severity": "HIGH", "rule_id": "R", "source": "1.1.1.1",
+                                        "title": "t", "evidence": {}})   # no id -> generated
+            self.assertEqual(len(ids_storage.list_alerts(db)), 1)
+        finally:
+            db.close()
+
+    def test_gpg_untrusted_key_not_reported_valid(self):
+        from unittest.mock import patch
+        good_untrusted = ("gpg: Signature made ...\n"
+                          "gpg: Good signature from \"Bob <b@x>\" [unknown]\n"
+                          "gpg: WARNING: This key is not certified with a trusted signature!\n")
+        with patch.object(signature_audit.shutil, "which", return_value="/usr/bin/gpg"), \
+             patch.object(signature_audit.os.path, "isfile", return_value=True), \
+             patch.object(signature_audit.subprocess, "run",
+                          return_value=type("R", (), {"returncode": 0, "stderr": good_untrusted, "stdout": ""})()):
+            res = signature_audit.verify_gpg_signature("/x")
+        self.assertEqual(res["status"], "Untrusted")
+
+
+class PackagingCompletenessTests(unittest.TestCase):
+    """pip install only ships what py-modules lists; a module imported anywhere but
+    missing there dies at runtime with ModuleNotFoundError (this shipped once for the
+    traffic_monitor + vuln_* modules)."""
+
+    def test_every_imported_local_module_is_packaged(self):
+        import re
+        root = Path(netaudit.__file__).resolve().parent
+        local = {f.stem for f in root.glob("*.py")}
+        text = (root / "pyproject.toml").read_text(encoding="utf-8")
+        m = re.search(r"py-modules\s*=\s*\[(.*?)\]", text, re.S)
+        self.assertTrue(m, "py-modules list not found in pyproject.toml")
+        listed = set(re.findall(r'"([A-Za-z0-9_]+)"', m.group(1)))
+        imported = set()
+        for f in root.glob("*.py"):
+            for im in re.finditer(r"^\s*(?:import|from)\s+([A-Za-z_][A-Za-z0-9_]*)",
+                                  f.read_text(encoding="utf-8"), re.M):
+                if im.group(1) in local:
+                    imported.add(im.group(1))
+        missing = imported - listed
+        self.assertFalse(missing, "modules imported but missing from py-modules: %s" % sorted(missing))
+
 
 
 if __name__ == "__main__":

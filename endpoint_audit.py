@@ -73,7 +73,7 @@ def parse_lsof_listeners(text):
     The PID is the second column. Header/blank lines are skipped."""
     listeners = []
     seen = set()
-    addr_re = re.compile(r"(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<v4>\d{1,3}(?:\.\d{1,3}){3}))?:(?P<port>\d+)")
+    addr_re = re.compile(r"(?:\[(?P<v6>[0-9A-Fa-f:.]+(?:%[^\]]+)?)\]|(?P<v4>\d{1,3}(?:\.\d{1,3}){3}))?:(?P<port>\d+)")
     for line in str(text).splitlines():
         parts = line.split()
         if len(parts) < 2 or parts[0] == "COMMAND":
@@ -83,6 +83,7 @@ def parse_lsof_listeners(text):
         if not match:
             continue
         address = match.group("v6") or match.group("v4") or "*"
+        address = address.split("%", 1)[0]   # drop IPv6 zone/scope id (fe80::1%en0)
         if address in ("*", "0.0.0.0", "::"):
             address = "*"
         port = int(match.group("port"))
@@ -199,7 +200,7 @@ def parse_unix_listeners(text):
     # and wildcards are bare. The peer column uses `*` for the port, so the
     # `\d+` requirement keeps this anchored on the local address (first match).
     local_re = re.compile(
-        r"(?:^|\s)(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<v4>[0-9.]+)|(?P<wild>\*|::)):(?P<port>\d+)")
+        r"(?:^|\s)(?:\[(?P<v6>[0-9A-Fa-f:.]+(?:%[^\]]+)?)\]|(?P<v4>[0-9.]+)|(?P<wild>\*|::)):(?P<port>\d+)")
     pid_re = re.compile(r"pid=(\d+)")
     for line in str(text).splitlines():
         if "LISTEN" not in line and "UNCONN" not in line:
@@ -208,6 +209,7 @@ def parse_unix_listeners(text):
         if not match:
             continue
         address = match.group("v6") or match.group("v4") or match.group("wild") or "*"
+        address = address.split("%", 1)[0]   # drop IPv6 zone/scope id ([fe80::1%eth0]:port)
         if address in ("*", "0.0.0.0", "::", "[::]"):
             address = "*"
         port = int(match.group("port"))

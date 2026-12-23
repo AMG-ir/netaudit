@@ -128,9 +128,15 @@ def analyze_change(previous, current):
     old = previous.get("endpoint", {}).get("snapshot", {})
     new = current.get("endpoint", {}).get("snapshot", {})
     changes = {}
-    # Startup entries are path/command strings; compare them as sorted line sets so
-    # a reordered listing is not reported as a wholesale change.
-    old_startup, new_startup = sorted(old.get("startup", [])), sorted(new.get("startup", []))
+    # Startup entries are either path/command strings (macOS) or {"type","target"}
+    # dicts (Linux collect_unix_startup). Normalize to a comparable string first,
+    # otherwise sorted()/set() on dicts raises TypeError and aborts the whole cycle.
+    def _startup_key(item):
+        if isinstance(item, dict):
+            return "%s:%s" % (item.get("type", ""), item.get("target", ""))
+        return str(item)
+    old_startup = sorted(_startup_key(s) for s in old.get("startup", []))
+    new_startup = sorted(_startup_key(s) for s in new.get("startup", []))
     if old_startup != new_startup:
         old_set, new_set = set(old_startup), set(new_startup)
         changes["startup"] = {"added": sorted(new_set - old_set), "removed": sorted(old_set - new_set)}

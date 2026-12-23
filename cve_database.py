@@ -30,7 +30,7 @@ def _version_key(value):
     otherwise make a pre-release compare as greater than the release it precedes)."""
     core = re.search(r"\d+(?:\.\d+)*", str(value or ""))
     match = re.findall(r"\d+", core.group(0)) if core else []
-    return tuple(int(item) for item in match[:4])
+    return tuple(int(item) for item in match[:8])
 
 
 def load_database(path):

@@ -136,4 +136,4 @@ echo "      netaudit 192.168.1.0/24 --all"
 echo "    Dashboard (as a normal user, state is kept in ~/.local/state/netaudit):"
 echo "      netaudit-web --set-password && netaudit-web"
 echo
-echo "    To uninstall: sudo ./uninstall.sh (or just 'sudo rm -rf $INSTALL_DIR $BIN_LINK $WEB_LINK')"
+echo "    To uninstall: sudo ./uninstall.sh (or just 'sudo rm -rf $INSTALL_DIR $BIN_LINK $WEB_LINK $AGENT_LINK')"

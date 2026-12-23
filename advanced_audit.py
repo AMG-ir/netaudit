@@ -215,7 +215,7 @@ def _version_tuple(value):
     # Leading numeric-dotted core only: '1.0.0-rc1' -> (1,0,0), not (1,0,0,1).
     core = re.search(r"\d+(?:\.\d+)*", str(value or ""))
     match = re.findall(r"\d+", core.group(0)) if core else []
-    return tuple(int(item) for item in match[:4]) if match else ()
+    return tuple(int(item) for item in match[:8]) if match else ()
 
 
 def _version_cmp(a, b):

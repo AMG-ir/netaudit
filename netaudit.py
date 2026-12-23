@@ -850,6 +850,7 @@ def port_speaks_tls(ip, port, timeout):
 
 # ---------------------------------------------------------------- analysis
 def check_http(ip, port, tls, timeout, add):
+    conn = None
     try:
         if tls:
             ctx = ssl.create_default_context()
@@ -866,9 +867,17 @@ def check_http(ip, port, tls, timeout, add):
         set_cookies = [v for k, v in raw_headers if k.lower() == "set-cookie"]
         body = r.read(2048).decode(errors="replace")
         status = r.status
-        conn.close()
     except (OSError, http.client.HTTPException, ssl.SSLError, ValueError):
         return None
+    finally:
+        # Close on every path (including a mid-request exception) so a failing HTTP
+        # probe does not leak one connected socket per port.
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
 
     server = headers.get("server", "")
     if re.search(r"\d+\.\d+", server):
@@ -956,7 +965,9 @@ def check_ftp_anon(ip, port, timeout, add, shares):
             names = ftp.nlst()
         except (OSError, ftplib.Error, EOFError, ValueError):
             names = []
-        ftp.quit()
+        # Record the finding/share BEFORE quit(): many FTP servers drop the control
+        # connection on QUIT, and an exception there must not lose the confirmed
+        # anonymous-access evidence. (The finally block still closes the socket.)
         shares.append({
             "type": "ftp", "address": f"ftp://{ip}:{port}/",
             "auth": "anonymous (no password)", "files": names[:200],
@@ -964,6 +975,10 @@ def check_ftp_anon(ip, port, timeout, add, shares):
         if names:
             add("HIGH", port, f"Anonymous FTP exposes {len(names)} item(s) at ftp://{ip}:{port}/",
                 "Disable anonymous access or restrict the exposed directory")
+        try:
+            ftp.quit()
+        except (OSError, ftplib.Error, EOFError, ValueError):
+            pass
     except (OSError, ftplib.Error, EOFError, ValueError):
         # Anonymous-FTP probe is best-effort: any protocol/network failure simply
         # means "anonymous login could not be confirmed", never a scan abort.
@@ -1152,6 +1167,7 @@ def check_version_flags(banner, add, port):
 
 
 def _http_status(ip, port, tls, timeout, headers=None):
+    conn = None
     try:
         if tls:
             ctx = ssl.create_default_context()
@@ -1163,10 +1179,15 @@ def _http_status(ip, port, tls, timeout, headers=None):
         conn.request("GET", "/", headers=headers or {})
         r = conn.getresponse()
         r.read(1)
-        conn.close()
         return r.status
     except Exception:
         return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
 def check_default_creds_http(ip, port, tls, timeout, add):
@@ -1398,8 +1419,11 @@ def analyze_host(ip, open_ports, timeout, check_creds=False, check_shares=False,
             # A port that already answered the opportunistic TLS probe above (e.g. HTTPS
             # on 8080/6443) must NOT be re-probed as plain HTTP here - that overwrote the
             # TLS result and the server banner, silently downgrading https to http.
-            banner = check_http(ip, port, False, timeout, add)
-            http_detected = banner is not None
+            nb = check_http(ip, port, False, timeout, add)
+            http_detected = nb is not None
+            # Keep a banner already obtained from the active protocol probe; a transient
+            # plain-HTTP failure must not wipe confirmed evidence and downgrade the port.
+            banner = nb or banner
             http_over_tls = False
             if check_creds:
                 check_default_creds_http(ip, port, False, timeout, add)
@@ -1730,6 +1754,10 @@ def resolve_target(target):
     Both IPv4 and IPv6 are supported. Socket creation is family-neutral and
     uses getaddrinfo so hostnames with either A or AAAA records can be scanned.
     """
+    if target is None or not str(target).strip():
+        # An empty target would otherwise resolve to the local machine via
+        # getaddrinfo(""), silently scanning localhost.
+        raise ValueError("empty target")
     try:
         net = ipaddress.ip_network(target, strict=False)
     except ValueError:
@@ -2382,6 +2410,11 @@ def csv_safe(value):
     if text[:1] in ("=", "+", "-", "@", "\t", "\r", "\n"):
         return "'" + text
     return text
+
+
+def _dump_json(report, path):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2, ensure_ascii=False)
 
 
 def build_csv_report(report, path):
@@ -3323,23 +3356,33 @@ SEE ALSO
     filter_report_findings(report, args.min_severity)
     print_report(report)
 
+    # Each output writer is guarded: an unwritable/bad path must print a clear line and
+    # continue, not raise a raw traceback after the scan already ran (and not silently
+    # skip every later output, the Telegram notification, or the cron install).
+    def _write_out(label, path, fn):
+        try:
+            fn()
+        except OSError as exc:
+            log(f"[!] Could not write {label} report to {path}: {exc}")
+            return
+        log(f"[*] {label} report saved to {path}")
+
     if args.output:
-        with open(args.output, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, ensure_ascii=False)
-        log(f"[*] JSON report saved to {args.output}")
+        _write_out("JSON", args.output,
+                   lambda: _dump_json(report, args.output))
     if args.csv:
-        build_csv_report(report, args.csv_output)
-        log(f"[*] CSV report saved to {args.csv_output}")
+        _write_out("CSV", args.csv_output,
+                   lambda: build_csv_report(report, args.csv_output))
     if args.sarif:
-        build_sarif_report(report, args.sarif_output)
-        log(f"[*] SARIF report saved to {args.sarif_output}")
+        _write_out("SARIF", args.sarif_output,
+                   lambda: build_sarif_report(report, args.sarif_output))
     if args.pdf:
         if _ensure_reportlab(args.auto_install_tools):
-            build_pdf_report(report, args.pdf_output)
-            log(f"[*] PDF report saved to {args.pdf_output}")
+            _write_out("PDF", args.pdf_output,
+                       lambda: build_pdf_report(report, args.pdf_output))
     if args.map:
-        build_html_map(report, args.map_output)
-        log(f"[*] HTML host overview saved to {args.map_output}")
+        _write_out("HTML host overview", args.map_output,
+                   lambda: build_html_map(report, args.map_output))
     if args.telegram_token and args.telegram_chat_id:
         text = summarize_for_notification(report, changes)
         if send_telegram(args.telegram_token, args.telegram_chat_id, text):

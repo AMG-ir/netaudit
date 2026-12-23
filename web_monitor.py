@@ -137,6 +137,10 @@ AUTH_FILE = STATE_DIR / ".netaudit_web_auth.json"
 # Append-only security audit trail: logins, password changes, scans, IDS actions.
 # Never stores the password or token itself, only who/what/when and the outcome.
 AUDIT_LOG = STATE_DIR / "web_audit.log"
+# Append-only, hash-chained audit trail (SQLite). The .log file above is kept as a
+# second, independent copy (defense in depth); the DB is what the dashboard reads.
+AUDIT_DB = STATE_DIR / "web_audit.sqlite3"
+AUDIT_DB_LOCK = threading.Lock()
 # No fixed default password: a known universal default ("1234" in the
 # previous version) is itself a vulnerability the moment this dashboard is
 # reachable from more than localhost. ensure_default_web_password() below
@@ -233,6 +237,8 @@ API_TEXT = {
         # request body
         "body_content_length": "Invalid Content-Length",
         "body_too_large": "Request body is too large",
+        "body_not_object": "Request body must be a JSON object",
+        "ids_must_be_list": "ids must be a list",
         # scan validation
         "scan_not_object": "Scan options must be a JSON object",
         "scan_unknown_options": "Unknown scan option(s): {keys}",
@@ -307,6 +313,8 @@ API_TEXT = {
         "password_new_short": "رمز جدید باید حداقل ۸ نویسه باشد",
         "body_content_length": "مقدار Content-Length نامعتبر است",
         "body_too_large": "بدنهٔ درخواست بیش از حد بزرگ است",
+        "body_not_object": "محتوای درخواس باید یک شیء JSON باشد",
+        "ids_must_be_list": "ids باید یک فهرست باشد",
         "scan_not_object": "گزینه‌های اسکن باید یک شیء JSON باشد",
         "scan_unknown_options": "گزینهٔ ناشناخته در اسکن: {keys}",
         "scan_min_severity": "min_severity نامعتبر است",
@@ -543,6 +551,215 @@ def audit_log(event, ip=None, result=None, detail=None):
         pass
 
 
+def _open_audit_db():
+    """Open (and lazily create) the append-only audit database."""
+    ensure_state_dir()
+    connection = sqlite3.connect(AUDIT_DB, timeout=5)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS audit_log (
+            seq INTEGER PRIMARY KEY,
+            ts TEXT NOT NULL,
+            actor TEXT,
+            ip TEXT,
+            os TEXT,
+            browser TEXT,
+            event TEXT NOT NULL,
+            result TEXT,
+            detail TEXT,
+            prev_hash TEXT NOT NULL,
+            row_hash TEXT NOT NULL
+        )
+    """)
+    connection.commit()
+    return connection
+
+
+def _audit_row_hash(seq, ts, actor, ip, os_name, browser, event, result, detail, prev_hash):
+    """Canonical hash over every field of a row plus the previous row's hash.
+
+    Chaining each row to the previous one makes the trail tamper-evident: editing,
+    reordering or deleting any earlier row changes all subsequent hashes, which
+    verify_audit_chain() detects. `browser` is included so it cannot be silently
+    rewritten without breaking the chain."""
+    payload = "|".join(str(part) for part in
+                       (seq, ts, actor, ip, os_name, browser, event, result, detail, prev_hash))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _ua_parse(user_agent):
+    """Best-effort (os, browser) from a User-Agent string. Never raises; returns
+    ('Unknown', 'Unknown') for empty/odd input. This is a hint for the operator,
+    not a security decision, so a coarse parse is fine."""
+    ua = user_agent or ""
+    low = ua.lower()
+    if "windows nt 10" in low or "windows nt 11" in low:
+        os_name = "Windows 10/11"
+    elif "windows nt 6.3" in low:
+        os_name = "Windows 8.1"
+    elif "windows" in low:
+        os_name = "Windows"
+    elif "android" in low:
+        os_name = "Android"
+    elif "iphone" in low or "ipad" in low or "ios" in low:
+        os_name = "iOS"
+    elif "mac os x" in low or "macintosh" in low:
+        os_name = "macOS"
+    elif "cros" in low:
+        os_name = "ChromeOS"
+    elif "linux" in low:
+        os_name = "Linux"
+    else:
+        os_name = "Unknown"
+    if "edg/" in low:
+        browser = "Edge"
+    elif "opr/" in low or "opera" in low:
+        browser = "Opera"
+    elif "chrome/" in low or "chromium/" in low:
+        browser = "Chrome"
+    elif "firefox/" in low:
+        browser = "Firefox"
+    elif "safari/" in low:
+        browser = "Safari"
+    elif "curl/" in low:
+        browser = "curl"
+    elif "python" in low or "urllib" in low:
+        browser = "script"
+    else:
+        browser = "Unknown"
+    return os_name, browser
+
+
+def _request_context(handler, token=None):
+    """Derive (actor, ip, os, browser) for an audit entry from a request handler.
+
+    IP honours the first X-Forwarded-For hop so that, behind the documented nginx
+    reverse proxy, the real client is recorded rather than 127.0.0.1. The actor is
+    the single admin role plus an 8-char session fingerprint, so different people
+    (or machines) sharing one password are still distinguishable in the log."""
+    ip = None
+    try:
+        forwarded = handler.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            ip = forwarded.split(",")[0].strip()
+        if not ip:
+            ip = handler.client_address[0]
+    except (AttributeError, IndexError, TypeError):
+        ip = "unknown"
+    os_name, browser = _ua_parse(handler.headers.get("User-Agent", ""))
+    sess = token
+    if sess is None:
+        try:
+            sess = session_from_request(handler)
+        except Exception:
+            sess = None
+    if sess:
+        fingerprint = hashlib.sha256(sess.encode("utf-8")).hexdigest()[:8]
+        actor = "admin#" + fingerprint
+    else:
+        actor = "anonymous"
+    return actor, ip, os_name, browser
+
+
+def append_audit(actor, ip, os_name, browser, event, result=None, detail=None):
+    """Append one entry to the hash-chained audit trail. Never raises: an audit
+    failure must not break the request it is trying to record."""
+    try:
+        with AUDIT_DB_LOCK:
+            connection = _open_audit_db()
+            try:
+                last = connection.execute(
+                    "SELECT seq, row_hash FROM audit_log ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                prev_hash = last[1] if last else "GENESIS"
+                seq = (last[0] + 1) if last else 1
+                ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+                safe_detail = str(detail)[:200] if detail is not None else None
+                row_hash = _audit_row_hash(seq, ts, actor, ip, os_name or "", browser or "",
+                                           event, result, safe_detail, prev_hash)
+                connection.execute(
+                    "INSERT INTO audit_log (seq, ts, actor, ip, os, browser, event, result, detail, prev_hash, row_hash) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (seq, ts, actor, ip, os_name, browser, event, result, safe_detail, prev_hash, row_hash),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+    except (sqlite3.Error, OSError, SystemExit):
+        pass
+
+
+def audit_event(handler, event, result=None, detail=None, token=None):
+    """Primary audit API used by request handlers: records WHO (actor), FROM WHERE
+    (ip), ON WHAT (os/browser), DID WHAT (event/result/detail). Writes both the
+    legacy line file and the tamper-evident DB chain."""
+    actor, ip, os_name, browser = _request_context(handler, token=token)
+    audit_log(event, ip=ip, result=result, detail=detail)   # legacy file copy
+    append_audit(actor, ip, os_name, browser, event, result, detail)
+
+
+def verify_audit_chain():
+    """Recompute the hash chain and report whether it is intact. Returns a dict
+    {checked, ok, first_bad_seq}. A gap in seq or a mismatched hash means someone
+    tampered with (or truncated) the trail."""
+    try:
+        with AUDIT_DB_LOCK:
+            connection = _open_audit_db()
+            try:
+                rows = connection.execute(
+                    "SELECT seq, ts, actor, ip, os, browser, event, result, detail, prev_hash, row_hash "
+                    "FROM audit_log ORDER BY seq ASC"
+                ).fetchall()
+            finally:
+                connection.close()
+    except (sqlite3.Error, OSError):
+        return {"checked": 0, "ok": True, "first_bad_seq": None}
+    prev_hash = "GENESIS"
+    expected_seq = 1
+    for row in rows:
+        seq, ts, actor, ip, os_name, browser, event, result, detail, stored_prev, stored_hash = row
+        if seq != expected_seq:
+            return {"checked": expected_seq - 1, "ok": False, "first_bad_seq": seq}
+        if stored_prev != prev_hash:
+            return {"checked": seq, "ok": False, "first_bad_seq": seq}
+        recomputed = _audit_row_hash(seq, ts, actor, ip, os_name or "", browser or "",
+                                     event, result, detail, prev_hash)
+        if not hmac.compare_digest(recomputed, stored_hash):
+            return {"checked": seq, "ok": False, "first_bad_seq": seq}
+        prev_hash = stored_hash
+        expected_seq += 1
+    return {"checked": len(rows), "ok": True, "first_bad_seq": None}
+
+
+def read_audit(limit=300, offset=0, event=None, ip=None):
+    """Return newest-first audit entries (plus total count and chain integrity)."""
+    where, params = [], []
+    if event:
+        where.append("event = ?")
+        params.append(event)
+    if ip:
+        where.append("ip = ?")
+        params.append(ip)
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    try:
+        with AUDIT_DB_LOCK:
+            connection = _open_audit_db()
+            try:
+                total = connection.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
+                rows = connection.execute(
+                    "SELECT seq, ts, actor, ip, os, browser, event, result, detail "
+                    "FROM audit_log" + clause + " ORDER BY seq DESC LIMIT ? OFFSET ?",
+                    params + [max(1, min(int(limit), 1000)), max(0, int(offset))],
+                ).fetchall()
+            finally:
+                connection.close()
+    except (sqlite3.Error, OSError, ValueError):
+        total, rows = 0, []
+    entries = [{"seq": r[0], "time": r[1], "actor": r[2], "ip": r[3], "os": r[4],
+                "browser": r[5], "event": r[6], "result": r[7], "detail": r[8]} for r in rows]
+    return {"entries": entries, "total": total, "integrity": verify_audit_chain()}
+
+
 def open_history_db():
     ensure_state_dir()
     connection = sqlite3.connect(HISTORY_DB, timeout=5)
@@ -695,6 +912,31 @@ def record_history(report, options):
     # Persist OUTSIDE STATE_LOCK so /api/status and other reads are not blocked on disk.
     save_web_history(snapshot)
     return entry
+
+
+def delete_history(ids=None, delete_all=False):
+    """Remove selected scan-history entries (or all of them) and re-persist.
+
+    Returns the number removed. The deletion itself is recorded in the append-only
+    audit trail by the caller, so erasing history cannot erase its own trace."""
+    if delete_all:
+        with STATE_LOCK:
+            removed = len(HISTORY)
+            HISTORY.clear()
+            snapshot = []
+        save_web_history(snapshot)
+        return removed
+    wanted = {str(x) for x in (ids or []) if x}
+    if not wanted:
+        return 0
+    with STATE_LOCK:
+        before = len(HISTORY)
+        HISTORY[:] = [entry for entry in HISTORY if str(entry.get("id")) not in wanted]
+        removed = before - len(HISTORY)
+        snapshot = list(HISTORY)
+    if removed:
+        save_web_history(snapshot)
+    return removed
 
 
 def profile_defaults(profile):
@@ -907,7 +1149,8 @@ def _sample_traffic_locked():
             elapsed = now - prev_time
             if elapsed > 0:
                 agg = traffic_monitor.rates(prev, snap["interfaces"], elapsed)
-                per_iface = {name: {"rx_bps": round(v["rx_bps"], 1), "tx_bps": round(v["tx_bps"], 1)}
+                per_iface = {name: {"rx_bps": round(v["rx_bps"], 1), "tx_bps": round(v["tx_bps"], 1),
+                                    "rx_pps": round(v["rx_pps"], 1), "tx_pps": round(v["tx_pps"], 1)}
                              for name, v in agg["per_interface"].items()}
                 point = {
                     "t": round(now, 2),
@@ -1777,8 +2020,16 @@ class MonitorHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
+            # Unreadable Content-Length: we cannot know how many body bytes follow, so
+            # tear the connection down rather than leave the body to be parsed as the
+            # next pipelined request (HTTP/1.1 keep-alive request smuggling).
+            self.close_connection = True
             raise I18nError("body_content_length")
         if length < 0 or length > MAX_BODY_BYTES:
+            # Rejecting without consuming the body would desync a keep-alive connection
+            # (an nginx-upstream pool could then serve the leftover bytes to another
+            # client). Close the connection so the partial/oversize body is discarded.
+            self.close_connection = True
             raise I18nError("body_too_large")
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
@@ -1872,6 +2123,17 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": localize("history_not_found", request_lang(self))}, 404)
             else:
                 self.send_json({"report": entry["report"]})
+            return
+        if parsed.path == "/api/audit":
+            query = parse_qs(parsed.query)
+            try:
+                limit = int(query.get("limit", ["300"])[0])
+                offset = int(query.get("offset", ["0"])[0])
+            except ValueError:
+                limit, offset = 300, 0
+            self.send_json(read_audit(limit=limit, offset=offset,
+                                       event=query.get("event", [""])[0] or None,
+                                       ip=query.get("ip", [""])[0] or None))
             return
         if parsed.path == "/api/ids/alerts":
             db = ids_storage.open_store(IDS_DB)
@@ -2059,7 +2321,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
             try:
                 client_ip = self.client_address[0]
                 if not login_allowed(client_ip):
-                    audit_log("login", ip=client_ip, result="rate-limited")
+                    audit_event(self, "login", result="rate-limited")
                     self.send_json({"error": localize("login_rate_limited", request_lang(self))}, 429,
                                    headers={"Retry-After": str(LOGIN_WINDOW)})
                     return
@@ -2067,7 +2329,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 password = str(payload.get("password", ""))
                 if not verify_web_password(password):
                     record_login_attempt(client_ip)
-                    audit_log("login", ip=client_ip, result="failure")
+                    audit_event(self, "login", result="failure")
                     self.send_json({"error": localize("login_invalid", request_lang(self))}, 401)
                     return
                 record_login_attempt(client_ip, success=True)
@@ -2075,7 +2337,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 with SESSION_LOCK:
                     SESSIONS[token] = {"created": time.time(), "csrf": secrets.token_urlsafe(24), "role": "admin"}
                 _purge_expired_state()
-                audit_log("login", ip=client_ip, result="success")
+                audit_event(self, "login", result="success", token=token)
                 self.send_json({"ok": True, "must_change_password": auth_requires_change(),
                                 "csrf_token": session_csrf_token(token), "role": "admin"}, headers={
                     "Set-Cookie": session_cookie(token, SESSION_TTL)
@@ -2090,12 +2352,16 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 payload = self.read_json()
                 current = str(payload.get("current_password", ""))
                 new_password = str(payload.get("new_password", ""))
+                # Capture the acting session BEFORE change_web_password() invalidates
+                # every session, so the success audit row keeps its admin#<fingerprint>
+                # attribution instead of degrading to "anonymous".
+                actor_token = session_from_request(self)
                 change_web_password(current, new_password)
-                audit_log("password-change", ip=self.client_address[0], result="success",
-                          detail="all sessions invalidated")
+                audit_event(self, "password-change", result="success", token=actor_token,
+                            detail="all sessions invalidated")
                 self.send_json({"ok": True, "must_change_password": False})
             except Exception as error:
-                audit_log("password-change", ip=self.client_address[0], result="failure")
+                audit_event(self, "password-change", result="failure")
                 self.client_error(error)
             return
         if parsed.path == "/api/logout":
@@ -2103,12 +2369,31 @@ class MonitorHandler(BaseHTTPRequestHandler):
             if token:
                 with SESSION_LOCK:
                     SESSIONS.pop(token, None)
-            audit_log("logout", ip=self.client_address[0], result="success")
+            audit_event(self, "logout", result="success")
             self.send_json({"ok": True}, headers={
                 "Set-Cookie": session_cookie("", 0)
             })
             return
         if not self.require_auth(write=True):
+            return
+        if parsed.path == "/api/history/delete":
+            try:
+                body = self.read_json()
+                if not isinstance(body, dict):
+                    raise I18nError("body_not_object")
+                delete_all = bool(body.get("all"))
+                raw_ids = body.get("ids") or []
+                if not isinstance(raw_ids, list):
+                    raise I18nError("ids_must_be_list")
+                ids = [str(x) for x in raw_ids if x][:100]
+                removed = delete_history(ids=ids, delete_all=delete_all)
+                scope = "all" if delete_all else (str(len(ids)) + " selected")
+                audit_event(self, "history-delete", result="success",
+                            detail="%d removed (%s)" % (removed, scope))
+                self.send_json({"ok": True, "deleted": removed})
+            except Exception as error:
+                audit_event(self, "history-delete", result="failure")
+                self.client_error(error)
             return
         if parsed.path == "/api/cancel":
             requested_id = parse_qs(parsed.query).get("id", [""])[0]
@@ -2166,7 +2451,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                     db.close()
                 # Make the saved rule take effect now, not only on next restart.
                 ids_apply_saved_rules()
-                audit_log("ids-rule-save", ip=self.client_address[0], result="success",
+                audit_event(self, "ids-rule-save", result="success",
                           detail=rule.get("rule_id"))
                 self.send_json({"ok": True})
             except Exception as error:
@@ -2189,7 +2474,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                     db.close()
                 if not updated:
                     raise I18nError("alert_not_found")
-                audit_log("ids-alert-status", ip=self.client_address[0], result="success",
+                audit_event(self, "ids-alert-status", result="success",
                           detail=f"{body['id']}:{status}")
                 self.send_json({"ok": True, "id": body["id"], "status": status})
             except Exception as error:
@@ -2220,7 +2505,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                         db.close()
                 if not updated:
                     raise I18nError("vmc_remediate_invalid")
-                audit_log("vmc-remediate", ip=self.client_address[0], result="success",
+                audit_event(self, "vmc-remediate", result="success",
                           detail=f"{asset_id}:{cve}:{status}")
                 self.send_json({"ok": True, "asset_id": asset_id, "cve": cve, "status": status})
             except Exception as error:
@@ -2250,7 +2535,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
                 local_ip = None
             topology = build_topology(report, alerts, gateways, local_ip)
             saved = _save_topology_baseline(topology)
-            audit_log("topology-save", ip=self.client_address[0], result="success",
+            audit_event(self, "topology-save", result="success",
                       detail=f"{len(saved['nodes'])} nodes")
             self.send_json({"ok": True, "nodes": len(saved["nodes"]), "edges": len(saved["edges"])})
             return
@@ -2287,14 +2572,14 @@ class MonitorHandler(BaseHTTPRequestHandler):
                     return
                 ids_apply_saved_rules()
                 IDS_AGENT.start(interface=interface, count=count)
-            audit_log("ids-start", ip=self.client_address[0], result="success", detail=interface)
+            audit_event(self, "ids-start", result="success", detail=interface)
             self.send_json({"ok": True, "mode": IDS_ENGINE.mode})
             return
         if parsed.path == "/api/ids/stop":
             with IDS_LOCK:
                 if IDS_AGENT is not None:
                     IDS_AGENT.stop()
-            audit_log("ids-stop", ip=self.client_address[0], result="success")
+            audit_event(self, "ids-stop", result="success")
             self.send_json({"ok": True})
             return
         if parsed.path == "/api/agent/snapshot":
@@ -2341,7 +2626,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
             options = self.read_json()
             validate_scan_options(options)
             job_id = start_scan(options)
-            audit_log("scan-start", ip=self.client_address[0], result="accepted",
+            audit_event(self, "scan-start", result="accepted",
                       detail=options.get("targets"))
             self.send_json({"job_id": job_id}, 202)
         except RuntimeError as error:

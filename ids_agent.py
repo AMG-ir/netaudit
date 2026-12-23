@@ -49,18 +49,30 @@ class IDSAgent:
         self.sig_cooldown = 300
 
     def handle_event(self, event):
-        alerts = self.engine.ingest(event)
+        try:
+            alerts = self.engine.ingest(event)
+        except (ValueError, KeyError, TypeError):
+            # ingest validates fields and raises on malformed events; a single bad
+            # packet must never propagate into scapy's callback and kill the capture
+            # thread. Skip it (and count the drop) instead.
+            self.dropped = getattr(self, "dropped", 0) + 1
+            return
         # Merge payload-light signature indicators so ids_signatures.inspect_metadata
         # is actually exercised in the live path, not only in tests.
         now = time.time()
         src = str(event.get("src_ip"))
-        # The engine already skips allowlisted sources; the signature loop below does
-        # NOT go through the engine, so it must honour the allowlist too - otherwise a
-        # source the operator explicitly allowed still produced signature alerts.
         dst = str(event.get("dst_ip"))
+        # The engine already skips allowlisted sources; the signature loop below does
+        # NOT go through the engine, so it must honour the allowlist AND the operator's
+        # disabled_rules too - otherwise a source/rule the operator excluded still
+        # produced alerts. Compare normalized addresses (matches the engine's storage).
         allowed = getattr(self.engine, "allowlist", set())
-        if src not in allowed and dst not in allowed:
+        disabled = getattr(self.engine, "disabled_rules", set())
+        nsrc, ndst = ids_engine._norm_allow(src), ids_engine._norm_allow(dst)
+        if nsrc not in allowed and ndst not in allowed:
             for sig in ids_signatures.inspect_metadata(event):
+                if sig["rule_id"] in disabled:
+                    continue
                 key = (src, sig["rule_id"], dst)
                 last = self._sig_last.get(key)
                 if last is not None and now - last < self.sig_cooldown:
@@ -73,9 +85,14 @@ class IDSAgent:
                     "confidence": sig.get("confidence", "LOW"), "action": "alert-only",
                     "created": now,
                 })
+        # Prune expired cooldown entries, then enforce a hard ceiling so a flood of
+        # distinct fresh (src,rule,dst) keys cannot grow the dict without bound.
         if len(self._sig_last) > 5000:
             self._sig_last = {k: v for k, v in self._sig_last.items()
                               if now - v < self.sig_cooldown * 2}
+            if len(self._sig_last) > 5000:
+                keep = sorted(self._sig_last.items(), key=lambda kv: kv[1])[-5000:]
+                self._sig_last = dict(keep)
         with self.db_lock:
             for alert in alerts:
                 ids_storage.save_alert(self.db, alert)

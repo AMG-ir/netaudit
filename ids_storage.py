@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import uuid
 
 
 MAX_ALERTS = 5000
@@ -112,7 +113,7 @@ def save_alert(db, alert, keep=MAX_ALERTS):
         "INSERT OR REPLACE INTO ids_alerts "
         "(id, created, severity, rule_id, source, title, evidence_json, action, confidence, risk_score, status) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (alert["id"], alert.get("created", time.time()), alert.get("severity"),
+        (alert.get("id") or uuid.uuid4().hex, alert.get("created", time.time()), alert.get("severity"),
          alert.get("rule_id"), alert.get("source"), alert.get("title"),
          json.dumps(alert.get("evidence", {}), ensure_ascii=False), alert.get("action"),
          alert.get("confidence"), alert.get("risk_score"), alert.get("status")))
@@ -237,6 +238,13 @@ def upsert_rule(db, rule):
 
 def list_rules(db):
     rows = db.execute("SELECT rule_id,enabled,action,threshold,allowlist_json,updated FROM ids_rules ORDER BY rule_id").fetchall()
-    return [{"rule_id": row[0], "enabled": bool(row[1]), "action": row[2], "threshold": row[3],
-             "allowlist": json.loads(row[4]), "updated": row[5]} for row in rows]
+    result = []
+    for row in rows:
+        try:
+            allowlist = json.loads(row[4])
+        except (ValueError, TypeError):
+            allowlist = []   # a corrupt allowlist_json must not 500 the whole list/boot
+        result.append({"rule_id": row[0], "enabled": bool(row[1]), "action": row[2],
+                       "threshold": row[3], "allowlist": allowlist, "updated": row[5]})
+    return result
 

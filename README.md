@@ -468,9 +468,17 @@ firewall_adapters.py dry-run-first Windows/nftables adapter
 cve_database.py explicit OSV advisory cache with provenance
 signature_audit.py read-only Windows Authenticode checks
 local_network_audit.py local DNS/ARP/DHCP evidence collector
+traffic_monitor.py   read-only live interface/connection counters (bytes/packets per second)
+vuln_center.py       Vulnerability Management Center facade (assets/match/history/remediation/risk)
+vuln_assets.py       asset inventory from scans/agent
+vuln_match.py        advisory/CVE matching against detected versions
+vuln_history.py      vulnerability history + first/last-seen tracking
+vuln_remediation.py  remediation lifecycle (open/acknowledged/fixed/reopened/accepted)
+vuln_risk.py         weighted, saturating risk prioritization
 web_monitor.py   local web dashboard and scan API
+netaudit_web.py  thin console-script wrapper for the dashboard
 web/             dashboard frontend
-pyproject.toml   packaging metadata (console_scripts entry point: netaudit -> netaudit:main)
+pyproject.toml   packaging metadata (console scripts: netaudit, netaudit-web, netaudit-agent)
 install.sh       sudo installer AND updater: isolated venv under /opt/netaudit + /usr/local/bin symlink
 update.sh        convenience wrapper: git pull + sudo ./install.sh in one command
 uninstall.sh     removes what install.sh set up

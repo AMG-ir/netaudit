@@ -68,6 +68,13 @@ py-modules = [
     "ids_storage",
     "ids_signatures",
     "packet_capture",
+    "traffic_monitor",
+    "vuln_center",
+    "vuln_assets",
+    "vuln_match",
+    "vuln_history",
+    "vuln_remediation",
+    "vuln_risk",
 ]
 # The dashboard frontend. web_monitor.py looks for "web/index.html" next to
 # itself, so shipping `web` as a package puts it at <site-packages>/web/,

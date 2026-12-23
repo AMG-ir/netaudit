@@ -112,6 +112,30 @@ def _dns_tunnel_signal(metadata, qname=None):
 # horizontal scan / worm spread, which the per-destination port-sweep rule does not see.
 HORIZONTAL_SCAN_MIN_DESTINATIONS = 15
 
+# Rules that describe a src<->dst relationship across many ports/events; their cooldown
+# key must NOT include the current port, otherwise every new destination port yields a
+# fresh key and one logical finding floods the alert log (cooldown is defeated).
+AGGREGATE_RULES = {"NET-PORT-SWEEP", "NET-CONNECTION-BURST", "NET-BEACONING",
+                   "NET-HORIZONTAL-SCAN"}
+
+# Ports a normal client hits on MANY distinct hosts during ordinary browsing. Treating
+# fan-out on these as a "horizontal scan / worm spread" is a false positive, so they are
+# excluded from the same-port-many-hosts rule (which targets server ports like 445/3389).
+HORIZONTAL_SCAN_EGRESS_PORTS = {80, 443, 8080, 8443, 53}
+
+# Cap per-source event history length so a high-rate or non-advancing-clock flood cannot
+# grow one deque without bound (the dict-size cap alone does not limit a single deque).
+MAX_EVENTS_PER_SOURCE = 5000
+
+
+def _norm_allow(ip):
+    """Normalize an address for allowlist comparison: strip any IPv6 %zone and lower-case.
+
+    packet_capture already lowercases and strips zones, but allowlist entries are typed
+    by the operator (and events can arrive from other callers), so both sides are
+    normalized here or an IPv6/zone entry would never match."""
+    return str(ip).split("%", 1)[0].strip().lower()
+
 
 @dataclass
 class Alert:
@@ -154,7 +178,7 @@ class IDSEngine:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
         self.mode = mode
-        self.allowlist = {str(item) for item in (allowlist or [])}
+        self.allowlist = {_norm_allow(item) for item in (allowlist or [])}
         # Baseline (constructor) values kept separately so apply_rules() can rebuild
         # the effective state from scratch each call - otherwise removing/disabling a
         # saved rule would leave its allowlist/threshold behind until restart.
@@ -163,10 +187,16 @@ class IDSEngine:
         self.window_seconds = max(10, int(window_seconds))
         self.threshold = max(3, int(threshold))
         self.base_threshold = self.threshold
+        # Sweep and burst keep INDEPENDENT effective thresholds so configuring one
+        # rule cannot silently change the other's sensitivity (apply_rules rebuilds
+        # both from base_threshold each call).
+        self.sweep_threshold = self.threshold
+        self.burst_threshold = self.threshold
         self.block_ttl = max(10, int(block_ttl))
         self.cooldown_seconds = max(1, int(cooldown_seconds))
         self.events = deque(maxlen=10000)
-        self.sources = defaultdict(deque)
+        self.max_events_per_source = MAX_EVENTS_PER_SOURCE
+        self.sources = defaultdict(lambda: deque(maxlen=self.max_events_per_source))
         self.alerts = deque(maxlen=5000)
         self.last_alert = {}
         # Rules the operator disabled through the dashboard (rule_id set). Loaded
@@ -210,7 +240,7 @@ class IDSEngine:
             raise ValueError("protocol must be tcp or udp")
         if not math.isfinite(now) or now <= 0:
             raise ValueError("timestamp must be a finite positive number")
-        if src in self.allowlist:
+        if _norm_allow(src) in self.allowlist:
             return []
         # `now` is already the validated float(event["timestamp"]) from above; no
         # need to re-read it here (the old reassignment was dead).
@@ -229,7 +259,13 @@ class IDSEngine:
             alerts = self._rules(src, dst, event, history)
             new_records = []
             for alert in alerts:
-                dedupe_key = (src, alert.rule_id, dst, port)
+                # Aggregate rules span many ports; keying them by the current port
+                # would defeat the cooldown (one alert per new dest port). Per-port
+                # rules (brute-force, suspicious-port) keep the port in the key.
+                if alert.rule_id in AGGREGATE_RULES:
+                    dedupe_key = (src, alert.rule_id, dst)
+                else:
+                    dedupe_key = (src, alert.rule_id, dst, port)
                 previous_alert = self.last_alert.get(dedupe_key)
                 if previous_alert is not None and now - previous_alert < self.cooldown_seconds:
                     continue
@@ -272,7 +308,7 @@ class IDSEngine:
         # Many DISTINCT ports against the SAME destination in the window. Counting
         # unique ports across all destinations flagged ordinary fan-out as a scan.
         dst_ports = {p for _t, p, d, _f, _pr in history if d == dst}
-        if len(dst_ports) >= self.threshold:
+        if len(dst_ports) >= self.sweep_threshold:
             return [Alert("NET-PORT-SWEEP", "HIGH", src, "Possible port sweep",
                           {"unique_ports_on_destination": len(dst_ports), "destination": dst,
                            "window_seconds": self.window_seconds}, "HIGH")]
@@ -283,7 +319,7 @@ class IDSEngine:
         # not the source's total across every server.
         dst_history = [entry for entry in history if entry[2] == dst]
         dst_ports = {p for _t, p, _d, _f, _pr in dst_history}
-        if len(dst_history) >= self.threshold * 2 and len(dst_ports) <= 2:
+        if len(dst_history) >= self.burst_threshold * 2 and len(dst_ports) <= 2:
             return [Alert("NET-CONNECTION-BURST", "MEDIUM", src, "Connection burst",
                           {"events": len(dst_history), "destination": dst,
                            "ports": sorted(dst_ports)}, "MEDIUM")]
@@ -330,7 +366,10 @@ class IDSEngine:
 
     def _detect_horizontal_scan(self, src, dst, event, history, port, proto):
         # One source reaching many DISTINCT hosts on the SAME port = network sweep /
-        # worm spread, which the per-destination port-sweep rule cannot see.
+        # worm spread, which the per-destination port-sweep rule cannot see. Ordinary
+        # client browsing fans out to many hosts on 80/443, so those are excluded.
+        if port in HORIZONTAL_SCAN_EGRESS_PORTS:
+            return []
         dsts = {d for _t, p, d, _f, _pr in history if p == port}
         if len(dsts) >= HORIZONTAL_SCAN_MIN_DESTINATIONS:
             return [Alert("NET-HORIZONTAL-SCAN", "HIGH", src, "Same port reached many distinct hosts",
@@ -362,7 +401,8 @@ class IDSEngine:
             disabled = set()
             rule_actions = {}
             allowlist = set(self.base_allowlist)
-            threshold = self.base_threshold
+            sweep_threshold = self.base_threshold
+            burst_threshold = self.base_threshold
             for rule in rules or []:
                 rule_id = rule.get("rule_id")
                 if rule_id and not rule.get("enabled", True):
@@ -372,16 +412,24 @@ class IDSEngine:
                     if action in ("alert", "block", "monitor"):
                         rule_actions[rule_id] = action
                 for address in rule.get("allowlist", []) or []:
-                    allowlist.add(str(address))
+                    allowlist.add(_norm_allow(address))
                 if rule_id in ("NET-PORT-SWEEP", "NET-CONNECTION-BURST") and rule.get("threshold"):
                     try:
-                        threshold = min(threshold, max(3, int(rule["threshold"])))
+                        value = max(3, int(rule["threshold"]))
                     except (TypeError, ValueError):
-                        pass
+                        continue
+                    # Each rule only tunes its own detector's sensitivity.
+                    if rule_id == "NET-PORT-SWEEP":
+                        sweep_threshold = min(sweep_threshold, value)
+                    else:
+                        burst_threshold = min(burst_threshold, value)
             self.disabled_rules = disabled
             self.rule_actions = rule_actions
             self.allowlist = allowlist
-            self.threshold = threshold
+            self.sweep_threshold = sweep_threshold
+            self.burst_threshold = burst_threshold
+            # Keep self.threshold as the base for any external reader/back-compat.
+            self.threshold = self.base_threshold
 
     @staticmethod
     def _is_periodic(history):

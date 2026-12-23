@@ -99,6 +99,16 @@ def verify_gpg_signature(path, timeout=15):
         match = re.search(r'Good signature from "(.*?)"', output)
         if match:
             signer = match.group(1)
+        # gpg exits 0 for a cryptographically-good signature even when the key is not
+        # certified/trusted. Do NOT report that as "Valid" (which an operator reads as
+        # trustworthy): surface it as Untrusted with the signer shown, so cryptographic
+        # validity and publisher trust are not conflated.
+        lowered = output.lower()
+        if ("not certified with a trusted signature" in lowered
+                or "no indication that the signature belongs" in lowered
+                or "self-signed" in lowered):
+            return {"path": p, "status": "Untrusted", "signer": signer,
+                    "reason": "good signature but key not certified/trusted"}
         return {"path": p, "status": "Valid", "signer": signer}
     if "BAD signature" in output:
         return {"path": p, "status": "Invalid"}
