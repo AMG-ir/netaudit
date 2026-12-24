@@ -28,4 +28,16 @@ htmlcov/
 # Dashboard / agent state created at runtime
 web-data/
 netaudit-agent-baseline.json
+*agent-baseline.json
+topology-baseline.json
+traffic-hourly.json
 .netaudit_history.*.tmp
+# Security audit trail: contains login IPs/timestamps, never commit it
+web_audit.log
+web_audit.sqlite3
+web_audit.sqlite3-wal
+web_audit.sqlite3-shm
+
+vmc.sqlite3
+vmc.sqlite3-wal
+vmc.sqlite3-shm
