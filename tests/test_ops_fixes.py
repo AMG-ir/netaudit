@@ -384,8 +384,26 @@ class RpmSpecStructureTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
-@unittest.skipUnless(shutil.which("rpmbuild") and shutil.which("rpm"),
-                     "rpmbuild + rpm needed to build the package")
+def _can_build_rpm():
+    """True only when rpmbuild can actually build this spec.
+
+    GitHub's ubuntu-latest ships the `rpmbuild` binary but not systemd-rpm-macros, so
+    the spec's `%{_unitdir}` stays unexpanded and `build-rpm.sh` fails (exit 11) even
+    though `which rpmbuild` succeeds. Probe macro resolution instead of mere presence,
+    so the class SKIPS on such systems; the dedicated Fedora `rpm` job still validates
+    the real build."""
+    if not (shutil.which("rpmbuild") and shutil.which("rpm")):
+        return False
+    try:
+        proc = subprocess.run(["rpmbuild", "--eval", "%{_unitdir}"],
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.stdout.strip().startswith("/")
+
+
+@unittest.skipUnless(_can_build_rpm(),
+                     "rpmbuild + rpm + systemd-rpm-macros needed to build the package")
 class RpmPackageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -424,6 +442,28 @@ class RpmPackageTests(unittest.TestCase):
     def test_requires_python3(self):
         reqs = self._query("--requires")
         self.assertTrue(any(r.startswith("python3") for r in reqs.splitlines()), reqs)
+
+
+class RpmBuildGuardTests(unittest.TestCase):
+    """The RpmPackageTests guard must SKIP (not error) on a system that has rpmbuild
+    but cannot resolve the spec's systemd macros - which is exactly GitHub ubuntu-latest."""
+
+    def test_skips_when_rpmbuild_missing(self):
+        with patch("shutil.which", return_value=None):
+            self.assertFalse(_can_build_rpm())
+
+    def test_skips_when_unitdir_macro_unresolved(self):
+        # rpmbuild present, but `%{_unitdir}` echoes back unexpanded (no systemd macros).
+        fake_proc = SimpleNamespace(stdout="%{_unitdir}\n")
+        with patch("shutil.which", return_value="/usr/bin/rpmbuild"), \
+                patch("subprocess.run", return_value=fake_proc):
+            self.assertFalse(_can_build_rpm())
+
+    def test_runs_only_when_macro_resolves_to_a_path(self):
+        fake_proc = SimpleNamespace(stdout="/usr/lib/systemd/system\n")
+        with patch("shutil.which", return_value="/usr/bin/rpmbuild"), \
+                patch("subprocess.run", return_value=fake_proc):
+            self.assertTrue(_can_build_rpm())
 
 
 class ShellScriptTests(unittest.TestCase):
