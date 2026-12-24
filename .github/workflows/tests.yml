@@ -14,13 +14,15 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    # Run inside the official Python image so every matrix version (including 3.9) is
+    # guaranteed to exist regardless of the runner OS. actions/setup-python no longer
+    # offers a 3.9 build on the newer ubuntu-latest image, which failed the 3.9 job.
+    container:
+      image: python:${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
       - name: Run the test suite
-        run: python3 -m unittest discover -s tests
+        run: python -m unittest discover -s tests
 
   shell:
     name: Shell script syntax
