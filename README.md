@@ -599,3 +599,15 @@ MAC/vendor, and OS guesses are attached to the per-host dict alongside
   the safety prompts.
 - A Telegram bot token used with `--install-cron` is stored in a `0600` file
   and referenced via `--config`, not written into crontab as plaintext.
+
+## Support
+
+If NetAudit has been useful to you, you can support its development on the
+**TRON** network (accepts TRX and any TRC20 token, e.g. USDT-TRC20):
+
+```text
+THrWywcTi1dgrddh3gx95qMf3oFikMjhE5
+```
+
+This is entirely optional — NetAudit is free and open source under its license
+regardless of sponsorship.
