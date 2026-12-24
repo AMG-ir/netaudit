@@ -10,9 +10,11 @@ import unittest
 import vuln_assets
 
 
-def fresh_db():
+def fresh_db(case=None):
     conn = sqlite3.connect(":memory:")
     vuln_assets.ensure_schema(conn)
+    if case is not None:
+        case.addCleanup(conn.close)
     return conn
 
 
@@ -38,7 +40,7 @@ class AssetIdPrecedenceTest(unittest.TestCase):
 
 class RecordAssetsTest(unittest.TestCase):
     def setUp(self):
-        self.conn = fresh_db()
+        self.conn = fresh_db(self)
         self.report = {
             "started": 0,
             "target": "10.0.0.0/24",
@@ -105,7 +107,7 @@ class RecordAssetsTest(unittest.TestCase):
 
 class CorruptServicesTest(unittest.TestCase):
     def test_list_assets_tolerates_bad_json(self):
-        conn = fresh_db()
+        conn = fresh_db(self)
         conn.execute(
             "INSERT INTO vmc_assets (asset_id, services_json, first_seen, last_seen) "
             "VALUES (?, '{bad', 1.0, 2.0)",
@@ -120,14 +122,14 @@ class CorruptServicesTest(unittest.TestCase):
 
 class EnsureSchemaIdempotentTest(unittest.TestCase):
     def test_second_call_ok(self):
-        conn = fresh_db()
+        conn = fresh_db(self)
         vuln_assets.ensure_schema(conn)
         self.assertEqual(vuln_assets.asset_count(conn), 0)
 
 
 class AgentSnapshotTest(unittest.TestCase):
     def test_enriches_matching_asset(self):
-        conn = fresh_db()
+        conn = fresh_db(self)
         vuln_assets.record_assets(
             conn,
             {"hosts": [{"ip": "10.0.0.9", "services": {"22": {"service": "ssh"}}}]},
@@ -150,13 +152,13 @@ class AgentSnapshotTest(unittest.TestCase):
         self.assertEqual(ports, ["22", "8080"])
 
     def test_never_raises_on_partial_or_empty(self):
-        conn = fresh_db()
+        conn = fresh_db(self)
         for snap in [None, {}, {"hostname": "x"}, {"ip": "no-such-asset"},
                      {"ip": "1.1.1.1", "listeners": "not-a-list"}]:
             self.assertIn(vuln_assets.record_agent_snapshot(conn, snap), (0, 1))
 
     def test_corrupt_stored_json_on_agent_update(self):
-        conn = fresh_db()
+        conn = fresh_db(self)
         conn.execute(
             "INSERT INTO vmc_assets (asset_id, services_json, first_seen, last_seen) "
             "VALUES (?, '{oops', 1.0, 1.0)",
@@ -172,14 +174,14 @@ class AgentSnapshotTest(unittest.TestCase):
 
 class ListAssetsOrderTest(unittest.TestCase):
     def test_ordered_by_last_seen_desc(self):
-        conn = fresh_db()
+        conn = fresh_db(self)
         vuln_assets.record_assets(conn, {"hosts": [{"ip": "a"}]}, now=100.0)
         vuln_assets.record_assets(conn, {"hosts": [{"ip": "b"}]}, now=200.0)
         assets = vuln_assets.list_assets(conn)
         self.assertEqual([a["asset_id"] for a in assets], ["b", "a"])
 
     def test_get_asset_missing(self):
-        conn = fresh_db()
+        conn = fresh_db(self)
         self.assertIsNone(vuln_assets.get_asset(conn, "nope"))
 
 

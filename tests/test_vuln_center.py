@@ -198,6 +198,7 @@ class VulnCenterRouteTests(unittest.TestCase):
             self.assertIn(r.status, (401, 403))
         finally:
             server.shutdown()
+            server.server_close()  # shutdown() stops the loop but leaves the listening socket open
             for p in patches:
                 p.stop()
 

@@ -219,17 +219,26 @@ def sample_connections():
         if system == "darwin":
             return _parse_netstat_an(_run(["netstat", "-an"]))
         if system == "windows":
-            return _parse_netstat_an(_run(["netstat", "-an", "-p", "TCP"]))
+            # Windows netstat prints TCP/UDP lines indented under a "Proto" column, so
+            # the parser matches on the leading token after stripping. Requesting every
+            # protocol (no "-p TCP") is what makes UDP sockets appear at all; "-p TCP"
+            # silently returned zero UDP connections.
+            return _parse_netstat_an(_run(["netstat", "-an"]))
     except OSError:
         pass
     return None
 
 
 def _parse_netstat_an(text):
-    """Best-effort TCP/UDP counts from `netstat -an` (macOS/Windows)."""
+    """Best-effort TCP/UDP counts from `netstat -an` (macOS/Windows).
+
+    Windows indents every row under a "Proto" column, so the protocol token is read
+    after stripping leading whitespace; macOS prints "udp4/tcp4" with no indent, which
+    the same strip().startswith("udp") handles. Without the strip, Windows UDP lines
+    (which begin with spaces) were never counted."""
     est = lis = udp = 0
     for line in (text or "").splitlines():
-        low = line.lower()
+        low = line.strip().lower()
         if low.startswith("udp"):
             udp += 1
         elif "established" in low:

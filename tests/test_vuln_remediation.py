@@ -36,6 +36,7 @@ class RemediationTest(unittest.TestCase):
         self.conn = sqlite3.connect(":memory:")
         self.conn.execute(VMC_VULNS_DDL)
         vr.ensure_schema(self.conn)
+        self.addCleanup(self.conn.close)
 
     def _add_vuln(self, asset_id="host-1", cve="CVE-2024-0001", product="nginx",
                   status="open", first_seen=None):

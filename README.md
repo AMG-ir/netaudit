@@ -389,9 +389,19 @@ best-effort basis, which cannot catch every convention.
 
 Each run is compared with the previous one by *what is running*, not by raw
 listings: PIDs, memory use, scheduled-task next-run times and kernel `kworker/...`
-thread names are ignored, so an unchanged machine reports `Stable`. A new or
-stopped program, listener, service or file change reports `Suspicious`. If the
-inventory is incomplete (for example no `ss`/`netstat` installed), the result is
+thread names are ignored, so an unchanged machine reports `Stable`. The verdict has
+**three tiers**, chosen by the *severity* of what changed rather than by whether
+anything changed at all (a live OS churns constantly, so this avoids crying wolf):
+- **`Suspicious`** - high-signal events: a newly *listening* socket (new network
+  exposure), a new startup / scheduled-task entry (a persistence mechanism), a new
+  service, or an integrity-relevant file added/changed.
+- **`Review`** - low-signal churn that is typically routine: process add/remove, a
+  service state flip or removal, a listener/service/task being *removed*, or a file
+  removed. These are still fully listed under `endpoint_changes` - nothing is hidden,
+  it is simply not escalated to `Suspicious`.
+- **`Stable`** - nothing changed.
+
+If the inventory is incomplete (for example no `ss`/`netstat` installed), the result is
 still `Stable` but with `MEDIUM` confidence and a note saying what was missed.
 At most 5000 files are hashed per snapshot, in sorted order; when a `--path` tree
 is larger the snapshot still completes, stops at the limit and records a warning
@@ -431,11 +441,17 @@ other address you rely on, so add those to your own allowlist before enabling
 ### CVE / advisory matching
 
 > **Status: prototype / experimental.** `cve_database.py` fetches OSV data and
-`advanced_audit.match_cve_advisories` matches caller-supplied advisories of the
-shape `{"product","below","cve"}`, but the OSV cache uses a different schema and
-port-derived services carry **no version**, so end-to-end advisory matching does
-not yet produce results on its own. Supply versioned software inventory and a
-versioned advisory list yourself, or treat this path as not-yet-functional.
+> normalizes it into matchable advisories; `advanced_audit.match_cve_advisories`
+> compares them to detected services. The **scan path is now wired end to end**: a
+> network scan feeds its *versioned* banner results (`advanced_audit.services_from_scan`)
+> into the VMC (`vuln_center.ingest_scan`) and matches them against the OSV cache, so
+> with a populated cache (`/api/cve/update` or `--advisories`) this does produce real
+> matches. It stays experimental because of three honest caveats: (a) a service with **no
+> detected version** never matches - port-derived listeners and the read-only agent
+> inventory carry no version, so only banner-versioned services can match; (b) a version
+> read from a network banner is not necessarily the installed package version (a distro
+> may have backported a fix), so treat a match as a lead, not proof; (c) matching only
+> works for products already present in the populated OSV cache.
 
 Run `netaudit --help` for the full categorized list, with examples and exit codes.
 

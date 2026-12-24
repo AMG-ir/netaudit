@@ -175,8 +175,8 @@ def match_cve_advisories(services, advisories):
     for service in services or []:
         product = str(service.get("product") or service.get("service") or "").lower()
         version = str(service.get("version") or "")
-        current = _version_tuple(version)
-        if not current:
+        current = _version_sortkey(version)
+        if not current[0]:
             continue
         for advisory in advisories or []:
             wanted = str(advisory.get("product", "")).lower()
@@ -186,9 +186,9 @@ def match_cve_advisories(services, advisories):
             product_matches = bool(wanted) and (wanted == product or wanted in product_tokens)
             if not product_matches:
                 continue
-            intro = _version_tuple(advisory.get("introduced", "")) if advisory.get("introduced") else ()
-            below = _version_tuple(advisory.get("below", "")) if advisory.get("below") else ()
-            last = _version_tuple(advisory.get("last_affected", "")) if advisory.get("last_affected") else ()
+            intro = _version_sortkey(advisory["introduced"]) if advisory.get("introduced") else None
+            below = _version_sortkey(advisory["below"]) if advisory.get("below") else None
+            last = _version_sortkey(advisory["last_affected"]) if advisory.get("last_affected") else None
             if intro and not _version_ge(current, intro):
                 continue  # below the version that introduced the flaw - not affected
             if below:
@@ -218,14 +218,47 @@ def _version_tuple(value):
     return tuple(int(item) for item in match[:8]) if match else ()
 
 
+def _version_sortkey(value):
+    """Comparable key (numeric core, prerelease ordering). The numeric core decides
+    first; a prerelease of the same core sorts BELOW the final release, so 1.0.0-rc1
+    is correctly treated as older than 1.0.0 (the old code called them equal)."""
+    return (_version_tuple(value), _prerelease_key(value))
+
+
+# Prerelease tag ordering; a final release ranks above every prerelease of the same
+# numeric core. Tag words are matched longest-first so 'beta' is not read as 'b'.
+_PRE_TAG_RANK = {"dev": 0, "alpha": 1, "a": 1, "pre": 1, "preview": 1,
+                 "beta": 2, "b": 2, "rc": 3, "c": 3}
+
+
+def _prerelease_key(value):
+    """(1,) for a final release, (0, tag_rank, tag_number) for a prerelease. Build
+    metadata (e.g. '+build5') and distro revisions (e.g. '-1') are ignored, which keeps
+    the numeric core authoritative."""
+    s = str(value or "")
+    core = re.search(r"\d+(?:\.\d+)*", s)
+    tail = s[core.end():] if core else ""
+    m = re.match(r"\s*[-_.]?\s*(dev|alpha|beta|rc|preview|pre|a|b|c)\.?\s*(\d*)", tail, re.I)
+    if m and m.group(1).lower() in _PRE_TAG_RANK:
+        return (0, _PRE_TAG_RANK[m.group(1).lower()], int(m.group(2)) if m.group(2) else 0)
+    return (1,)
+
+
 def _version_cmp(a, b):
-    """Compare two version tuples with zero right-padding, returning -1/0/1.
-    Plain tuple compare is wrong: (8,) < (8, 0) is True, so a service reported as "8"
-    would be flagged against an advisory "below 8.0" even though they are the same."""
-    length = max(len(a), len(b))
-    pa = a + (0,) * (length - len(a))
-    pb = b + (0,) * (length - len(b))
-    return (pa > pb) - (pa < pb)
+    """Compare two _version_sortkey tuples, returning -1/0/1. Numeric cores are
+    zero-right-padded (8 == 8.0 == 8.0.0), then the prerelease key decides ties so a
+    prerelease sorts below its release. Plain tuple compare is wrong: (8,) < (8, 0)."""
+    an, ap = a
+    bn, bp = b
+    length = max(len(an), len(bn))
+    pa = an + (0,) * (length - len(an))
+    pb = bn + (0,) * (length - len(bn))
+    if pa != pb:
+        return (pa > pb) - (pa < pb)
+    length2 = max(len(ap), len(bp))
+    qa = ap + (0,) * (length2 - len(ap))
+    qb = bp + (0,) * (length2 - len(bp))
+    return (qa > qb) - (qa < qb)
 
 
 def _version_lt(current, threshold):
