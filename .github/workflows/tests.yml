@@ -1,0 +1,84 @@
+name: tests
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unittest:
+    name: unittest (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run the test suite
+        run: python3 -m unittest discover -s tests
+
+  shell:
+    name: Shell script syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash -n every script
+        run: |
+          set -e
+            for f in install.sh update.sh uninstall.sh \
+                     deploy/install_systemd_agent.sh \
+                     packaging/build-deb.sh \
+                     packaging/build-rpm.sh \
+                     packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm \
+                   packaging/debian/wrapper-netaudit packaging/debian/wrapper-netaudit-web \
+                   packaging/debian/wrapper-netaudit-agent; do
+            bash -n "$f"
+            echo "ok: $f"
+          done
+
+  deb:
+    name: Build .deb
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build package
+        env:
+          DEB_MAINTAINER: "NetAudit CI <ci@example.invalid>"
+        run: |
+          bash packaging/build-deb.sh
+          dpkg-deb --info dist/*.deb
+      - name: Install + smoke test + purge
+        run: |
+          sudo apt install -y ./dist/netaudit_*_all.deb
+          netaudit --help
+          sudo apt purge -y netaudit
+          sudo apt autoremove -y
+
+  rpm:
+    name: Build .rpm (Fedora)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: dnf -y install rpm-build systemd-rpm-macros gzip tar findutils
+      - name: Build package
+        run: |
+          bash packaging/build-rpm.sh
+          rpm -qpi dist/netaudit-*.noarch.rpm
+          rpm -qlp dist/netaudit-*.noarch.rpm
+      - name: Install + smoke test + remove
+        run: |
+          dnf -y install ./dist/netaudit-*.noarch.rpm
+          netaudit --help
+          rpm -ql netaudit | grep -E 'usr/bin/netaudit$|usr/lib/netaudit/netaudit.py|systemd/system/netaudit-agent.service'
+          dnf -y remove netaudit
