@@ -1,0 +1,6 @@
+# Support NetAudit development.
+# TRON network donation address (receives TRX and any TRC20 token, e.g. USDT-TRC20):
+#   THrWywcTi1dgrddh3gx95qMf3oFikMjhE5
+custom:
+  - "tron:THrWywcTi1dgrddh3gx95qMf3oFikMjhE5"
+  - "https://tronscan.org/#/address/THrWywcTi1dgrddh3gx95qMf3oFikMjhE5"
